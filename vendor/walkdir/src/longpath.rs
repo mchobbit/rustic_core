@@ -938,11 +938,23 @@ mod tests {
     /// the short path reaches the same file; 0.14.0+backotter.1 gave the
     /// path through the missing link, which `create_dir_all` then built as
     /// real directories in the temporary directory.
+    ///
+    /// Its links' directory is one of its own, in `top`, not one of
+    /// `make_dir`'s: this test removes its directory and has `remake` make
+    /// it again, and a `make_dir` of another test running meanwhile
+    /// (`takes_long_targets`, the process's own links' directory) took the
+    /// lowest free `.bko-longpath-PID-N`, the very name just removed; the
+    /// remake then took that directory, mode 0700 and this user's, for its
+    /// own, and the two tests' links and removals mixed (T1 of
+    /// docs/design/img-speed.md in backotter).
     #[test]
     fn a_link_that_is_gone_is_made_again() {
+        use std::os::unix::fs::DirBuilderExt;
+
         let top = top("regone");
         let (bottom, id) = deep_tree(&top, 330);
-        let dir = imp::make_dir().unwrap();
+        let dir = top.join("links");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let mut links = imp::Links::with_chunk(dir.clone(), imp::SHORT);
         let long = imp::absolute(&bottom).unwrap();
         let short = links.shorten(long.clone()).unwrap();
@@ -965,12 +977,18 @@ mod tests {
         std::os::unix::fs::symlink("/nowhere", dir.join("0")).unwrap();
         assert_eq!(links.shorten(long.clone()).unwrap(), short);
         reaches(&short);
-        // The whole directory gone: made again, mode 0700, with every link.
+        // The whole directory gone: made again, mode 0700, with every link;
+        // and a links' directory another test makes meanwhile is left as
+        // it is (as this test's was one of make_dir's, the other took its
+        // name, and the remake filled it).
         fs::remove_dir_all(&dir).unwrap();
+        let other = imp::make_dir().unwrap();
         assert_eq!(links.shorten(long.clone()).unwrap(), short);
         reaches(&short);
         assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
         assert_eq!(check_targets(&dir, imp::SHORT), n);
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        fs::remove_dir(&other).unwrap();
         // Nothing real was made in the temporary directory for the path.
         for e in fs::read_dir(&dir).unwrap() {
             assert!(e.unwrap().file_type().unwrap().is_symlink());
