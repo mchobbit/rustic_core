@@ -26,7 +26,8 @@ use crate::{
         node::{ExtendedAttribute, Node, NodeType, generic_attributes::XfsOptions},
         osattrs::{self, NotRoot},
     },
-    blob::{BlobLocation, BlobLocations},
+    blob::{BlobLocation, BlobLocations, DataId},
+    crypto::hasher,
     error::{ErrorKind, RusticError, RusticResult},
     repofile::{SnapshotFile, packfile::PackId},
     repository::{IndexedFull, IndexedTree, Open, Repository},
@@ -65,7 +66,9 @@ pub(crate) mod constants {
 }
 
 type Filenames = Vec<PathBuf>;
-type RestoreInfo = BTreeMap<(PackId, BlobLocation), SmallVec<[FileLocation; 1]>>;
+// BackOtter: each blob with its id, which its contents are checked against
+// before they are written (restore_contents).
+type RestoreInfo = BTreeMap<(PackId, BlobLocation, DataId), SmallVec<[FileLocation; 1]>>;
 
 #[allow(clippy::struct_excessive_bools)]
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
@@ -1246,10 +1249,13 @@ fn warn_metadata_failed(
     warn!("restore {}: {what}: {err}", path.display());
 }
 
+/// BackOtter: a blob's id, and the files and offsets it goes to.
+type BlobDests = (DataId, SmallVec<[(usize, u64); 1]>);
+
 struct PackInfo {
     pack_id: PackId,
     from_file: Option<(usize, u64, u32)>,
-    locations: BlobLocations<SmallVec<[(usize, u64); 1]>>,
+    locations: BlobLocations<BlobDests>,
 }
 
 impl PackInfo {
@@ -1295,7 +1301,8 @@ impl PackInfo {
 /// BackOtter: the files whose contents couldn't be written (one that can't
 /// be opened for writing, say), by their paths in the snapshot, each
 /// reported once, with an error, and left as they are; stock rustic stopped
-/// at the first, or panicked.
+/// at the first, or panicked. Those to get a blob whose contents aren't its
+/// id's are among them: it is written to none of them.
 #[allow(clippy::too_many_lines)]
 fn restore_contents<S: Open>(
     repo: &Repository<S>,
@@ -1353,7 +1360,7 @@ fn restore_contents<S: Open>(
 
     let packs: Vec<_> = restore_info
         .into_iter()
-        .map(|((pack_id, bl), fls)| {
+        .map(|((pack_id, bl, id), fls)| {
             let from_file = fls
                 .iter()
                 .find(|fl| fl.matches)
@@ -1368,7 +1375,7 @@ fn restore_contents<S: Open>(
             PackInfo {
                 pack_id,
                 from_file,
-                locations: BlobLocations::from_blob_location(bl, name_dests),
+                locations: BlobLocations::from_blob_location(bl, (id, name_dests)),
             }
         })
         // optimize reading from backend by reading many blobs in a row
@@ -1430,7 +1437,7 @@ fn restore_contents<S: Open>(
                                 Ok(data) => data,
                                 Err(err) => {
                                     let err = format!("{} not read: {err}", name.display());
-                                    for (bl, name_dests) in blobs {
+                                    for (bl, (_, name_dests)) in blobs {
                                         for (file_idx, _) in name_dests {
                                             writer.skip(file_idx, &err);
                                             p.inc(bl.data_length().into());
@@ -1448,7 +1455,7 @@ fn restore_contents<S: Open>(
                     };
 
                     // save into needed files in parallel
-                    for (bl, name_dests) in blobs {
+                    for (bl, (id, name_dests)) in blobs {
                         let size = bl.data_length().into();
                         let data = if from_file.is_some() {
                             read_data.clone()
@@ -1463,6 +1470,25 @@ fn restore_contents<S: Open>(
                             )
                             .unwrap()
                         };
+                        // BackOtter: a blob with other contents than its
+                        // id's is written nowhere: the pack has others there
+                        // (what it holds is authenticated, but not as that
+                        // blob), or the existing file has changed since it
+                        // was matched. One that goes to no file isn't hashed.
+                        if !name_dests.is_empty() && hasher::hash(&data) != id.into_inner() {
+                            let err = match &from_file {
+                                Some((i, at, _)) => format!(
+                                    "blob {id} not as matched in {} at {at}",
+                                    filenames[*i].display()
+                                ),
+                                None => format!("blob {id} from pack {pack_id} has other contents"),
+                            };
+                            for (file_idx, _) in name_dests {
+                                writer.skip(file_idx, &err);
+                                p.inc(size);
+                            }
+                            continue;
+                        }
                         // BackOtter: an all-zero blob (holes give many,
                         // each written at many offsets) is looked at once:
                         // a file restored sparse gets nothing of it.
@@ -1566,9 +1592,9 @@ enum FileMatch {
 struct MatchedFile {
     /// Its name.
     name: PathBuf,
-    /// Its blobs: pack, location, offset in the file, length, whether it
+    /// Its blobs: pack, location, id, offset in the file, length, whether it
     /// matches what is there.
-    blobs: Vec<(PackId, BlobLocation, u64, u64, bool)>,
+    blobs: Vec<(PackId, BlobLocation, DataId, u64, u64, bool)>,
     /// Its length.
     length: u64,
     /// Whether some blob doesn't match.
@@ -1672,7 +1698,7 @@ impl RestorePlan {
                 .as_mut()
                 .is_some_and(|file| id.blob_matches_reader(length, file));
             has_unmatched |= !matches;
-            blobs.push((ie.pack, bl, file_pos, length, matches));
+            blobs.push((ie.pack, bl, *id, file_pos, length, matches));
             file_pos += length;
         }
 
@@ -1690,12 +1716,15 @@ impl RestorePlan {
     fn push_file(&mut self, file: MatchedFile, sparse: bool) -> AddFileResult {
         let file_idx = self.names.len();
         self.names.push(file.name);
-        for (pack, bl, file_start, length, matches) in file.blobs {
-            self.r.entry((pack, bl)).or_default().push(FileLocation {
-                file_idx,
-                file_start,
-                matches,
-            });
+        for (pack, bl, id, file_start, length, matches) in file.blobs {
+            self.r
+                .entry((pack, bl, id))
+                .or_default()
+                .push(FileLocation {
+                    file_idx,
+                    file_start,
+                    matches,
+                });
             if matches {
                 self.matched_size += length;
             } else {
@@ -1722,7 +1751,7 @@ impl RestorePlan {
             .iter()
             // filter out packs which we need
             .filter(|(_, fls)| fls.iter().all(|fl| !fl.matches))
-            .map(|((pack, _), _)| *pack)
+            .map(|((pack, ..), _)| *pack)
             .dedup()
             .collect()
     }

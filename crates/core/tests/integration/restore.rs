@@ -1535,6 +1535,142 @@ fn test_restore_existing_file_gone_is_no_panic(set_up_repo: Result<RepoOpen>) ->
     Ok(())
 }
 
+/// BackOtter: a blob whose contents aren't its id's (here two blobs of a
+/// pack have each other's: both decrypt, as each is authenticated, but not
+/// as the blob it is) is written to none of the files that have it, each an
+/// error (the restore's error names how many); the others, read from the
+/// pack at once with them, are restored. Once the pack is right, the next
+/// restore writes them. Such a blob's contents used to be written, and
+/// nothing said.
+#[test]
+#[cfg(not(windows))]
+fn test_restore_wrong_blob_in_pack_is_not_written() -> Result<()> {
+    use std::sync::Arc;
+
+    use rustic_core::{
+        ConfigOptions, Credentials, FileType, KeyOptions, ReadBackend, Repository,
+        RepositoryBackends, RepositoryOptions, WriteBackend, repofile::MasterKey,
+    };
+    use rustic_testing::backend::in_memory_backend::InMemoryBackend;
+
+    let be = Arc::new(InMemoryBackend::new());
+    let backends = RepositoryBackends::new(be.clone(), None);
+    let repo = Repository::new(&RepositoryOptions::default(), &backends)?.init(
+        &Credentials::Masterkey(MasterKey::new()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let source = tempdir()?;
+    let [a, b, c] = [1, 3, 5].map(|seed| noise(200_000, seed));
+    // Three files of the same contents.
+    for (name, data) in [("a", &a), ("a2", &a), ("a3", &a), ("b", &b), ("c", &c)] {
+        fs::write(source.path().join(name), data)?;
+    }
+    let repo = backed_up(repo, source.path())?;
+
+    // a's blob and b's, of the same length and in the same pack, swapped.
+    let blob = |name: &str| -> Result<_> {
+        let node = repo.node_from_snapshot_path(&format!("latest:test/{name}"), |_| true)?;
+        let content = node.content.expect("a file has contents");
+        assert_eq!(content.len(), 1, "{name}");
+        let ie = repo.get_index_entry(&content[0])?;
+        let start = ie.location.offset as usize;
+        Ok((ie.pack, start..start + ie.location.length as usize))
+    };
+    let ((pack, at_a), (pack_b, at_b)) = (blob("a")?, blob("b")?);
+    assert_eq!((pack, at_a.len()), (pack_b, at_b.len()));
+    let swap = || -> Result<()> {
+        let mut data = be.read_full(FileType::Pack, &pack)?.to_vec();
+        for (x, y) in at_a.clone().zip(at_b.clone()) {
+            data.swap(x, y);
+        }
+        be.remove(FileType::Pack, &pack, false)?;
+        be.write_bytes(FileType::Pack, &pack, false, data.into())?;
+        Ok(())
+    };
+    swap()?;
+
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    fs::create_dir(&t)?;
+    fs::write(t.join("a2"), "what was there")?;
+    let err = restore_to(&repo, target.path(), RestoreOptions::default())
+        .expect_err("the contents of a, a2, a3 and b not restored");
+    let err = err.to_string();
+    assert!(err.contains("of `4` files could not be restored"), "{err}");
+    for name in ["a", "a3", "b"] {
+        assert!(!t.join(name).exists(), "{name} written");
+    }
+    assert_eq!(fs::read_to_string(t.join("a2"))?, "what was there");
+    assert!(fs::read(t.join("c"))? == c, "c differs");
+
+    swap()?;
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    for (name, data) in [("a", &a), ("a2", &a), ("a3", &a), ("b", &b), ("c", &c)] {
+        assert!(fs::read(t.join(name))? == *data, "{name} differs");
+    }
+    Ok(())
+}
+
+/// BackOtter: a file the restore planned to take a part of its contents
+/// from, which the part matched, with another there by the time it is read
+/// leaves the files that were to get it without their contents, each an
+/// error, and the restore goes on: they used to get what was there, with
+/// nothing said.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_existing_file_changed_is_not_copied(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = tempdir()?;
+    let s = source.path();
+    let data = noise(200_000, 17);
+    fs::write(s.join("f"), &data)?;
+    fs::write(s.join("g"), &data)?;
+    fs::write(s.join("h"), "h")?;
+    fs::set_permissions(s.join("h"), fs::Permissions::from_mode(0o640))?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    let t = target.path().join("test");
+    // g's contents are read from f (verified to have them), which has
+    // others by then, of the same size.
+    fs::remove_file(t.join("g"))?;
+    fs::set_permissions(t.join("h"), fs::Permissions::from_mode(0o600))?;
+
+    let snap = repo.get_snapshot_from_str("latest", |_| true)?;
+    let opts = RestoreOptions::default()
+        .verify_existing(true)
+        .origin(SnapshotOrigin::of(&snap));
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    let mut changed = data.clone();
+    changed[100_000] ^= 1;
+    fs::write(t.join("f"), &changed)?;
+    let err = repo
+        .restore(plan, &opts, ls, &dest)
+        .expect_err("the contents of g not restored");
+    let err = err.to_string();
+    assert!(err.contains("of `1` files could not be restored"), "{err}");
+    assert!(!t.join("g").exists(), "g written");
+    assert!(fs::read(t.join("f"))? == changed, "f written");
+    // The rest is restored, metadata and all.
+    assert_eq!(fs::metadata(t.join("h"))?.mode() & 0o7777, 0o640);
+
+    // The next restore that verifies what is there writes both.
+    restore_to(
+        &repo,
+        target.path(),
+        RestoreOptions::default().verify_existing(true),
+    )?;
+    for name in ["f", "g"] {
+        assert!(fs::read(t.join(name))? == data, "{name} differs");
+    }
+    Ok(())
+}
+
 /// BackOtter (ForkAudit1 G6-01): a file whose contents couldn't be restored
 /// (it is there with the snapshot's size and other contents, and can't be
 /// opened for writing) doesn't get the snapshot's mtime, nor does another
