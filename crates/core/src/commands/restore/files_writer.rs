@@ -522,6 +522,110 @@ mod tests {
         }
     }
 
+    /// Stress: many files, sparse and full, written at once and in any order
+    /// by 20 threads, with no idle handle kept or one or two (evicted and
+    /// opened again all the time), over many rounds. A third are sparse with
+    /// data in the first and the middle blob only, every other blob all
+    /// zeros (a write each); a third, sparse too but for some, have blobs
+    /// that share blocks of the file system; a third are noise. Every file
+    /// comes out exact, but the one that lacks a blob ([`FilesWriter::skip`]),
+    /// which alone failed; no handle is left open.
+    #[test]
+    fn sparse_and_full_files_under_evictions() {
+        const KIB: usize = 1 << 10;
+        const FILES: usize = 36;
+        const ROUNDS: u64 = 25;
+        const THREADS: usize = 20;
+        // The file that lacks a blob: of noise.
+        const LACKING: usize = 5;
+        let ends = || {
+            let mut data = vec![0; 2048 * KIB];
+            data[..6].copy_from_slice(b"start\n");
+            data[1024 * KIB..1024 * KIB + 7].copy_from_slice(b"middle\n");
+            data
+        };
+        // Runs of data and zeros, none of whole blocks.
+        let mixed = |seed: u64| {
+            let mut data = noise(seed, 3 * KIB + 5);
+            data.extend(vec![0; 70 * KIB + 3]);
+            data.extend(noise(seed + 1, 9 * KIB + 1));
+            data.extend(vec![0; 20 * KIB]);
+            data.extend(noise(seed + 2, 1));
+            data
+        };
+        let names = names(FILES);
+        let sparse: Vec<_> = (0..FILES).map(|i| i % 3 < 2 && i < 30).collect();
+        for round in 0..ROUNDS {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dest(dir.path());
+            let contents: Vec<_> = (0..FILES)
+                .map(|i| {
+                    let seed = i as u64 + round * 100 + 1;
+                    match i % 3 {
+                        0 => ends(),
+                        1 => mixed(seed),
+                        _ => noise(seed, 200 * KIB + 17),
+                    }
+                })
+                .collect();
+            let mut all: Vec<Blob> = Vec::new();
+            for (file_idx, data) in contents.iter().enumerate() {
+                let piece = if file_idx % 3 == 0 {
+                    64 * KIB
+                } else {
+                    4 * KIB + 13 * (file_idx + 1)
+                };
+                for (n, chunk) in data.chunks(piece).enumerate() {
+                    let start = (n * piece) as u64;
+                    all.push((file_idx, start, chunk.to_vec(), is_zero(chunk)));
+                }
+            }
+            shuffle(&mut all, round * 7919 + 1);
+            // The sixth of its blobs to come.
+            let lacks = (0..all.len()).filter(|&n| all[n].0 == LACKING).nth(5);
+            let lacks = lacks.unwrap();
+            let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
+            let max_idle = usize::try_from(round % 3).unwrap();
+            let writer = FilesWriter::new(
+                &dest,
+                &names,
+                &sparse,
+                &sizes,
+                writes(FILES, &all),
+                max_idle,
+            );
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    _ = s.spawn(|| {
+                        loop {
+                            let n = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((file_idx, start, data, zeros)) = all.get(n) else {
+                                break;
+                            };
+                            if n == lacks {
+                                writer.skip(*file_idx, &"lacks a blob");
+                            } else {
+                                writer.write(*file_idx, *start, data, *zeros);
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(writer.open(), 0, "round {round}: handles left open");
+            let reopened = writer.reopened.load(Ordering::Relaxed);
+            assert!(reopened > 0, "round {round}: no handle evicted");
+            assert_eq!(writer.finish(), BTreeSet::from([LACKING]), "round {round}");
+            for (i, (name, want)) in names.iter().zip(&contents).enumerate() {
+                if i != LACKING {
+                    let got = fs::read(dir.path().join(name)).unwrap();
+                    assert_eq!(got.len(), want.len(), "{}", name.display());
+                    assert!(got == *want, "round {round}: {} differs", name.display());
+                }
+            }
+        }
+    }
+
     /// The descriptors of this process open on a file under `dir`.
     #[cfg(target_os = "linux")]
     fn fds_under(dir: &Path) -> usize {
