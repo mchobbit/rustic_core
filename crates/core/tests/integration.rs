@@ -23,6 +23,9 @@
 //! The tests that use the fixtures are defined as functions with the `#[rstest]` attribute.
 //! The fixtures are passed as arguments to the test functions.
 mod integration {
+    // BackOtter: backup --add-file.
+    #[cfg(not(windows))]
+    mod add_file;
     mod append_only;
     mod backup;
     // BackOtter: $TMPDIR in the tree backed up or restored to.

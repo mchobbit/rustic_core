@@ -152,7 +152,7 @@ pub use crate::{
         },
     },
     commands::{
-        backup::{BackupOptions, ParentOptions},
+        backup::{AddFile, BackupOptions, ParentOptions},
         check::{CheckOptions, CheckResults, ReadSubsetOption},
         config::ConfigOptions,
         copy::CopySnapshot,

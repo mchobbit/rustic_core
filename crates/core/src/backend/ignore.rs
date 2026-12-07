@@ -425,6 +425,54 @@ impl ReadSource for LocalSource {
     fn incomplete(&self) -> u64 {
         self.incomplete.get()
     }
+
+    /// BackOtter: `--add-file`'s FILE, named `name`: its `lstat` must be a
+    /// regular file's (a symbolic link isn't followed), and its node is
+    /// made from it as an entry's is ([`LocalSourceSaveOptions::map_path`]):
+    /// its own mode, owner, times, extended attributes and flags. It is
+    /// read as an entry is, read-only (`O_NOATIME` on Linux).
+    fn added_file(
+        &self,
+        file: &Path,
+        name: &std::ffi::OsStr,
+    ) -> Option<RusticResult<(Node, Self::Open)>> {
+        let context =
+            |err: Box<RusticError>| err.attach_context("file", file.display().to_string());
+        let result = std::fs::symlink_metadata(file)
+            .map_err(|err| {
+                context(RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "--add-file: can't read `{file}`.",
+                    err,
+                ))
+            })
+            .and_then(|m| {
+                if m.is_file() {
+                    Ok(m)
+                } else {
+                    Err(context(RusticError::new(
+                        ErrorKind::InvalidInput,
+                        "--add-file: `{file}` isn't a regular file (a symbolic link isn't followed).",
+                    )))
+                }
+            })
+            .and_then(|m| {
+                self.save_opts
+                    .map_path(file, name, &m, &self.incomplete, false)
+                    .map_err(|err| {
+                        context(RusticError::with_source(
+                            ErrorKind::InputOutput,
+                            "--add-file: can't read the metadata of `{file}`.",
+                            err,
+                        ))
+                    })
+            })
+            .map(|node| {
+                let open = OpenFile::new(file.to_path_buf(), osattrs::is_sparse(&node));
+                (node, open)
+            });
+        Some(result)
+    }
 }
 
 fn ignore_error_path(err: &ignore::Error) -> Option<String> {

@@ -586,6 +586,18 @@ pub trait ReadSource: Sync + Send {
     fn incomplete(&self) -> u64 {
         0
     }
+    /// BackOtter: the node and the opener of `file`, a regular file from
+    /// outside the backed-up paths that `--add-file` puts in the snapshot
+    /// under the name `name`, with its own metadata, as an entry the source
+    /// gives has (`BackupOptions::add_files`); `None` for a source that
+    /// can't add files (stdin, a command's output).
+    fn added_file(
+        &self,
+        _file: &Path,
+        _name: &std::ffi::OsStr,
+    ) -> Option<RusticResult<(Node, Self::Open)>> {
+        None
+    }
 }
 
 /// The backends a repository can be initialized and operated on

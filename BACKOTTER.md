@@ -1818,6 +1818,46 @@ Not handled, as no BackOtter build needs it: on Windows, which isn't a
 BackOtter platform, a marked file is restored without holes: NTFS needs
 `FSCTL_SET_SPARSE`, which rustic doesn't set.
 
+### `backup --add-file PATH=FILE`
+
+BackOtter's backup off Linux (backotter's `docs/design/stick-config.md`,
+"LUKS2 headers in the backup", step 2, sub-step 10) can't stage its own
+files beside the system's in a private mount namespace, so the archiver
+adds them: `BackupOptions::add_files` (`AddFile { path, file }`, parsed
+from `PATH=FILE` at the first `=`, repeatable) puts the regular file
+FILE, read from outside the backed-up paths, at PATH in the snapshot.
+Nothing is mounted or written. `archiver/add_files.rs` merges the added
+files into the walk by path (the walk is sorted), before the parent and
+the tree archiver see it, so the tree comes out sorted as any other and
+stock rustic and restic read it.
+
+- PATH is absolute, with no empty, `.` or `..` part (so no trailing
+  `/`), and strictly below one of the snapshot's paths (after
+  `--as-path`; the deepest wins). A PATH given twice, or below another
+  PATH, is refused.
+- FILE must be a regular file by `lstat` (a symbolic link isn't
+  followed). Its node is built as the walk builds one
+  (`LocalSourceSaveOptions::map_path`: mode, owner, times, extended
+  attributes, BackOtter's attributes), only its name is PATH's.
+  `ReadSource::added_file` makes it; only `LocalSource` can (stdin and a
+  command's output refuse `--add-file`).
+- The directories on PATH's way that the walk hasn't are made: mode
+  `0o700` with Go's directory bit (as restic stores a directory's mode),
+  the uid, gid, user and group of the first FILE below them (by PATH), and
+  that FILE's mtime as their mtime, atime and ctime. A directory the walk
+  has keeps its own node.
+- A PATH the walk has, or one with a non-directory of the walk on its
+  way, fails the backup before a snapshot is saved. An entry an exclude
+  or a read error left out isn't in the walk, so it is no conflict.
+- An added file is never taken from the parent snapshot (its node gets
+  no content and `ParentResult::NotFound`): it is read every backup and
+  counted as new.
+- Refused on Windows.
+
+Tests: `archiver/add_files.rs` (8 unit tests), `tests/integration/add_file.rs`
+(4). Since 0.14.0+backotter.5 (unreleased: the version isn't bumped
+until a release round).
+
 ## Base: rustic_core 0.14.0
 
 Since 2026-11-22 the branch is on rustic_core-v0.14.0 (bf1de63, #545;

@@ -1,9 +1,11 @@
+pub(crate) mod add_files;
 pub(crate) mod file_archiver;
 pub(crate) mod parent;
 pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::scope;
 
@@ -14,7 +16,10 @@ use pariter::IteratorExt;
 use crate::{
     Progress,
     archiver::{
-        file_archiver::FileArchiver, parent::Parent, tree::TreeIterator,
+        add_files::{AddedFiles, Opened, WithAdded},
+        file_archiver::FileArchiver,
+        parent::{Parent, ParentResult},
+        tree::{TreeIterator, TreeType},
         tree_archiver::TreeArchiver,
     },
     backend::{ReadSource, ReadSourceEntry, decrypt::DecryptFullBackend, node::Node},
@@ -124,6 +129,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `backup_path` - The path to the backup.
     /// * `as_path` - The path to archive the backup as.
     /// * `skip_identical_parent` - skip saving of snapshot if tree is identical to parent tree.
+    /// * `added` - BackOtter: the files `--add-file` adds, merged in at their
+    ///   paths in the snapshot. An added file is always read, never taken
+    ///   from the parent snapshot (counted as new).
     /// * `p` - The progress bar.
     ///
     /// # Errors
@@ -131,13 +139,19 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * If sending the message to the raw packer fails.
     /// * If the index file could not be serialized.
     /// * If the time is not in the range of `Local::now()`.
-    pub fn archive<R>(
+    /// * BackOtter: if an added path conflicts with the backup (it is in the
+    ///   backup, or a directory on its way is something else there): no
+    ///   snapshot is saved.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn archive<R>(
         mut self,
         src: &R,
         backup_path: &Path,
         as_path: Option<&PathBuf>,
         skip_identical_parent: bool,
         no_scan: bool,
+        added: AddedFiles<R::Open>,
         p: &Progress,
     ) -> RusticResult<SnapshotFile>
     where
@@ -146,6 +160,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         <R as ReadSource>::Iter: Send,
     {
         let error_count = AtomicU64::new(0);
+        // BackOtter: a conflict of `--add-file`'s, which ends the stream.
+        let added_error = Mutex::new(None);
 
         // BackOtter: entries the archiver itself left out (walker, parent and
         // file archiver errors, each warned about), toward
@@ -205,6 +221,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     })
                 }
             });
+            // BackOtter: the files `--add-file` adds, at their places.
+            let iter = WithAdded::new(iter, added, &added_error);
             // handle beginning and ending of trees
             // BackOtter: the directories above the backed-up paths with their
             // own metadata, as restic stores them, where they are the
@@ -224,6 +242,14 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     }
                 },
             )
+            // BackOtter: an added file is always read (counted as new).
+            .map(|item| match item {
+                TreeType::Other((path, mut node, (open @ Some(Opened::Added(_)), _))) => {
+                    node.content = None;
+                    TreeType::Other((path, node, (open, ParentResult::NotFound)))
+                }
+                item => item,
+            })
             // archive files in parallel
             .parallel_map_scoped(s, |item| self.file_archiver.process(item, p))
             .readahead_scoped(s)
@@ -243,6 +269,14 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
 
             Ok(())
         })?;
+
+        // BackOtter: no snapshot when an added file conflicted.
+        if let Some(err) = added_error
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return Err(err);
+        }
 
         // BackOtter: what the source left out of entries' metadata (it has
         // warned about each), and the parent trees that couldn't be loaded.

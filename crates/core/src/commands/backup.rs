@@ -3,7 +3,11 @@ use derive_setters::Setters;
 use itertools::Itertools;
 use log::{debug, info};
 
-use std::path::PathBuf;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use path_dedot::ParseDot;
 use serde_derive::{Deserialize, Serialize};
@@ -11,7 +15,7 @@ use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
     CommandInput, Excludes, ReadSource,
-    archiver::{Archiver, parent::Parent},
+    archiver::{Archiver, add_files::AddedFiles, parent::Parent},
     backend::{
         childstdout::ChildStdoutSource,
         dry_run::DryRunBackend,
@@ -141,6 +145,72 @@ impl ParentOptions {
     }
 }
 
+/// BackOtter: one `--add-file PATH=FILE`.
+///
+/// The regular file FILE, read from outside the backed-up paths, is put at
+/// PATH in the snapshot, with FILE's own metadata (mode, owner, times,
+/// extended attributes, flags). PATH is absolute, below one of the
+/// snapshot's paths (after `--as-path`), with no empty, `.` or `..` part and
+/// no `/` at its end, and has no `=`: the first `=` ends it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AddFile {
+    /// Where the file goes in the snapshot.
+    pub path: PathBuf,
+    /// The file to read.
+    pub file: PathBuf,
+}
+
+impl AddFile {
+    /// `--add-file PATH=FILE` of `path` and `file`.
+    ///
+    /// # Errors
+    ///
+    /// * If `path` isn't a path `--add-file` takes.
+    pub fn new(path: &str, file: impl Into<PathBuf>) -> Result<Self, String> {
+        let bad = || {
+            format!(
+                "--add-file {path}=...: PATH must be absolute, below the snapshot's root, with no empty, . or .. part and no / at its end"
+            )
+        };
+        let rest = path.strip_prefix('/').ok_or_else(bad)?;
+        if rest.is_empty()
+            || path.contains('\0')
+            || rest
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return Err(bad());
+        }
+        let file = file.into();
+        if file.as_os_str().is_empty() {
+            return Err(format!("--add-file {path}=: no FILE"));
+        }
+        Ok(Self {
+            path: PathBuf::from(path),
+            file,
+        })
+    }
+}
+
+impl FromStr for AddFile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (path, file) = s
+            .split_once('=')
+            .ok_or_else(|| format!("--add-file {s}: not PATH=FILE"))?;
+        Self::new(path, file)
+    }
+}
+
+impl fmt::Display for AddFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}={}", self.path.display(), self.file.display())
+    }
+}
+
+#[serde_as]
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
 #[cfg_attr(feature = "merge", derive(conflate::Merge))]
 #[derive(Clone, Default, Debug, Deserialize, Serialize, Setters)]
@@ -171,6 +241,16 @@ pub struct BackupOptions {
     #[cfg_attr(feature = "clap", clap(long))]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::bool::overwrite_false))]
     pub no_scan: bool,
+
+    /// BackOtter: add the regular file FILE, read from outside the backed-up
+    /// paths, at PATH in the snapshot, with FILE's own metadata (can be
+    /// specified multiple times). PATH must be below the snapshot's path
+    /// (after --as-path) and not in the backup; missing directories on its
+    /// way are made with mode 0700.
+    #[cfg_attr(feature = "clap", clap(long = "add-file", value_name = "PATH=FILE"))]
+    #[serde_as(as = "Vec<DisplayFromStr>")]
+    #[cfg_attr(feature = "merge", merge(strategy = conflate::vec::append))]
+    pub add_files: Vec<AddFile>,
 
     /// Dry-run mode: Don't write any data or snapshot
     #[cfg_attr(feature = "clap", clap(long))]
@@ -283,6 +363,10 @@ where
         snap.parents = parent_ids;
     }
 
+    // BackOtter: the files `--add-file` adds, checked before anything is
+    // backed up.
+    let added = added_files(src, &opts.add_files, paths)?;
+
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     info!("starting to backup {backup_paths:?} ...");
     let archiver = Archiver::new(be, index, repo.config(), parent, snap)?;
@@ -306,8 +390,84 @@ where
         as_path.as_ref(),
         opts.parent_opts.skip_if_unchanged,
         no_scan,
+        added,
         &p,
     )
+}
+
+/// BackOtter: the files `adds` (`--add-file`) puts in a snapshot whose paths
+/// are `roots`, from `src`: each PATH below one of `roots` (the deepest it is
+/// below), none given twice or below another, each FILE a regular file.
+///
+/// # Errors
+///
+/// * If a PATH isn't below any of `roots`, is given twice, or is below
+///   another.
+/// * If `src` can't add files (stdin, a command's output).
+/// * If a FILE can't be read, or isn't a regular file.
+fn added_files<S: ReadSource>(
+    src: &S,
+    adds: &[AddFile],
+    roots: &[PathBuf],
+) -> RusticResult<AddedFiles<S::Open>> {
+    if adds.is_empty() {
+        return Ok(AddedFiles::default());
+    }
+    let refuse = |guidance: &'static str, path: &Path| {
+        RusticError::new(ErrorKind::InvalidInput, guidance)
+            .attach_context("path", path.display().to_string())
+    };
+    if cfg!(windows) {
+        return Err(refuse(
+            "--add-file `{path}`: not on Windows.",
+            &adds[0].path,
+        ));
+    }
+    let mut sorted: Vec<&AddFile> = adds.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    for pair in sorted.windows(2) {
+        if pair[1].path.starts_with(&pair[0].path) {
+            return Err(refuse(
+                "--add-file `{path}`: given twice, or below another --add-file's PATH.",
+                &pair[1].path,
+            ));
+        }
+    }
+    let mut added = Vec::with_capacity(adds.len());
+    for add in sorted {
+        let root = roots
+            .iter()
+            .filter(|root| add.path.starts_with(root) && add.path != **root)
+            .max_by_key(|root| root.components().count())
+            .ok_or_else(|| {
+                refuse(
+                    "--add-file `{path}`: not below the snapshot's paths (after --as-path).",
+                    &add.path,
+                )
+                .attach_context(
+                    "paths",
+                    roots.iter().map(|p| p.display().to_string()).join(","),
+                )
+            })?;
+        let name = add
+            .path
+            .file_name()
+            .ok_or_else(|| refuse("--add-file `{path}`: no file name.", &add.path))?;
+        let (node, open) = src.added_file(&add.file, name).ok_or_else(|| {
+            refuse(
+                "--add-file `{path}`: only a backup of local paths takes it, not stdin or a command's output.",
+                &add.path,
+            )
+        })??;
+        debug!(
+            "adding {} at {} (below {})",
+            add.file.display(),
+            add.path.display(),
+            root.display()
+        );
+        added.push((add.path.clone(), root.clone(), node, open));
+    }
+    Ok(AddedFiles::new(added))
 }
 
 /// Backup data, create a snapshot.
