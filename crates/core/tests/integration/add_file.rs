@@ -278,3 +278,50 @@ fn test_add_file_where_the_excludes_left_one_out(set_up_repo: Result<RepoOpen>) 
     assert_eq!(d.meta.mode, Some(MADE_DIR_MODE));
     Ok(())
 }
+
+/// An added FILE that can't be read when it is saved (it passed the checks
+/// before the backup: its `lstat` is a regular file's) fails the backup, no
+/// snapshot saved; a file of the backup's own that can't be read is only
+/// warned about, and left out.  Not as root: root reads a file of mode 0.
+#[rstest]
+#[cfg(not(windows))]
+fn test_add_file_unreadable_fails_the_backup(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let src = source()?;
+    let out = tempfile::tempdir()?;
+    let sys = outside(out.path(), "system.json", "s", MTIME)?;
+    fs::set_permissions(&sys, fs::Permissions::from_mode(0o000))?;
+    if fs::File::open(&sys).is_ok() {
+        eprintln!("skipped: a file of mode 0 can be read here (root)");
+        return Ok(());
+    }
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let paths = PathList::from_iter(Some(src.path().to_path_buf()));
+    let before = repo.get_all_snapshots()?.len();
+    let opts = BackupOptions::default()
+        .as_path(PathBuf::from("/"))
+        .add_files(vec![add("/.bko-holt/system.json", &sys)]);
+    let err = repo
+        .backup(&opts, &paths, SnapshotFile::default())
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("--add-file: a file it adds couldn't be read"),
+        "{err}"
+    );
+    assert_eq!(repo.get_all_snapshots()?.len(), before);
+
+    // A file of the backup's own: warned about, left out, snapshot saved.
+    fs::set_permissions(&sys, fs::Permissions::from_mode(0o640))?;
+    fs::set_permissions(src.path().join("a"), fs::Permissions::from_mode(0o000))?;
+    let snap = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    assert!(snap.summary.as_ref().unwrap().items_incomplete >= 1);
+    let repo = repo.to_indexed()?;
+    assert!(
+        repo.node_from_snapshot_path(&format!("{}:a", snap.id), |_| true)
+            .is_err()
+    );
+    let n =
+        repo.node_from_snapshot_path(&format!("{}:.bko-holt/system.json", snap.id), |_| true)?;
+    assert_eq!(n.meta.size, 1);
+    Ok(())
+}

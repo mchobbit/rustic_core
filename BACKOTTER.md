@@ -1843,19 +1843,24 @@ stock rustic and restic read it.
   command's output refuse `--add-file`).
 - The directories on PATH's way that the walk hasn't are made: mode
   `0o700` with Go's directory bit (as restic stores a directory's mode),
-  the uid, gid, user and group of the first FILE below them (by PATH), and
-  that FILE's mtime as their mtime, atime and ctime. A directory the walk
-  has keeps its own node.
+  the uid, gid, user and group of the first FILE below them (by PATH,
+  compared part by part, as `Path::cmp` does: `/x/a/g` before
+  `/x/a-b/f`; restic-bko orders them the same), and that FILE's mtime as
+  their mtime, atime and ctime. A directory the walk has keeps its own
+  node.
 - A PATH the walk has, or one with a non-directory of the walk on its
   way, fails the backup before a snapshot is saved. An entry an exclude
   or a read error left out isn't in the walk, so it is no conflict.
 - An added file is never taken from the parent snapshot (its node gets
   no content and `ParentResult::NotFound`): it is read every backup and
   counted as new.
+- An added file that can't be read when it is saved (opened or read)
+  fails the backup: no snapshot is saved. A file of the walk's own that
+  can't be read is still warned about and left out (`items_incomplete`).
 - Refused on Windows.
 
 Tests: `archiver/add_files.rs` (8 unit tests), `tests/integration/add_file.rs`
-(4). Since 0.14.0+backotter.5 (unreleased: the version isn't bumped
+(5). Since 0.14.0+backotter.5 (unreleased: the version isn't bumped
 until a release round).
 
 ## Base: rustic_core 0.14.0

@@ -140,8 +140,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * If the index file could not be serialized.
     /// * If the time is not in the range of `Local::now()`.
     /// * BackOtter: if an added path conflicts with the backup (it is in the
-    ///   backup, or a directory on its way is something else there): no
-    ///   snapshot is saved.
+    ///   backup, or a directory on its way is something else there), or an
+    ///   added file can't be read: no snapshot is saved.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_lines)]
     pub(crate) fn archive<R>(
@@ -242,26 +242,37 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     }
                 },
             )
-            // BackOtter: an added file is always read (counted as new).
+            // BackOtter: an added file is always read (counted as new), and
+            // marked: one that can't be read fails the backup.
             .map(|item| match item {
                 TreeType::Other((path, mut node, (open @ Some(Opened::Added(_)), _))) => {
                     node.content = None;
-                    TreeType::Other((path, node, (open, ParentResult::NotFound)))
+                    (
+                        true,
+                        TreeType::Other((path, node, (open, ParentResult::NotFound))),
+                    )
                 }
-                item => item,
+                item => (false, item),
             })
             // archive files in parallel
-            .parallel_map_scoped(s, |item| self.file_archiver.process(item, p))
+            .parallel_map_scoped(s, |(added, item)| {
+                (added, self.file_archiver.process(item, p))
+            })
             .readahead_scoped(s)
-            .filter_map(|item| match item {
-                Ok(item) => Some(item),
+            .filter_map(|(added, item)| match item {
+                Ok(item) => Some(Ok(item)),
+                // BackOtter: no snapshot without a file `--add-file` adds
+                // (a file of the backup's own is warned about, and left out).
+                Err(err) if added => Some(Err(err.prepend_guidance_line(
+                    "--add-file: a file it adds couldn't be read, so no snapshot is saved.",
+                ))),
                 Err(err) => {
                     report_source_error(p, &error_count, "archival", &err);
                     _ = dropped.fetch_add(1, Ordering::Relaxed);
                     None
                 }
             })
-            .try_for_each(|item| self.tree_archiver.add(item))?;
+            .try_for_each(|item| self.tree_archiver.add(item?))?;
 
             src_size_handle
                 .join()
