@@ -206,8 +206,27 @@ that either program restores what the other backed up.
     rustic alone writes it, since restic doesn't run on Haiku.
   - `unix.sparse`: `true` for a regular file with holes, on every Unix, by
     the rule BackOtter's restic follows too, from the file's lstat:
-    1. If its size is 0, or its 512-byte blocks cover its size, it has
-       none (a preallocated file, a swap file).
+    1. If its size is 0, it has none. If its 512-byte blocks cover its
+       size, it has none (a preallocated file, a swap file), except on
+       Linux and Android where the file system's own metadata took a
+       hole's blocks (0.14.0+backotter.6, the mx25 hidden holes: ext4
+       counts a file's extent-tree blocks in `st_blocks`, so a
+       fragmented file with a few 4 KiB holes, `locale-archive` on MX 25,
+       had blocks for all its bytes and lost its holes at restore):
+       `lseek(fd, 0, SEEK_HOLE)` first, and a hole before the end (not
+       at or past it, no error) then `FIEMAP` (`FS_IOC_FIEMAP`, without
+       `FIEMAP_FLAG_SYNC`) over `[0, size)`, page by page to the extent
+       flagged `FIEMAP_EXTENT_LAST` or past the size. Every extent counts
+       as allocated, whatever its flags (`UNWRITTEN`, `DELALLOC`,
+       `UNKNOWN`, ...): the file has holes if and only if they leave a gap
+       before the size, the tail past the last extent included. So a
+       preallocated file (unwritten extents, no gap) has none, `FIEMAP`
+       failing (`EOPNOTSUPP`, `ENOTTY`, `EINVAL`, anything) or any
+       `SEEK_HOLE` error means none, JFS and nilfs2 (below) aren't
+       probed and have none, and a dense file costs one `SEEK_HOLE`,
+       never a `FIEMAP`. Elsewhere (FreeBSD's UFS indirect blocks over a
+       hole, illumos, macOS) a file with blocks for all its bytes has none,
+       as before.
     2. On a system without a `SEEK_HOLE` probe, the blocks decide: it has
        holes. The probing systems are Linux and Android, FreeBSD, macOS and
        illumos; NetBSD, OpenBSD, DragonFly, Solaris and the rest go by the
@@ -223,8 +242,9 @@ that either program restores what the other backed up.
        answers the size, the probe isn't made and the blocks decide too:
        neither compresses nor keeps data in the inode, so fewer blocks than
        the size mean holes.
-    4. On Linux the probe uses the descriptor the file is opened with for
-       its flags and project ID, once per file; if that open failed, the
+    4. On Linux the probe (`SEEK_HOLE`, and `FIEMAP` where rule 1 asks
+       it) uses the descriptor the file is opened with for its flags and
+       project ID, once per file; if that open failed, the
        file has none. Elsewhere the file is opened for the probe, with
        `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY|O_CLOEXEC`, and must still
        be the file the lstat saw.
@@ -550,9 +570,12 @@ that either program restores what the other backed up.
   and not with `--sparse by-content`. In any other snapshot (stock restic's
   or rustic's, which mark no file) such a file stays as it is, as in stock
   rustic: it may have had its holes at backup too, and filling them could
-  fill the disk. The file is looked at first (`lstat`: fewer blocks than
-  bytes, then `SEEK_HOLE` on it opened read-only) and opened for writing
-  only to fill holes it has, so that a file without holes gets no
+  fill the disk. The file is looked at first (`lstat`, then opened
+  read-only, its holes decided by `unix.sparse`'s rule: `SEEK_HOLE`, and
+  `FIEMAP` where its blocks cover its size, so that since
+  0.14.0+backotter.6 a hole hidden by metadata blocks is filled too; a
+  file with blocks for all its bytes that can't be opened has none) and
+  opened for writing only to fill holes it has, so that a file without holes gets no
   close-write event (sync clients, indexers) and a running program no
   `ETXTBSY`. Linux fills them with `fallocate(2)`. Other systems fill
   none, as BackOtter's restic: macOS's `F_PREALLOCATE` only adds space past
@@ -1913,6 +1936,13 @@ them, and writes a blob whose contents aren't its id's to none of its
 files, which fail. The repository format and the nodes are as in .4; a
 snapshot with added files is an ordinary one, which stock rustic and
 restic read.
+0.14.0+backotter.6 is .5 with the mx25 hidden holes fixed (above, under
+`unix.sparse`, rule 1): on Linux and Android a regular file whose blocks
+cover its size is marked `unix.sparse` when `SEEK_HOLE` finds a hole
+before its end and `FIEMAP` a gap between its extents, and a restore
+over an existing file fills such holes too, by the rule BackOtter's
+restic follows too. The repository format is as in .5; such a file's
+node now has `unix.sparse`, which a reader that doesn't know it ignores.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup

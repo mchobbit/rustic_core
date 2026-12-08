@@ -53,6 +53,45 @@ pub(super) fn first_hole<'a>(
     }
 }
 
+/// What [`has_holes`](super::has_holes) asks `FIEMAP` whether the extents of
+/// the regular file at `path`, with metadata `m` (its lstat), leave a gap
+/// before its end with ([`super::fiemap::has_gap`]), where its blocks cover
+/// its size and `SEEK_HOLE` finds a hole: on Linux `f`, the file as opened
+/// for its flags, as [`first_hole`] (without it the probe fails); on
+/// Android the file opened here ([`open`]). Elsewhere `None`: a file with
+/// all its blocks has no holes.
+#[allow(clippy::unnecessary_wraps)]
+pub(super) fn has_gap<'a>(
+    path: &'a Path,
+    m: &'a Metadata,
+    f: Option<&'a File>,
+) -> Option<impl FnOnce() -> io::Result<bool> + 'a> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(move || {
+            f.map_or_else(
+                || Err(io::Error::other(format!("{} not opened", path.display()))),
+                |f| super::fiemap::has_gap(f, m.len()),
+            )
+        })
+    }
+    #[cfg(target_os = "android")]
+    {
+        _ = f;
+        Some(move || {
+            super::fiemap::has_gap(
+                &open(path, m).inspect_err(|err| debug!("open {}: {err}", path.display()))?,
+                m.len(),
+            )
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        _ = (path, m, f);
+        None::<fn() -> io::Result<bool>>
+    }
+}
+
 /// The offset of the first hole in the regular file `f`, which is its size
 /// where it has none.
 pub(super) fn seek_hole(f: &File) -> io::Result<u64> {

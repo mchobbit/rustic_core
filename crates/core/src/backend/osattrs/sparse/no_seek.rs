@@ -20,6 +20,16 @@ pub(super) const fn first_hole(
     None
 }
 
+/// No `FIEMAP` for [`has_holes`](super::has_holes): a file with all its
+/// blocks has no holes.
+pub(super) const fn has_gap(
+    _path: &Path,
+    _m: &Metadata,
+    _f: Option<&File>,
+) -> Option<fn() -> io::Result<bool>> {
+    None
+}
+
 /// [`backup_reader`](super::backup_reader): `f` itself.
 pub(super) fn backup_reader(f: File, _sparse: bool) -> Box<dyn io::Read + Send> {
     Box::new(f)
