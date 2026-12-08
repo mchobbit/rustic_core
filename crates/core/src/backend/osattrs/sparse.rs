@@ -83,14 +83,18 @@ pub(super) fn maybe_sparse(size: u64, blocks: u64) -> bool {
 ///   file's extent tree in its blocks), which `has_gap`, `FIEMAP`, tells
 ///   apart from a preallocated file (unwritten extents, which `SEEK_HOLE`
 ///   reports as holes too). Only on Linux and Android (`has_gap` is `None`
-///   elsewhere: no holes).
+///   elsewhere: no holes), and not on a file system without `FIEMAP`
+///   (`no_fiemap`, [`NO_FIEMAP_FS`]), which isn't probed at all.
 ///
-/// `first_hole` is called only where there are bytes and `has_gap` is
-/// `Some`, or the blocks leave room for a hole; `has_gap` only where the
-/// blocks cover the size and `first_hole` finds a hole before the end.
+/// `no_fiemap` is called only where there are bytes, the blocks cover the
+/// size and both probes are `Some`; `first_hole` only where there are bytes
+/// and the blocks leave room for a hole, or `has_gap` is `Some` and
+/// `no_fiemap` says no; `has_gap` only where, besides, `first_hole` finds a
+/// hole before the end.
 pub(super) fn decide(
     size: u64,
     blocks: u64,
+    no_fiemap: impl FnOnce() -> bool,
     first_hole: Option<impl FnOnce() -> io::Result<u64>>,
     has_gap: Option<impl FnOnce() -> io::Result<bool>>,
 ) -> bool {
@@ -98,7 +102,7 @@ pub(super) fn decide(
         return false;
     }
     if !maybe_sparse(size, blocks) {
-        return hidden_holes(size, first_hole, has_gap);
+        return hidden_holes(size, no_fiemap, first_hole, has_gap);
     }
     let Some(first_hole) = first_hole else {
         return true;
@@ -117,18 +121,24 @@ pub(super) fn decide(
 /// cover its size: holes only if `SEEK_HOLE` (`first_hole`) finds a hole
 /// before the end and `FIEMAP` (`has_gap`) finds a gap between its extents
 /// there, every extent, unwritten or not, counting as allocated. Without
-/// either probe, or where either fails (JFS and nilfs2 included, whose
-/// `first_hole` fails without a probe), no holes. So a preallocated file
-/// (unwritten extents, no gap) has none, and a dense file costs a
-/// `SEEK_HOLE` but never a `FIEMAP`.
+/// either probe, or where either fails, no holes; on a file system without
+/// `FIEMAP` (`no_fiemap`: [`NO_FIEMAP_FS`], JFS and nilfs2 included) no
+/// holes without either probe. So a preallocated file (unwritten extents,
+/// no gap) has none, and a dense file costs a `SEEK_HOLE` but never a
+/// `FIEMAP`, and on ZFS, tmpfs, NFS, FUSE and ceph not even the `SEEK_HOLE`.
 fn hidden_holes(
     size: u64,
+    no_fiemap: impl FnOnce() -> bool,
     first_hole: Option<impl FnOnce() -> io::Result<u64>>,
     has_gap: Option<impl FnOnce() -> io::Result<bool>>,
 ) -> bool {
     let (Some(first_hole), Some(has_gap)) = (first_hole, has_gap) else {
         return false;
     };
+    if no_fiemap() {
+        debug!("all blocks, no FIEMAP: no holes, not probed");
+        return false;
+    }
     match first_hole() {
         Ok(hole) if hole < size => {}
         Ok(_) => return false,
@@ -149,11 +159,14 @@ fn hidden_holes(
 /// `SEEK_HOLE` always answers the size, it isn't asked, and the blocks
 /// decide (`generic_seek_hole`). Elsewhere the file is opened here, where
 /// the backup probes with `SEEK_HOLE` at all (`seek::first_hole`), and for
-/// `FIEMAP` on Android (`seek::has_gap`).
+/// `FIEMAP` on Android (`seek::has_gap`). Whether the file system has no
+/// `FIEMAP` ([`NO_FIEMAP_FS`]) is asked only of a file whose blocks cover
+/// its size, by the one `fstatfs(2)` such a file costs (`seek::no_fiemap`).
 pub(super) fn has_holes(path: &Path, m: &Metadata, f: Option<&File>) -> bool {
     decide(
         m.len(),
         m.blocks(),
+        || seek::no_fiemap(path, m, f),
         seek::first_hole(path, m, f),
         seek::has_gap(path, m, f),
     )
@@ -164,14 +177,41 @@ pub(super) fn has_holes(path: &Path, m: &Metadata, f: Option<&File>) -> bool {
 /// 6.17): JFS (`JFS_SUPER_MAGIC`) and nilfs2 (`NILFS_SUPER_MAGIC`). Neither
 /// compresses nor keeps data in the inode, so their blocks tell holes apart:
 /// fewer blocks than the size mean holes.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
 const GENERIC_SEEK_HOLE: [u32; 2] = [0x3153_464a, 0x3434];
 
 /// Whether the file system whose statfs(2) `f_type` is `f_type` can't find
 /// holes with `SEEK_HOLE` ([`GENERIC_SEEK_HOLE`]).
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
 fn generic_seek_hole_type(f_type: u32) -> bool {
     GENERIC_SEEK_HOLE.contains(&f_type)
+}
+
+/// statfs(2)'s `f_type` of the Linux file systems without `FS_IOC_FIEMAP`,
+/// where a file whose blocks cover its size could only be found to have no
+/// holes ([`hidden_holes`]): there it isn't probed at all, neither
+/// `SEEK_HOLE` nor `FIEMAP`. `SEEK_HOLE` on a ZFS file with dirty data
+/// waits for a txg sync (`zfs_dmu_offset_next_sync=1`), and on NFS and FUSE
+/// costs a round trip per dense file. A file with fewer blocks than its
+/// size is still asked `SEEK_HOLE` ([`decide`]). BackOtter's restic has the
+/// twin of this list, `noFiemapFS` in its `internal/fs`: keep the two the
+/// same, so that both tools give a file the same node.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+pub(super) const NO_FIEMAP_FS: [u32; 7] = [
+    ZFS_SUPER_MAGIC,
+    0x0102_1994, // TMPFS_MAGIC
+    0x6969,      // NFS_SUPER_MAGIC
+    0x6573_5546, // FUSE_SUPER_MAGIC
+    0x00c3_6400, // CEPH_SUPER_MAGIC
+    GENERIC_SEEK_HOLE[0],
+    GENERIC_SEEK_HOLE[1],
+];
+
+/// Whether the file system whose statfs(2) `f_type` is `f_type` has no
+/// `FIEMAP` ([`NO_FIEMAP_FS`]).
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+pub(super) fn no_fiemap_type(f_type: u32) -> bool {
+    NO_FIEMAP_FS.contains(&f_type)
 }
 
 /// Whether the file `f` is on a file system whose `SEEK_HOLE` can't find
@@ -184,7 +224,7 @@ fn generic_seek_hole(f: &File) -> bool {
 /// statfs(2)'s `f_type` of the file system of `f`, by `fstatfs(2)`; `None`
 /// if that fails.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn fs_type(f: &File) -> Option<u32> {
+pub(super) fn fs_type(f: &File) -> Option<u32> {
     statfs_type(f)
         .inspect_err(|err| debug!("fstatfs: {err}"))
         .ok()
@@ -322,13 +362,14 @@ fn is_nocow(f: &File) -> bool {
     get_flags(f).is_ok_and(|flags| flags & FS_NOCOW_FL != 0)
 }
 
-/// Whether holes of the file `f` can be filled: [`fills_holes_type`], and
-/// [`allocates_type`], so that a file whose holes wouldn't be filled isn't
-/// opened for writing, nor counted as modified by `--dry-run`; where the
-/// file system can't be told, they are tried.
+/// Whether holes of the file `f`, on the file system whose statfs(2)
+/// `f_type` is `f_type` (`None`: it can't be told), can be filled:
+/// [`fills_holes_type`], and [`allocates_type`], so that a file whose holes
+/// wouldn't be filled isn't opened for writing, nor counted as modified by
+/// `--dry-run`; where the file system can't be told, they are tried.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn fills_holes_on(f: &File) -> bool {
-    fs_type(f).is_none_or(|t| fills_holes_type(t) && allocates_type(t, || is_nocow(f)))
+fn fills_holes_on(f: &File, f_type: Option<u32>) -> bool {
+    f_type.is_none_or(|t| fills_holes_type(t) && allocates_type(t, || is_nocow(f)))
 }
 
 /// The smallest block a file restored sparse has its holes in: a sector,
@@ -465,10 +506,12 @@ pub(super) fn holes_to_fill(path: &Path, len: u64) -> bool {
 /// bytes, `SEEK_HOLE` finds a hole (a file on a file system that compresses
 /// has few blocks and no holes); with all its blocks, `SEEK_HOLE` finds a
 /// hole and `FIEMAP` a gap between its extents (a hole whose blocks went
-/// to the file system's metadata, not a preallocated file). Never on ZFS,
+/// to the file system's metadata, not a preallocated file), neither asked
+/// on a file system without `FIEMAP` ([`NO_FIEMAP_FS`]). Never on ZFS,
 /// nor on btrfs but for a NOCOW file, nor on bcachefs
 /// ([`fills_holes_on`]). A file with all its blocks that can't be opened
-/// has none, as today; one with fewer is an error.
+/// has none, as today; one with fewer is an error. One `fstatfs(2)`
+/// answers both what the file system fills and whether it has `FIEMAP`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn file_holes(path: &Path, len: u64) -> io::Result<Option<Metadata>> {
     let m = std::fs::symlink_metadata(path)?;
@@ -487,16 +530,24 @@ fn file_holes(path: &Path, len: u64) -> io::Result<Option<Metadata>> {
     };
     // Never on ZFS, where nothing is allocated, nor where nothing is to be
     // (fills_holes_on).
-    if !fills_holes_on(&probe) {
+    let f_type = fs_type(&probe);
+    if !fills_holes_on(&probe, f_type) {
         return Ok(None);
     }
-    #[cfg(target_os = "linux")]
-    let holes = has_holes(path, &m, Some(&probe));
-    #[cfg(not(target_os = "linux"))]
     let holes = decide(
         len,
         m.blocks(),
-        Some(|| seek::seek_hole(&probe)),
+        || f_type.is_some_and(no_fiemap_type),
+        Some(|| {
+            // On Linux's JFS and nilfs2 SEEK_HOLE would answer the size: the
+            // file system can't answer, and the blocks decide (as
+            // seek::first_hole).
+            if cfg!(target_os = "linux") && f_type.is_some_and(generic_seek_hole_type) {
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            } else {
+                seek::seek_hole(&probe)
+            }
+        }),
         Some(|| fiemap::has_gap(&probe, len)),
     );
     Ok(holes.then_some(m))
@@ -588,7 +639,8 @@ mod tests {
             eprintln!("no holes in {}", dir.path().display());
             return;
         };
-        if !fills_holes_on(&File::open(&path).unwrap()) {
+        let probe = File::open(&path).unwrap();
+        if !fills_holes_on(&probe, fs_type(&probe)) {
             eprintln!(
                 "ZFS, btrfs or bcachefs: no holes filled in {}",
                 dir.path().display()
@@ -731,7 +783,13 @@ mod tests {
             let fiemap: Option<Gap> = maybe_sparse(size, blocks).then(|| -> Gap {
                 Box::new(|| panic!("FIEMAP on a file with fewer blocks than bytes"))
             });
-            assert_eq!(decide(size, blocks, first_hole, fiemap), want, "{name}");
+            let no_fiemap =
+                || -> bool { panic!("no_fiemap asked of a file with fewer blocks than bytes") };
+            assert_eq!(
+                decide(size, blocks, no_fiemap, first_hole, fiemap),
+                want,
+                "{name}"
+            );
         }
     }
 
@@ -925,9 +983,202 @@ mod tests {
             ),
         ] {
             asked.set(false);
-            assert_eq!(decide(size, blocks, first_hole, has_gap), want, "{name}");
+            assert_eq!(
+                decide(size, blocks, || false, first_hole, has_gap),
+                want,
+                "{name}"
+            );
             assert_eq!(asked.get(), maps, "{name}: FIEMAP asked");
         }
+    }
+
+    /// The file systems without `FIEMAP` (restic's `noFiemapFS`): ZFS, tmpfs,
+    /// NFS, FUSE, ceph, and JFS and nilfs2 ([`GENERIC_SEEK_HOLE`]).
+    #[test]
+    fn no_fiemap_types() {
+        for (name, f_type, want) in [
+            ("ZFS", 0x2fc1_2fc1, true),
+            ("tmpfs", 0x0102_1994, true),
+            ("NFS", 0x6969, true),
+            ("FUSE", 0x6573_5546, true),
+            ("ceph", 0x00c3_6400, true),
+            ("JFS", 0x3153_464a, true),
+            ("nilfs2", 0x3434, true),
+            ("ext4", 0xef53, false),
+            ("XFS", 0x5846_5342, false),
+            ("btrfs", 0x9123_683e, false),
+            ("bcachefs", 0xca45_1a4e, false),
+            ("F2FS", 0xf2f5_2010, false),
+        ] {
+            assert_eq!(no_fiemap_type(f_type), want, "{name}");
+        }
+        assert!(GENERIC_SEEK_HOLE.iter().all(|&t| no_fiemap_type(t)));
+    }
+
+    /// BackOtter (mx25 review): a file whose blocks cover its size, on a file
+    /// system without `FIEMAP`, has no holes and is never probed, neither
+    /// `SEEK_HOLE` nor `FIEMAP`; one with fewer blocks is still asked
+    /// `SEEK_HOLE`, and the list isn't consulted; elsewhere the probes go on.
+    #[test]
+    fn decide_no_fiemap_skips_probes() {
+        type FirstHole = Box<dyn FnOnce() -> io::Result<u64>>;
+        type Gap = Box<dyn FnOnce() -> io::Result<bool>>;
+        const SIZE: u64 = 1 << 20;
+        const BLOCKS: u64 = SIZE / 512 + 8;
+        let must_not_seek =
+            || -> Option<FirstHole> { Some(Box::new(|| panic!("SEEK_HOLE not to be asked"))) };
+        let must_not_map =
+            || -> Option<Gap> { Some(Box::new(|| panic!("FIEMAP not to be asked"))) };
+
+        for f_type in NO_FIEMAP_FS {
+            assert!(
+                !decide(
+                    SIZE,
+                    BLOCKS,
+                    || no_fiemap_type(f_type),
+                    must_not_seek(),
+                    must_not_map()
+                ),
+                "{f_type:#x}"
+            );
+            // Fewer blocks than bytes: SEEK_HOLE answers, the list unasked.
+            let hole: Option<FirstHole> = Some(Box::new(|| Ok(4096)));
+            assert!(
+                decide(
+                    SIZE,
+                    8,
+                    || -> bool { panic!("no_fiemap asked of a file with fewer blocks") },
+                    hole,
+                    must_not_map()
+                ),
+                "{f_type:#x}, fewer blocks"
+            );
+        }
+        // ext4: probed.
+        let hole: Option<FirstHole> = Some(Box::new(|| Ok(4096)));
+        let gap: Option<Gap> = Some(Box::new(|| Ok(true)));
+        assert!(decide(SIZE, BLOCKS, || no_fiemap_type(0xef53), hole, gap));
+    }
+
+    /// BackOtter (mx25 review): a real file whose blocks cover its size and
+    /// that has a hole: preallocated, every other 4 KiB block written (so
+    /// that its extent tree takes blocks of its own, counted in its blocks),
+    /// and one 4 KiB hole punched. `FIEMAP` finds the gap, so it has holes,
+    /// and a restore over it fills them, after which it has none. In
+    /// `BKO_TEST_FIEMAP_DIR`, else `TMPDIR`; skipped, saying why, where its
+    /// blocks don't cover its size or there is no `FIEMAP` (tmpfs).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code, clippy::too_many_lines)]
+    fn hidden_hole_in_preallocated_file() {
+        use std::os::{fd::AsRawFd, unix::fs::FileExt};
+
+        const BLOCK: u64 = 4096;
+        const COUNT: u64 = 1024;
+        const PUNCHED: u64 = 501;
+        let len = BLOCK * COUNT;
+        let base = std::env::var_os("BKO_TEST_FIEMAP_DIR")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let dir = tempfile::Builder::new()
+            .prefix("bko-fiemap-")
+            .tempdir_in(&base)
+            .unwrap();
+        let path = dir.path().join("punched");
+        let off = |n: u64| libc::off_t::try_from(n).unwrap();
+
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        // SAFETY: f is an open file.
+        if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, off(len)) } != 0 {
+            eprintln!(
+                "skipped: no fallocate in {}: {}",
+                base.display(),
+                io::Error::last_os_error()
+            );
+            return;
+        }
+        let mut want = vec![0_u8; usize::try_from(len).unwrap()];
+        for i in (0..COUNT).step_by(2) {
+            let byte = u8::try_from(i % 251).unwrap() + 1;
+            let block = vec![byte; usize::try_from(BLOCK).unwrap()];
+            f.write_all_at(&block, i * BLOCK).unwrap();
+            let at = usize::try_from(i * BLOCK).unwrap();
+            want[at..at + block.len()].copy_from_slice(&block);
+        }
+        // SAFETY: f is an open file.
+        let punched = unsafe {
+            libc::fallocate(
+                f.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                off(PUNCHED * BLOCK),
+                off(BLOCK),
+            )
+        };
+        if punched != 0 {
+            eprintln!(
+                "skipped: no hole punched in {}: {}",
+                base.display(),
+                io::Error::last_os_error()
+            );
+            return;
+        }
+        f.sync_all().unwrap();
+        let f_type = fs_type(&f);
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(m.len(), len);
+        if maybe_sparse(len, m.blocks()) {
+            eprintln!(
+                "skipped: blocks*512 < size in {} (f_type {f_type:x?}): {} blocks, {len} bytes",
+                base.display(),
+                m.blocks()
+            );
+            return;
+        }
+        assert!(m.blocks() * 512 >= len);
+        if f_type.is_some_and(no_fiemap_type) {
+            eprintln!(
+                "skipped: no FIEMAP in {} (f_type {f_type:x?})",
+                base.display()
+            );
+            return;
+        }
+        match fiemap::has_gap(&f, len) {
+            Ok(gap) => assert!(gap, "FIEMAP finds no gap where the hole was punched"),
+            Err(err) => {
+                eprintln!("skipped: no FIEMAP in {}: {err}", base.display());
+                return;
+            }
+        }
+        drop(f);
+        eprintln!(
+            "{} (f_type {f_type:x?}): {} blocks for {len} bytes, a hole at {}",
+            base.display(),
+            m.blocks(),
+            PUNCHED * BLOCK
+        );
+        let opened = File::open(&path).unwrap();
+        assert!(has_holes(&path, &m, Some(&opened)), "no holes found");
+        drop(opened);
+
+        // A restore over it fills the hole.
+        assert!(holes_to_fill(&path, len), "no holes to fill");
+        let filled = fill_holes(&path, len);
+        assert!(filled.error.is_none(), "{:?}", filled.error);
+        assert!(filled.changed, "not filled");
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        assert!(m.blocks() * 512 >= len);
+        assert!(
+            !fiemap::has_gap(&File::open(&path).unwrap(), len).unwrap(),
+            "a FIEMAP gap left after the fill"
+        );
+        assert!(!has_holes(&path, &m, Some(&File::open(&path).unwrap())));
+        assert!(!holes_to_fill(&path, len));
+        assert!(std::fs::read(&path).unwrap() == want, "data changed");
+        eprintln!("hidden_hole_in_preallocated_file: holes found and filled");
     }
 
     /// The file at `path` as the backup opens it for [`has_holes`] on this

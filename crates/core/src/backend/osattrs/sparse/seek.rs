@@ -23,8 +23,11 @@ use super::hole_reader::{Extents, HoleReader};
 /// on `f`, the file as opened for its flags (`open_for_attrs`): without it
 /// the file couldn't be opened, and the probe fails; on JFS and nilfs2,
 /// whose `SEEK_HOLE` always answers the size, it isn't asked, and fails as
-/// a file system that can't answer (`generic_seek_hole`). Elsewhere the
-/// file is opened here ([`open`]). Always a probe: `no_seek.rs`'s has none.
+/// a file system that can't answer (`generic_seek_hole`), where the file
+/// has fewer blocks than bytes (with all of them, [`no_fiemap`] has said
+/// so already, and the file isn't probed: no second `fstatfs(2)`).
+/// Elsewhere the file is opened here ([`open`]). Always a probe:
+/// `no_seek.rs`'s has none.
 #[allow(clippy::unnecessary_wraps)]
 pub(super) fn first_hole<'a>(
     path: &'a Path,
@@ -33,12 +36,11 @@ pub(super) fn first_hole<'a>(
 ) -> Option<impl FnOnce() -> io::Result<u64> + 'a> {
     #[cfg(target_os = "linux")]
     {
-        _ = m;
         Some(move || match f {
             None => Err(io::Error::other(format!("{} not opened", path.display()))),
             // SEEK_HOLE would answer the size: the file system can't answer,
             // and the blocks decide.
-            Some(f) if super::generic_seek_hole(f) => {
+            Some(f) if super::maybe_sparse(m.len(), m.blocks()) && super::generic_seek_hole(f) => {
                 Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             }
             Some(f) => seek_hole(f),
@@ -89,6 +91,36 @@ pub(super) fn has_gap<'a>(
     {
         _ = (path, m, f);
         None::<fn() -> io::Result<bool>>
+    }
+}
+
+/// Whether the regular file at `path`, with metadata `m` (its lstat), is on
+/// a file system without `FIEMAP` ([`super::NO_FIEMAP_FS`]), which
+/// [`has_holes`](super::has_holes) asks before probing a file whose blocks
+/// cover its size, by `fstatfs(2)`: on Linux of `f`, the file as opened for
+/// its flags (not opened: no, and the probes fail); on Android of the file
+/// opened here ([`open`]). Not if that fails. Elsewhere never asked (no
+/// `FIEMAP` probe: such a file has no holes).
+pub(super) fn no_fiemap(path: &Path, m: &Metadata, f: Option<&File>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        _ = (path, m);
+        f.and_then(super::fs_type)
+            .is_some_and(super::no_fiemap_type)
+    }
+    #[cfg(target_os = "android")]
+    {
+        _ = f;
+        open(path, m)
+            .inspect_err(|err| debug!("open {}: {err}", path.display()))
+            .ok()
+            .and_then(|f| super::fs_type(&f))
+            .is_some_and(super::no_fiemap_type)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        _ = (path, m, f);
+        false
     }
 }
 

@@ -222,9 +222,17 @@ that either program restores what the other backed up.
        before the size, the tail past the last extent included. So a
        preallocated file (unwritten extents, no gap) has none, `FIEMAP`
        failing (`EOPNOTSUPP`, `ENOTTY`, `EINVAL`, anything) or any
-       `SEEK_HOLE` error means none, JFS and nilfs2 (below) aren't
-       probed and have none, and a dense file costs one `SEEK_HOLE`,
-       never a `FIEMAP`. Elsewhere (FreeBSD's UFS indirect blocks over a
+       `SEEK_HOLE` error means none, and a dense file costs one `SEEK_HOLE`,
+       never a `FIEMAP`. On a file system without `FIEMAP` (statfs(2)
+       `f_type` ZFS `0x2fc12fc1`, tmpfs `0x01021994`, NFS `0x6969`, FUSE
+       `0x65735546`, ceph `0x00c36400`, JFS and nilfs2 (rule 3); the list
+       `NO_FIEMAP_FS` in `osattrs/sparse.rs`, restic's `noFiemapFS`) such a
+       file has none and isn't probed at all, neither `SEEK_HOLE` nor
+       `FIEMAP` (0.14.0+backotter.7: `SEEK_HOLE` on a ZFS file with dirty
+       data waits for a txg sync, and on NFS and FUSE costs a round trip
+       per dense file); the one `fstatfs(2)` that tells is the file's only
+       one. `FIEMAP` is asked again where a signal interrupts it
+       (`EINTR`). Elsewhere (FreeBSD's UFS indirect blocks over a
        hole, illumos, macOS) a file with blocks for all its bytes has none,
        as before.
     2. On a system without a `SEEK_HOLE` probe, the blocks decide: it has
@@ -573,7 +581,8 @@ that either program restores what the other backed up.
   fill the disk. The file is looked at first (`lstat`, then opened
   read-only, its holes decided by `unix.sparse`'s rule: `SEEK_HOLE`, and
   `FIEMAP` where its blocks cover its size, so that since
-  0.14.0+backotter.6 a hole hidden by metadata blocks is filled too; a
+  0.14.0+backotter.6 a hole hidden by metadata blocks is filled too, and
+  since .7 neither probe on a file system without `FIEMAP`; a
   file with blocks for all its bytes that can't be opened has none) and
   opened for writing only to fill holes it has, so that a file without holes gets no
   close-write event (sync clients, indexers) and a running program no
@@ -1943,6 +1952,13 @@ before its end and `FIEMAP` a gap between its extents, and a restore
 over an existing file fills such holes too, by the rule BackOtter's
 restic follows too. The repository format is as in .5; such a file's
 node now has `unix.sparse`, which a reader that doesn't know it ignores.
+0.14.0+backotter.7 is .6 with three review fixes: a file whose blocks
+cover its size on a file system without `FIEMAP` (ZFS, tmpfs, NFS, FUSE,
+ceph, JFS, nilfs2) is not probed at all and has no holes, at backup and
+at a restore over it; `FIEMAP` is asked again on `EINTR`; and a test of a
+real file with a hole hidden by its extent tree's blocks. Nodes are as in
+.6 (the skipped file systems could only answer "no holes"), as
+BackOtter's restic gives them.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup

@@ -30,6 +30,12 @@ pub(super) const fn has_gap(
     None
 }
 
+/// Never asked: without a `FIEMAP` probe ([`has_gap`]) a file with all its
+/// blocks has no holes.
+pub(super) const fn no_fiemap(_path: &Path, _m: &Metadata, _f: Option<&File>) -> bool {
+    false
+}
+
 /// [`backup_reader`](super::backup_reader): `f` itself.
 pub(super) fn backup_reader(f: File, _sparse: bool) -> Box<dyn io::Read + Send> {
     Box::new(f)

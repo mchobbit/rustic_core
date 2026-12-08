@@ -135,7 +135,8 @@ pub(super) fn has_gap(f: &std::fs::File, size: u64) -> io::Result<bool> {
 }
 
 /// One `FS_IOC_FIEMAP` call: the extents of `f` over `[start, start + len)`,
-/// at most [`PAGE`] of them.
+/// at most [`PAGE`] of them. Asked again where a signal interrupted it
+/// (`EINTR`), as BackOtter's restic does.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 fn fiemap_page(f: &std::fs::File, start: u64, len: u64) -> io::Result<Vec<Extent>> {
@@ -150,10 +151,19 @@ fn fiemap_page(f: &std::fs::File, start: u64, len: u64) -> io::Result<Vec<Extent
         fm_reserved: 0,
         fm_extents: [FiemapExtent::default(); PAGE],
     });
-    // SAFETY: f is an open file, and fm a struct fiemap with room for
-    // fm_extent_count extents, which FS_IOC_FIEMAP reads and writes.
-    if unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, &raw mut *fm) } < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // The ioctl writes these back: asked again as at first.
+        fm.fm_flags = 0;
+        fm.fm_mapped_extents = 0;
+        // SAFETY: f is an open file, and fm a struct fiemap with room for
+        // fm_extent_count extents, which FS_IOC_FIEMAP reads and writes.
+        if unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, &raw mut *fm) } >= 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
     let mapped = usize::try_from(fm.fm_mapped_extents).map_or(PAGE, |n| n.min(PAGE));
     Ok(fm.fm_extents[..mapped]
