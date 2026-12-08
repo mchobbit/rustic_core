@@ -1860,8 +1860,7 @@ stock rustic and restic read it.
 - Refused on Windows.
 
 Tests: `archiver/add_files.rs` (8 unit tests), `tests/integration/add_file.rs`
-(5). Since 0.14.0+backotter.5 (unreleased: the version isn't bumped
-until a release round).
+(5). Since 0.14.0+backotter.5.
 
 ## Base: rustic_core 0.14.0
 
@@ -1907,6 +1906,13 @@ the repository format and the nodes are as in .2.
 and takes no change of (FAT on Linux 7.2) is no longer a warning on every
 directory whose node hasn't got it. Backups, the repository format and the
 nodes are as in .3.
+0.14.0+backotter.5 is .4 with `backup --add-file PATH=FILE` (above,
+"`backup --add-file PATH=FILE`"), and a restore that hashes each blob's
+contents, from a pack or from a matched existing file, before it writes
+them, and writes a blob whose contents aren't its id's to none of its
+files, which fail. The repository format and the nodes are as in .4; a
+snapshot with added files is an ordinary one, which stock rustic and
+restic read.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
