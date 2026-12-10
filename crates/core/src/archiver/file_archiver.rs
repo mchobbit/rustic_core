@@ -109,6 +109,10 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
             TreeType::NewTree(item) => TreeType::NewTree(item),
             TreeType::EndTree => TreeType::EndTree,
             TreeType::Other((path, node, (open, parent))) => {
+                // BackOtter: an item carries its directory's path (the tree
+                // it goes in); an error names the file itself, as restic's
+                // do, not the directory it is in.
+                let file_path = path.join(node.name());
                 let (node, filesize) = if matches!(parent, ParentResult::Matched(())) {
                     let size = node.meta.size;
                     p.inc(size);
@@ -124,7 +128,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
                                 ErrorKind::Internal,
                                 "Failed to unpack tree type optional at `{path}`. Option should contain a value, but contained `None`.",
                             )
-                            .attach_context("path", path.display().to_string())
+                            .attach_context("path", file_path.display().to_string())
                             .ask_report(),
                         )?
                         .open()
@@ -132,12 +136,12 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
                             err
                             .overwrite_kind(ErrorKind::InputOutput)
                             .prepend_guidance_line("Failed to open ReadSourceOpen at `{path}`")
-                            .attach_context("path", path.display().to_string())
+                            .attach_context("path", file_path.display().to_string())
                         })?;
 
                     self.backup_reader(r, node, p).map_err(|err| {
                         err.prepend_guidance_line("Error while backing up `{path}`")
-                            .attach_context("path", path.display().to_string())
+                            .attach_context("path", file_path.display().to_string())
                     })?
                 } else {
                     (node, 0)
@@ -212,7 +216,73 @@ fn is_zero(data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{ffi::OsStr, io, path::PathBuf, sync::Arc};
+
     use super::*;
+    use crate::{
+        backend::{MockBackend, decrypt::DecryptBackend, node::Metadata},
+        chunker::rabin::random_poly,
+        crypto::aespoly1305::Key,
+        id::Id,
+        index::{
+            GlobalIndex,
+            binarysorted::{IndexCollector, IndexType},
+            indexer::Indexer,
+        },
+        progress::NoProgress,
+        repofile::configfile::RepositoryId,
+    };
+
+    /// A file that opens, but whose data can't be read (EIO).
+    struct Unreadable;
+
+    impl Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(5))
+        }
+    }
+
+    struct OpenUnreadable;
+
+    impl ReadSourceOpen for OpenUnreadable {
+        type Reader = Unreadable;
+        fn open(self) -> RusticResult<Unreadable> {
+            Ok(Unreadable)
+        }
+    }
+
+    /// BackOtter: a file whose data can't be read is named by its own path
+    /// in the error (what `report_source_error` logs as "error: archival
+    /// PATH"), not by the directory it is in, which the item carries.
+    #[test]
+    fn unreadable_file_error_names_the_file() -> RusticResult<()> {
+        let be = DecryptBackend::new(Arc::new(MockBackend::new()), Key::new());
+        let index = GlobalIndex::new_from_index(IndexCollector::new(IndexType::Full).into_index());
+        let indexer = Indexer::new_unindexed(be.clone()).into_shared();
+        let config = ConfigFile::new(2, RepositoryId::from(Id::random()), random_poly()?);
+        let archiver = FileArchiver::new(be, &index, indexer, &config)?;
+
+        let meta = Metadata {
+            size: 4096,
+            ..Default::default()
+        };
+        let node = Node::new_node(OsStr::new("ld.gold"), NodeType::File, meta);
+        let item: ItemWithParent<Option<OpenUnreadable>> = TreeType::Other((
+            PathBuf::from("/usr/bin"),
+            node,
+            (Some(OpenUnreadable), ParentResult::NotFound),
+        ));
+        let Err(err) = archiver.process(item, &Progress::new(NoProgress)) else {
+            panic!("an unreadable file was archived");
+        };
+        assert_eq!(err.context_value("path"), Some("/usr/bin/ld.gold"));
+        assert!(
+            err.display_log().contains("/usr/bin/ld.gold"),
+            "{}",
+            err.display_log()
+        );
+        Ok(())
+    }
 
     #[test]
     fn is_zero_finds_any_nonzero_byte() {

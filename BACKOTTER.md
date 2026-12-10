@@ -935,7 +935,8 @@ that either program restores what the other backed up.
   (`PATH: av_quarantined: contents not backed up (N bytes)`) and the backup
   exits 0. Any other file that can't be opened is left out, as before,
   reported as upstream's archiver reports it since 0.14.0 (#561: `error:
-  archival PATH: ...` through `Progress::error`, a JSON `error` line under
+  archival PATH: ...` through `Progress::error`, PATH the file's own, not
+  its directory's, also for a read error, since 0.14.0+backotter.8; a JSON `error` line under
   rustic's `--json`; 0.13.0 logged `ignoring error: Failed to open ...`),
   and counted in `error_count` and `items_incomplete`: the backup exits 3
   under rustic's `--strict-exit` and, since rustic v0.12.0, without it
@@ -1959,6 +1960,12 @@ at a restore over it; `FIEMAP` is asked again on `EINTR`; and a test of a
 real file with a hole hidden by its extent tree's blocks. Nodes are as in
 .6 (the skipped file systems could only answer "no holes"), as
 BackOtter's restic gives them.
+0.14.0+backotter.8 is .7 with an archival error naming the file it is
+about: a file whose data couldn't be read was reported by the directory
+it is in (`error: archival /usr/bin: ...` for `/usr/bin/ld.gold`; the
+archiver's items carry their tree's path), now by its own path in the
+snapshot, as an open error already named it (by its path in the source).
+The repository format and the nodes are as in .7.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup

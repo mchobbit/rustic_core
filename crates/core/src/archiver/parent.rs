@@ -314,7 +314,7 @@ impl Parent {
                         } else {
                             warn!(
                                 "missing blobs in index for unchanged file {}; re-reading file",
-                                path.display()
+                                path.join(node.name()).display()
                             );
                             // BackOtter: counted, as BackOtter's restic
                             // counts "parts of ... not found in the
