@@ -2045,3 +2045,265 @@ fn test_backup_restore_past_path_max(set_up_repo: Result<RepoOpen>) -> Result<()
     assert_eq!(restore_counting(&repo, target.path(), delete)?, 0);
     check()
 }
+
+/// BackOtter (audit rs-dest-1): a symlink in the way that can't be removed
+/// (its directory refuses it, not running as root) isn't followed: what it
+/// points at, outside the destination, keeps its contents and mode, whether
+/// the snapshot has a file or a directory there.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_unremovable_symlink_is_not_followed(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let chmod = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir_all(s.join("ro/d"))?;
+    fs::write(s.join("ro/d/inner"), "snapshot inner")?;
+    fs::write(s.join("ro/f"), "snapshot f")?;
+    chmod(&s.join("ro/f"), 0o600)?;
+    chmod(&s.join("ro/d"), 0o700)?;
+    let repo = backed_up(set_up_repo?, s)?;
+
+    let outside = tempdir()?;
+    let o = outside.path();
+    fs::write(o.join("victim"), "PRECIOUS")?;
+    fs::create_dir(o.join("victimdir"))?;
+    fs::write(o.join("victimdir/inner"), "PRECIOUS")?;
+    chmod(&o.join("victim"), 0o644)?;
+    chmod(&o.join("victimdir"), 0o755)?;
+    let target = tempdir()?;
+    let ro = target.path().join("test/ro");
+    fs::create_dir_all(&ro)?;
+    symlink(o.join("victim"), ro.join("f"))?;
+    symlink(o.join("victimdir"), ro.join("d"))?;
+    chmod(&ro, 0o555)?;
+
+    let result = restore_counting(&repo, target.path(), RestoreOptions::default());
+    chmod(&ro, 0o755)?;
+
+    let found = |file: &str, entry: &str| -> Result<(String, String)> {
+        let mode = fs::metadata(o.join(entry))?.mode() & 0o7777;
+        Ok((fs::read_to_string(o.join(file))?, format!("{mode:o}")))
+    };
+    let kept = ("PRECIOUS".to_string(), "644".to_string());
+    let kept_dir = ("PRECIOUS".to_string(), "755".to_string());
+    assert_eq!(
+        [
+            found("victim", "victim")?,
+            found("victimdir/inner", "victimdir")?
+        ],
+        [kept, kept_dir],
+        "outside the destination written through a symlink; restore: {result:?}"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-dest-2): a hard link's first name whose contents
+/// couldn't be restored leaves its other names as they are: one that is
+/// right isn't removed and linked to the stale first file. Here the first
+/// name's contents are to be read from another file of the destination,
+/// which has others by the time it is read (as a failed write would leave
+/// it, `ENOSPC` or `EIO`, root or not).
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_failed_first_name_keeps_the_other_names(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = tempdir()?;
+    let s = source.path();
+    let data = noise(200_000, 23);
+    fs::write(s.join("a"), &data)?;
+    fs::hard_link(s.join("a"), s.join("b"))?;
+    fs::write(s.join("f"), &data)?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    fs::create_dir(&t)?;
+    fs::write(t.join("a"), "old-stale")?;
+    fs::write(t.join("b"), &data)?;
+    fs::write(t.join("f"), &data)?;
+
+    let snap = repo.get_snapshot_from_str("latest", |_| true)?;
+    let opts = RestoreOptions::default()
+        .verify_existing(true)
+        .origin(SnapshotOrigin::of(&snap));
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    let mut changed = data.clone();
+    changed[100_000] ^= 1;
+    fs::write(t.join("f"), &changed)?;
+    let err = repo
+        .restore(plan, &opts, ls, &dest)
+        .expect_err("the contents of a not restored");
+    assert!(err.to_string().contains("could not be restored"), "{err}");
+
+    let b = fs::read(t.join("b"))?;
+    assert!(
+        b == data,
+        "b had the right contents and now has {} bytes: {:?}",
+        b.len(),
+        String::from_utf8_lossy(&b[..b.len().min(16)])
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-dest-3): not running as root, a read-only file whose
+/// contents differ from the snapshot's is restored over, as by BackOtter's
+/// restic.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_over_a_read_only_file(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let read_only = fs::Permissions::from_mode(0o400);
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("key"), "NEWKEY")?;
+    fs::set_permissions(s.join("key"), read_only.clone())?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    fs::create_dir(&t)?;
+    fs::write(t.join("key"), "OLDKEY")?;
+    fs::set_permissions(t.join("key"), read_only)?;
+
+    let result = restore_to(&repo, target.path(), RestoreOptions::default());
+
+    assert_eq!(
+        fs::read_to_string(t.join("key"))?,
+        "NEWKEY",
+        "restore: {result:?}"
+    );
+    assert_eq!(fs::metadata(t.join("key"))?.mode() & 0o7777, 0o400);
+    result
+}
+
+/// BackOtter (audit rs-dest-4): a restore stopped before its metadata pass
+/// (interrupted, crashed), here right after its plan, leaves the symlinks
+/// and FIFOs of the destination that were right already.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_stopped_keeps_right_special_files(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, symlink};
+
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("f"), "f")?;
+    symlink("f", s.join("lib"))?;
+    nix::unistd::mkfifo(
+        &s.join("pipe"),
+        nix::sys::stat::Mode::from_bits_truncate(0o644),
+    )?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    let there = || {
+        (
+            fs::read_link(t.join("lib")).ok(),
+            fs::symlink_metadata(t.join("pipe")).is_ok_and(|m| m.file_type().is_fifo()),
+        )
+    };
+    let right = (Some(PathBuf::from("f")), true);
+    assert_eq!(there(), right);
+
+    let snap = repo.get_snapshot_from_str("latest", |_| true)?;
+    let opts = RestoreOptions::default().origin(SnapshotOrigin::of(&snap));
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let _plan = repo.prepare_restore(&opts, ls, &dest, false)?;
+
+    assert_eq!(
+        there(),
+        right,
+        "(symlink's target, FIFO there) after the plan"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-dest-5): what is in the way and can't be removed
+/// doesn't get the node's metadata: a directory with entries where the
+/// snapshot has a file stays searchable, and a private file its directory
+/// refuses removing, where the snapshot has a directory, stays private.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_gives_no_metadata_to_what_stays_in_the_way(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let chmod = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("x"), "x")?;
+    chmod(&s.join("x"), 0o644)?;
+    fs::create_dir_all(s.join("ro/d"))?;
+    chmod(&s.join("ro/d"), 0o755)?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    fs::create_dir_all(t.join("x"))?;
+    fs::write(t.join("x/keep"), "keep")?;
+    chmod(&t.join("x"), 0o755)?;
+    fs::create_dir(t.join("ro"))?;
+    fs::write(t.join("ro/d"), "secret")?;
+    chmod(&t.join("ro/d"), 0o600)?;
+    chmod(&t.join("ro"), 0o555)?;
+
+    let result = restore_counting(&repo, target.path(), RestoreOptions::default());
+    chmod(&t.join("ro"), 0o755)?;
+
+    let mode = |p: &str| -> Result<String> {
+        Ok(format!("{:o}", fs::metadata(t.join(p))?.mode() & 0o7777))
+    };
+    let modes = [mode("x")?, mode("ro/d")?];
+    // So that the temporary directory can be removed.
+    chmod(&t.join("x"), 0o755)?;
+    assert_eq!(
+        modes,
+        ["755", "600"],
+        "modes of the directory x and the file ro/d; restore: {result:?}"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-dest-7): restoring a directory to a path that is a
+/// file fails and leaves the file as it is, as BackOtter's restic does.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_directory_onto_a_file_is_refused(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("a"), "AAAA")?;
+    fs::write(s.join("b"), "BBBB")?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    let notes = target.path().join("notes.txt");
+    fs::write(&notes, "my notes")?;
+
+    let result = restore_to(&repo, &notes, RestoreOptions::default());
+
+    assert_eq!(
+        fs::read_to_string(&notes)?,
+        "my notes",
+        "restore: {result:?}"
+    );
+    assert!(
+        result.is_err(),
+        "nothing of the tree restored, and no error"
+    );
+    Ok(())
+}
