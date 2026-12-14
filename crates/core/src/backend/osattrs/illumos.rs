@@ -1943,6 +1943,36 @@ mod tests {
         }
     }
 
+    /// audit-20261214 rs-unix-1: an ACL the backup may not read (`EACCES`,
+    /// `EPERM`) is not "no ACL", as on FreeBSD and NetBSD (G4-05): in a
+    /// BackOtter snapshot a node without `illumos.acl` had a trivial one,
+    /// which a restore writes, deny entries gone. A directory that may not
+    /// be searched has `acl(2)` refuse with the `EACCES` a `read_acl` deny
+    /// entry gives it. Not as root.
+    #[test]
+    fn a_refused_acl_read_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shut = dir.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        let file = shut.join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let chmod = |mode| {
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        chmod(0o000);
+        let refused = get_ace(AclOf::Path(&file));
+        let mut node = file_node(0o644, 0, 0);
+        let filled = fill_acl(&file, &mut node, &mut SidNamer::default());
+        chmod(0o700);
+        let Err(refused) = refused else {
+            eprintln!("a_refused_acl_read_is_an_error: not refused (root?): nothing tested");
+            return;
+        };
+        assert_eq!(refused.raw_os_error(), Some(libc::EACCES), "{refused}");
+        assert!(filled.is_err(), "the refused ACL was taken for no ACL");
+    }
+
     /// ForkAudit1 G5-02: what ZFS gives a file as its ACL when its mode is
     /// set is `illumos_acl::trivial` of that mode (the ACL a restore writes
     /// in place of one the snapshot hasn't got). On ZFS, with the default

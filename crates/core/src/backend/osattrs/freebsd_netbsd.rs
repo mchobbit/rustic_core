@@ -875,6 +875,60 @@ mod tests {
         assert!(only_the_mode(&kid, typ), "{:?}", get_acl(&kid, typ));
     }
 
+    /// audit-20261214 rs-unix-3: an NFSv4 ACL of more entries than a
+    /// `struct acl` holds gives `EINVAL` on FreeBSD's ZFS, which is not "no
+    /// ACLs here": the file system has said it has them. ZFS gives a file
+    /// the inheritable entries of its directory and its mode's own on top,
+    /// so a directory with 254 entries, 253 of them inherited, gives such a
+    /// file. On ZFS with `aclinherit` not `discard`.
+    #[test]
+    fn an_acl_too_long_to_read_is_not_no_acl() {
+        let test = "an_acl_too_long_to_read_is_not_no_acl";
+        let Some((dir, typ)) = acl_dir(test) else {
+            return;
+        };
+        if typ != AclType::Nfs4 {
+            eprintln!("{test}: no NFSv4 ACLs: nothing tested");
+            return;
+        }
+        let d = dir.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        let allow = |tag, id, perm, flags| AclEntry {
+            tag,
+            id,
+            perm,
+            entry_type: 0x0100,
+            flags,
+        };
+        // 253 users who may read the files made here (file_inherit), and
+        // owner@, who may make them.
+        let mut acl: Vec<_> = (10_000..10_253)
+            .map(|id| allow(0x02, id, 0x08, 0x0001))
+            .collect();
+        let owner = freebsd_acl::USER_OBJ;
+        acl.push(allow(owner, freebsd_acl::UNDEFINED_ID, 0x3739, 0));
+        set_acl(&d, typ, &acl).unwrap();
+        let file = d.join("f");
+        if let Err(err) = std::fs::write(&file, "x") {
+            eprintln!("{test}: {err}: nothing tested");
+            return;
+        }
+        match get_acl(&file, typ) {
+            Err(err) => assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}"),
+            Ok(acl) => {
+                eprintln!("{test}: the file got {} entries: nothing tested", acl.len());
+                return;
+            }
+        }
+        let mut node = node_of("f", NodeType::File, 0o644);
+        let filled = fill_acls(&file, &mut node);
+        let kept = node.meta.generic_attributes.value(sys::OS.acl_nfs4);
+        assert!(
+            filled.is_err() || kept.is_some(),
+            "the ACL of over 254 entries was taken for no ACL"
+        );
+    }
+
     /// The names of the system extended attributes of the file at `path`
     /// that aren't ACLs, sorted.
     fn system_names(path: &Path) -> Vec<String> {

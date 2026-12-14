@@ -452,6 +452,54 @@ mod tests {
         assert_eq!(flags, None, "{name}: st_flags {:#x}", m.st_flags());
     }
 
+    /// audit-20261214 rs-unix-2: a file and a directory whose nodes hold no
+    /// ZFS project, in a snapshot of BackOtter's, had none: a restore takes
+    /// off the one they got from the directory they were made in, or were
+    /// given since the backup, as on illumos (G5-08). On ZFS with project
+    /// quotas (`feature@project_quota`).
+    #[test]
+    fn restore_takes_off_a_zfs_project_the_node_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, sub) = (dir.path().join("f"), dir.path().join("d"));
+        std::fs::write(&file, "x").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        let open =
+            |path: &Path, typ: &NodeType| open_for_project(path, typ, None).unwrap().unwrap();
+        let project = |path: &Path, typ: &NodeType| {
+            let mut zx = ZfsXattr::default();
+            zfs_xattr(&open(path, typ), ZFS_IOC_FSGETXATTR, &mut zx).unwrap();
+            ZfsProject::of(zx.xflags, zx.projid)
+        };
+        // As `zfs project -p 77 [-s]`.
+        let set = |path: &Path, typ: &NodeType, p: ZfsProject| {
+            let f = open(path, typ);
+            let mut zx = ZfsXattr::default();
+            zfs_xattr(&f, ZFS_IOC_FSGETXATTR, &mut zx)?;
+            zx.xflags = p.xflags(zx.xflags);
+            zx.projid = p.id;
+            zfs_xattr(&f, ZFS_IOC_FSSETXATTR, &mut zx)
+        };
+        for (path, typ, inherit) in [(&file, NodeType::File, false), (&sub, NodeType::Dir, true)] {
+            let p = ZfsProject { id: 77, inherit };
+            if let Err(err) = set(path, &typ, p) {
+                eprintln!("restore_takes_off_a_zfs_project_the_node_lacks: {err}: nothing tested");
+                return;
+            }
+            assert_eq!(project(path, &typ), Some(p), "{}", path.display());
+            let meta = crate::backend::node::Metadata::default();
+            let node = Node::new_node(std::ffi::OsStr::new("n"), typ.clone(), meta);
+            restore_attributes(path, &node, false).unwrap();
+            assert_eq!(project(path, &typ), Some(p), "not BackOtter's: kept");
+            restore_attributes(path, &node, true).unwrap();
+            assert_eq!(
+                project(path, &typ),
+                None,
+                "{}: the project stays",
+                path.display()
+            );
+        }
+    }
+
     /// G4-06: a symlink gets its node's permissions as on the other BSDs,
     /// and a file system that keeps none for it (`EOPNOTSUPP`, `EINVAL`) is
     /// no error of the restore's; FreeBSD's own copy made each an error.
