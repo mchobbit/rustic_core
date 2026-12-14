@@ -2461,3 +2461,261 @@ fn test_restore_xfs_symlink_project(set_up_repo: Result<RepoOpen>) -> Result<()>
     );
     Ok(())
 }
+
+/// BackOtter (audit rs-restore-2): a symlink or FIFO the destination has
+/// already, as the snapshot has it, is still there after the plan, while the
+/// contents are written: a restore stopped there (an abort, Ctrl-C, a power
+/// loss) must not leave an installed system without /lib, /lib64 or a soname
+/// link. Special files are made again only in the metadata pass, after all
+/// contents.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_plan_keeps_identical_special_files(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir_all(s.join("usr/lib"))?;
+    fs::write(s.join("usr/lib/ld.so"), "ld")?;
+    std::os::unix::fs::symlink("usr/lib", s.join("lib"))?;
+    nix::unistd::mkfifo(&s.join("pipe"), nix::sys::stat::Mode::S_IRWXU)?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    let t = target.path().join("test");
+    assert_eq!(fs::read_link(t.join("lib"))?, PathBuf::from("usr/lib"));
+    assert!(fs::symlink_metadata(t.join("pipe"))?.file_type().is_fifo());
+
+    // The same restore again, stopped after its plan, as an abort while the
+    // contents are written would stop it.
+    let snap = repo.get_snapshot_from_str("latest", |_| true)?;
+    let opts = RestoreOptions::default().origin(SnapshotOrigin::of(&snap));
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let _plan = repo.prepare_restore(&opts, ls, &dest, false)?;
+    assert_eq!(
+        (
+            fs::read_link(t.join("lib")).ok(),
+            fs::symlink_metadata(t.join("pipe")).is_ok_and(|m| m.file_type().is_fifo()),
+        ),
+        (Some(PathBuf::from("usr/lib")), true),
+        "(lib's target, pipe there) after the plan, before any contents"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-restore-3): a blob that can't be decrypted (a damaged
+/// pack) leaves the file that has it without its contents, an error, and the
+/// restore goes on: the other files of the same read are written, the
+/// symlinks made and the metadata set. It used to panic (rustic's release
+/// profile has `panic = "abort"`: exit 134, no metadata pass at all).
+#[test]
+#[cfg(not(windows))]
+fn test_restore_damaged_pack_is_no_panic() -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+    use rustic_core::{
+        ConfigOptions, Credentials, FileType, KeyOptions, ReadBackend, Repository,
+        RepositoryBackends, RepositoryOptions, WriteBackend, repofile::MasterKey,
+    };
+    use rustic_testing::backend::in_memory_backend::InMemoryBackend;
+
+    let be = Arc::new(InMemoryBackend::new());
+    let backends = RepositoryBackends::new(be.clone(), None);
+    let repo = Repository::new(&RepositoryOptions::default(), &backends)?.init(
+        &Credentials::Masterkey(MasterKey::new()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let source = tempdir()?;
+    let s = source.path();
+    let [a, b] = [1, 3].map(|seed| noise(200_000, seed));
+    fs::write(s.join("a"), &a)?;
+    fs::write(s.join("b"), &b)?;
+    fs::set_permissions(s.join("b"), fs::Permissions::from_mode(0o700))?;
+    std::os::unix::fs::symlink("b", s.join("lib"))?;
+    let repo = backed_up(repo, s)?;
+
+    // A few bytes of a's blob, overwritten in its pack.
+    let node = repo.node_from_snapshot_path("latest:test/a", |_| true)?;
+    let content = node.content.expect("a file has contents");
+    let ie = repo.get_index_entry(&content[0])?;
+    let at = ie.location.offset as usize + 100;
+    let mut data = be.read_full(FileType::Pack, &ie.pack)?.to_vec();
+    for byte in &mut data[at..at + 16] {
+        *byte ^= 0xff;
+    }
+    be.remove(FileType::Pack, &ie.pack, false)?;
+    be.write_bytes(FileType::Pack, &ie.pack, false, data.into())?;
+
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    let err = restore_to(&repo, target.path(), RestoreOptions::default())
+        .expect_err("the contents of a not restored");
+    assert!(err.to_string().contains("could not be restored"), "{err}");
+    assert!(fs::read(t.join("b"))? == b, "b differs");
+    assert_eq!(fs::metadata(t.join("b"))?.mode() & 0o7777, 0o700);
+    assert_eq!(fs::read_link(t.join("lib"))?, PathBuf::from("b"));
+    Ok(())
+}
+
+/// BackOtter (audit rs-restore-4): a symlink standing where the snapshot has
+/// a directory, which the restore can't remove (its parent refuses it, not
+/// running as root), is not restored through: nothing outside the
+/// destination is written, and what it points to keeps its mode. Not as
+/// root, who may remove it.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_symlink_left_in_the_way_is_not_followed(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir_all(s.join("srv/current"))?;
+    fs::write(s.join("srv/current/config"), "snapshot")?;
+    fs::set_permissions(s.join("srv/current"), fs::Permissions::from_mode(0o700))?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let outside = tempdir()?;
+    let victim = outside.path().join("victim");
+    fs::create_dir(&victim)?;
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o750))?;
+    fs::write(victim.join("config"), "outside the destination")?;
+    let target = tempdir()?;
+    let srv = target.path().join("test/srv");
+    fs::create_dir_all(&srv)?;
+    std::os::unix::fs::symlink(&victim, srv.join("current"))?;
+    fs::set_permissions(&srv, fs::Permissions::from_mode(0o555))?;
+    let result = restore_counting(&repo, target.path(), RestoreOptions::default());
+    fs::set_permissions(&srv, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(
+        (
+            fs::read_to_string(victim.join("config"))?.as_str(),
+            fs::metadata(&victim)?.mode() & 0o7777,
+        ),
+        ("outside the destination", 0o750),
+        "written through the symlink (the restore: {result:?})"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-restore-5): a hard link the restore can't make leaves
+/// a name of the snapshot's out of the destination, which fails the restore,
+/// with or without `--strict-exit`, as contents it couldn't write do (stock
+/// rustic failed here too). Its directory refuses the link here, not running
+/// as root; a mount inside the destination (`EXDEV`) or vfat (`EPERM`) do as
+/// well.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_fails_where_a_hard_link_is_not_made(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir(s.join("x"))?;
+    fs::create_dir(s.join("y"))?;
+    fs::write(s.join("x/a"), "a")?;
+    fs::hard_link(s.join("x/a"), s.join("y/b"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    let t = target.path().join("test");
+    fs::remove_file(t.join("y/b"))?;
+    fs::set_permissions(t.join("y"), fs::Permissions::from_mode(0o555))?;
+    let result = restore_to(&repo, target.path(), RestoreOptions::default());
+    fs::set_permissions(t.join("y"), fs::Permissions::from_mode(0o755))?;
+    assert!(!t.join("y/b").exists(), "the link was made");
+    assert!(
+        result.is_err(),
+        "the restore succeeded with y/b missing from the destination"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-restore-6): the extended attributes of a read-only
+/// file and directory are restored, by a restore not running as root too:
+/// `user.*` attributes need write permission, so they go on before the mode
+/// takes it away.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_keeps_xattrs_of_read_only_entries(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("f"), "f")?;
+    fs::create_dir(s.join("d"))?;
+    fs::write(s.join("d/g"), "g")?;
+    if xattr::set(s.join("f"), "user.tag", b"file").is_err() {
+        eprintln!("skipped: no user xattrs in {}", s.display());
+        return Ok(());
+    }
+    xattr::set(s.join("d"), "user.tag", b"dir")?;
+    mode(&s.join("f"), 0o444)?;
+    mode(&s.join("d"), 0o555)?;
+    let repo = backed_up(set_up_repo?, s);
+    mode(&s.join("d"), 0o755)?;
+    let repo = repo?;
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    let result = restore_counting(&repo, target.path(), RestoreOptions::default());
+    let got = |name: &str| xattr::get(t.join(name), "user.tag");
+    let (f, d) = (got("f"), got("d"));
+    let modes = (
+        fs::metadata(t.join("f"))?.mode() & 0o7777,
+        fs::metadata(t.join("d"))?.mode() & 0o7777,
+    );
+    mode(&t.join("d"), 0o755)?;
+    assert_eq!(modes, (0o444, 0o555));
+    assert_eq!(
+        (f?, d?),
+        (Some(b"file".to_vec()), Some(b"dir".to_vec())),
+        "(f's, d's) user.tag (the restore: {result:?})"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-restore-7): a restore not running as root writes a
+/// changed file over the read-only one an older restore left, as BackOtter's
+/// restic does. Not as root, who may write it anyway.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_rewrites_a_read_only_file(
+    set_up_repo: Result<RepoOpen>,
+    #[from(set_up_repo)] newer_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    let source = tempdir()?;
+    let f = source.path().join("f");
+    fs::write(&f, "older")?;
+    mode(&f, 0o444)?;
+    let older = backed_up(set_up_repo?, source.path())?;
+    mode(&f, 0o644)?;
+    fs::write(&f, "newer contents")?;
+    mode(&f, 0o444)?;
+    let newer = backed_up(newer_repo?, source.path())?;
+
+    let target = tempdir()?;
+    let restored = target.path().join("test/f");
+    restore_to(&older, target.path(), RestoreOptions::default())?;
+    assert_eq!(fs::read_to_string(&restored)?, "older");
+    assert_eq!(fs::metadata(&restored)?.mode() & 0o7777, 0o444);
+    restore_to(&newer, target.path(), RestoreOptions::default())?;
+    assert_eq!(fs::read_to_string(&restored)?, "newer contents");
+    assert_eq!(fs::metadata(&restored)?.mode() & 0o7777, 0o444);
+    Ok(())
+}
