@@ -941,6 +941,83 @@ fn test_restore_clone_from_holding_the_destination(set_up_repo: Result<RepoOpen>
     Ok(())
 }
 
+/// BackOtter: with root, on a loop XFS: `--exact --clone-from` gives each
+/// file the holes it had at backup, not those of the file cloned into it,
+/// which holds the same contents: a file that had holes has them, and one
+/// that had none (written whole, or preallocated) has all its blocks.
+#[rstest]
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn test_restore_clone_from_keeps_holes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let Some(xfs) = loop_xfs()? else {
+        return Ok(());
+    };
+    // Two pairs of files of the same contents, one of each pair with holes.
+    // Of each pair the first by name is the one cloned.
+    let source = xfs.mnt.join("source");
+    fs::create_dir(&source)?;
+    let data = vec![1_u8; 1 << 20];
+    fs::write(
+        source.join("a-dense"),
+        [data.as_slice(), &vec![0; 3 << 20]].concat(),
+    )?;
+    let mut f = File::create(source.join("b-sparse"))?;
+    f.write_all(&data)?;
+    f.set_len(4 << 20)?;
+    File::create(source.join("c-truncated"))?.set_len(2 << 20)?;
+    let f = File::create(source.join("d-preallocated"))?;
+    // SAFETY: f is an open file.
+    assert_eq!(unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, 2 << 20) }, 0);
+    for name in ["a-dense", "b-sparse", "c-truncated", "d-preallocated"] {
+        File::open(source.join(name))?.sync_all()?;
+    }
+    let repo = backed_up(set_up_repo?, &source)?;
+
+    // Whether each file in `dir` has all its blocks.
+    let allocation = |dir: &Path| -> Result<Vec<(&str, bool)>> {
+        ["a-dense", "b-sparse", "c-truncated", "d-preallocated"]
+            .into_iter()
+            .map(|name| Ok((name, allocated(&dir.join(name))?)))
+            .collect()
+    };
+    let want = [
+        ("a-dense", true),
+        ("b-sparse", false),
+        ("c-truncated", false),
+        ("d-preallocated", true),
+    ];
+    assert_eq!(allocation(&source)?, want, "the source");
+
+    // Restored without cloning: as the source.
+    let seed = xfs.mnt.join("seed");
+    restore_to(&repo, &seed, RestoreOptions::default())?;
+    let seed = seed.join("test");
+    assert_eq!(allocation(&seed)?, want, "restored");
+
+    // And again, elsewhere, cloning from that.
+    let out = xfs.mnt.join("out");
+    let node = repo.node_from_snapshot_path("latest:test", |_| true)?;
+    let sources = repo.clone_sources(&node, &seed, Some(&out))?;
+    let dest = LocalDestination::new(
+        out.to_str().expect("restore path is valid utf-8"),
+        true,
+        false,
+    )?
+    .with_clone_sources(sources);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let snap = repo.get_snapshot_from_str("latest", |_| true)?;
+    let opts = RestoreOptions::default()
+        .exact(true)
+        .origin(SnapshotOrigin::of(&snap));
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    assert!(plan.cloned_size > 0, "nothing cloned");
+    _ = repo.restore(plan, &opts, ls, &dest)?;
+    assert_eq!(allocation(&out)?, want, "cloned from the restored files");
+    Ok(())
+}
+
 /// BackOtter: backs up `source` (as `test`) into `repo`, for the `--exact`
 /// tests below.
 #[cfg(not(windows))]
