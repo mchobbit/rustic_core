@@ -699,4 +699,18 @@ mod tests {
         let json = serde_json::to_string(&node).unwrap();
         assert!(json.contains("\"device\":258"), "{json}");
     }
+
+    /// restic writes any time up to the end of year 9999, a "never" mtime
+    /// say; jiff's latest instant is 9999-12-30T22:00:00Z. One such time
+    /// must not make its tree unreadable, and every file in it unrestorable.
+    #[test]
+    fn restic_time_past_jiff_range_reads() {
+        let json = r#"{"nodes":[
+            {"name":"keep","type":"file","mtime":"2001-09-09T01:46:40Z","content":[]},
+            {"name":"never","type":"file","mtime":"9999-12-31T22:30:00Z","content":[]}
+        ]}"#;
+        let tree: Result<crate::blob::tree::Tree, _> = serde_json::from_str(json);
+        let tree = tree.unwrap_or_else(|err| panic!("the tree doesn't read: {err}"));
+        assert_eq!(tree.nodes.len(), 2);
+    }
 }

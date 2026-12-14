@@ -2796,3 +2796,34 @@ fn test_restore_rewrites_a_read_only_file(
     assert_eq!(fs::metadata(&restored)?.mode() & 0o7777, 0o444);
     Ok(())
 }
+
+/// BackOtter: the directories above `--as-path` are nodes rustic makes,
+/// with nothing from a disk: a restore must not take them to say the
+/// directory at the destination had no flags.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_as_path_parents_keep_their_flags(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use rustic_core::PathList;
+
+    let source = tempdir()?;
+    fs::write(source.path().join("a"), "a")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from_str("home/m/docs")?);
+    let paths = PathList::from_iter(Some(source.path().to_path_buf()));
+    let _snapshot = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+
+    let target = tempdir()?;
+    let home = target.path().join("home/m");
+    fs::create_dir_all(&home)?;
+    if !chattr("+dA", &home) {
+        eprintln!("skipped: no inode flags here (TMPDIR)");
+        return Ok(());
+    }
+    assert!(has_attr(&home, 'd') && has_attr(&home, 'A'));
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    assert_eq!(fs::read_to_string(home.join("docs/a"))?, "a");
+    let (d, a) = (has_attr(&home, 'd'), has_attr(&home, 'A'));
+    assert!(d && a, "home/m, above --as-path, kept d: {d}, A: {a}");
+    Ok(())
+}
