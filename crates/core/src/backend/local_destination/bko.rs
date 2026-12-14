@@ -1102,4 +1102,57 @@ mod tests {
         );
         assert!(m.blocks() * 512 <= max, "{} > {max}", m.blocks() * 512);
     }
+
+    /// BackOtter: `BKO_TEST_NFS_DIR` names a directory on an NFS mount of a
+    /// file system with 4 KiB blocks: a file restored sparse there keeps the
+    /// holes its source had between blocks of 4 KiB, not only those as large
+    /// as the mount's transfer size.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_sparse_nfs_keeps_small_holes() {
+        use std::os::unix::fs::MetadataExt;
+
+        use nix::sys::statfs::{NFS_SUPER_MAGIC, statfs};
+
+        let Some(dir) = std::env::var_os("BKO_TEST_NFS_DIR") else {
+            eprintln!("BKO_TEST_NFS_DIR not set");
+            return;
+        };
+        let dir = tempfile::tempdir_in(dir).unwrap();
+        assert_eq!(
+            statfs(dir.path()).unwrap().filesystem_type(),
+            NFS_SUPER_MAGIC,
+            "not NFS"
+        );
+        let dest = LocalDestination::new(dir.path().to_str().unwrap(), false, false).unwrap();
+        // 16 MiB in blobs of 1 MiB, with 4 KiB of data every 512 KiB.
+        let mut blob = vec![0_u8; 1 << 20];
+        blob[..4096].fill(1);
+        blob[512 << 10..(512 << 10) + 4096].fill(1);
+        // Written as a restore writes a file it restores sparse, by blocks of
+        // `block` bytes (None: the size the restore takes): that size and the
+        // bytes allocated.
+        let restored = |name: &str, block: Option<u64>| {
+            let file = dest.set_length(name, 16 << 20, true).unwrap();
+            let block = block.unwrap_or_else(|| osattrs::hole_block_size(&file));
+            for i in 0..16_u64 {
+                LocalDestination::write_sparse_at(&file, i << 20, &blob, block).unwrap();
+            }
+            file.sync_all().unwrap();
+            drop(file);
+            let m = fs::metadata(dir.path().join(name)).unwrap();
+            (block, m.blocks() * 512)
+        };
+        // The server keeps holes between blocks of 4 KiB.
+        let (_, by_4k) = restored("by-4k", Some(4096));
+        assert!(
+            by_4k <= 1 << 20,
+            "the server keeps no such holes: {by_4k} bytes allocated"
+        );
+        let (block, allocated) = restored("as-restored", None);
+        assert!(
+            allocated <= 1 << 20,
+            "block {block}: {allocated} bytes allocated for 128 KiB of data ({by_4k} by 4 KiB)"
+        );
+    }
 }
