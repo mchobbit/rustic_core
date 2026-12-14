@@ -1457,6 +1457,51 @@ mod tests {
         assert!(!filled.changed);
     }
 
+    /// `BKO_TEST_ZFS_COPIES_DIR` names a directory on ZFS with `copies=2` and
+    /// `compression=off`: a file with a hole and data in more than half of
+    /// it, whose blocks (both copies) cover its size, still has holes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn has_holes_zfs_copies() {
+        use std::os::unix::fs::FileExt;
+
+        let Some(dir) = std::env::var_os("BKO_TEST_ZFS_COPIES_DIR") else {
+            eprintln!("BKO_TEST_ZFS_COPIES_DIR not set");
+            return;
+        };
+        let dir = tempfile::tempdir_in(dir).unwrap();
+        let path = dir.path().join("image");
+        let len: u64 = 8 << 20;
+        let f = File::create(&path).unwrap();
+        f.set_len(len).unwrap();
+        f.write_all_at(&vec![1_u8; 6 << 20], 0).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        // ZFS counts a file's blocks once their transaction group is written.
+        let mut m = std::fs::symlink_metadata(&path).unwrap();
+        for _ in 0..300 {
+            if !maybe_sparse(len, m.blocks()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            m = std::fs::symlink_metadata(&path).unwrap();
+        }
+        let f = File::open(&path).unwrap();
+        assert_eq!(fs_type(&f), Some(ZFS_SUPER_MAGIC), "not ZFS");
+        assert!(
+            !maybe_sparse(len, m.blocks()),
+            "one copy: {} blocks for {len} bytes",
+            m.blocks()
+        );
+        assert!(seek::seek_hole(&f).unwrap() < len, "no hole");
+        assert!(
+            has_holes(&path, &m, Some(&f)),
+            "{} blocks for {len} bytes, SEEK_HOLE at {}: no holes found",
+            m.blocks(),
+            seek::seek_hole(&f).unwrap()
+        );
+    }
+
     /// `BKO_TEST_BTRFS_DIR` names a directory on btrfs: a file is only sized
     /// by `preallocate`, and its holes are neither filled nor counted; a
     /// NOCOW file (`chattr +C`) is allocated, and its holes filled.
