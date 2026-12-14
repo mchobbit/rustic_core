@@ -2307,3 +2307,157 @@ fn test_restore_directory_onto_a_file_is_refused(set_up_repo: Result<RepoOpen>) 
     );
     Ok(())
 }
+
+/// BackOtter: with root, on a loop XFS: a second restore over the first
+/// keeps the ACLs of a node from a file system that lists each once
+/// (`system.posix_acl_*`: ext4, btrfs, tmpfs). XFS shows root the same ACL a
+/// second time, as `trusted.SGI_ACL_FILE` and `trusted.SGI_ACL_DEFAULT`, and
+/// removing that name removes the ACL.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_xfs_keeps_acls(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let Some(xfs) = loop_xfs()? else {
+        return Ok(());
+    };
+    // A POSIX ACL as its extended attribute holds it: version 2, then tag,
+    // permissions and id of user::rw-, user:1234:rw-, group::r--, mask::rw-
+    // and other::r--.
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01_u16, 6_u16, u32::MAX),
+        (0x02, 6, 1234),
+        (0x04, 4, u32::MAX),
+        (0x10, 6, u32::MAX),
+        (0x20, 4, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let acls = [
+        ("report", "system.posix_acl_access"),
+        ("shared", "system.posix_acl_default"),
+    ];
+    let source = tempdir()?;
+    fs::write(source.path().join("report"), "report")?;
+    fs::create_dir(source.path().join("shared"))?;
+    for (name, attr) in acls {
+        xattr::set(source.path().join(name), attr, &acl)?;
+    }
+    let repo = backed_up(set_up_repo?, source.path())?;
+    // As a backup from ext4 has them, wherever TMPDIR is.
+    let system_names_only = |mut node: rustic_core::repofile::Node| {
+        node.meta
+            .extended_attributes
+            .retain(|a| !a.name.starts_with("trusted.SGI_ACL_"));
+        node
+    };
+    let dst = xfs.mnt.join("dst");
+    let opts = RestoreOptions::default().origin(SnapshotOrigin::BackOtter);
+    for restore in 1..=2 {
+        restore_with(&repo, &dst, opts, system_names_only)?;
+        for (name, attr) in acls {
+            assert_eq!(
+                xattr::get(dst.join("test").join(name), attr)?.as_ref(),
+                Some(&acl),
+                "restore {restore}: {attr} of {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// BackOtter: a restore not run as root gives a read-only file and directory
+/// their `user.*` extended attributes: Linux wants write permission on the
+/// inode for each, which the mode takes away.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_xattrs_of_read_only(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: root may write them whatever the mode is");
+        return Ok(());
+    }
+    // A writable file as the control, then the read-only ones.
+    let entries = [("rw", 0o644), ("ro", 0o444), ("rodir", 0o555)];
+    let source = tempdir()?;
+    fs::write(source.path().join("rw"), "rw")?;
+    fs::write(source.path().join("ro"), "ro")?;
+    fs::create_dir(source.path().join("rodir"))?;
+    for (name, mode) in entries {
+        let path = source.path().join(name);
+        if xattr::set(&path, "user.origin", name.as_bytes()).is_err() {
+            eprintln!("skipped: no user extended attributes in TMPDIR");
+            return Ok(());
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    }
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let target = tempdir()?;
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    for (name, mode) in entries {
+        let path = target.path().join("test").join(name);
+        assert_eq!(fs::metadata(&path)?.mode() & 0o7777, mode, "{name}");
+        assert_eq!(
+            xattr::get(&path, "user.origin")?.as_deref(),
+            Some(name.as_bytes()),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+/// BackOtter: the project ID of the file or directory at `path` on XFS, as
+/// `xfs_io`'s stat shows it.
+#[cfg(target_os = "linux")]
+fn xfs_projid(path: &Path) -> u32 {
+    let out = std::process::Command::new("xfs_io")
+        .args(["-r", "-c", "stat"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    out.lines()
+        .find_map(|l| l.strip_prefix("fsxattr.projid = "))
+        .and_then(|id| id.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no projid for {}: {out}", path.display()))
+}
+
+/// BackOtter: with root, on a loop XFS: a symlink of a project's tree comes
+/// back in that project, as the files beside it do, and can be given another
+/// name there, as in the source. XFS refuses that (`EXDEV`) for an inode of
+/// another project than a `+P` directory's, and a symlink's can't be set
+/// once it is made: its directory has to have the ID before.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_xfs_symlink_project(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::process::Command;
+
+    let Some(xfs) = loop_xfs()? else {
+        return Ok(());
+    };
+    let source = xfs.mnt.join("src");
+    let proj = source.join("proj");
+    fs::create_dir_all(&proj)?;
+    assert!(ok(Command::new("xfs_io")
+        .args(["-c", "chproj 42", "-c", "chattr +P"])
+        .arg(&proj)));
+    fs::write(proj.join("f"), "f")?;
+    std::os::unix::fs::symlink("f", proj.join("sym"))?;
+    fs::hard_link(proj.join("sym"), proj.join("sym2"))?;
+    fs::remove_file(proj.join("sym2"))?;
+
+    let repo = backed_up(set_up_repo?, &source)?;
+    let dst = xfs.mnt.join("dst");
+    restore_to(&repo, &dst, RestoreOptions::default())?;
+    let proj = dst.join("test/proj");
+    assert_eq!(xfs_projid(&proj), 42, "proj");
+    assert_eq!(xfs_projid(&proj.join("f")), 42, "f");
+    let linked = fs::hard_link(proj.join("sym"), proj.join("sym2"));
+    assert!(
+        linked.is_ok(),
+        "another name for the restored symlink: {linked:?}"
+    );
+    Ok(())
+}
