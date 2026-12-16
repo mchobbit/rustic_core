@@ -32,6 +32,8 @@ mod integration {
     #[cfg(target_os = "linux")]
     mod bko_tmpdir;
     mod check;
+    #[cfg(not(windows))]
+    mod check_new;
     mod chunker;
     mod copy;
     mod dump;

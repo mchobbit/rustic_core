@@ -13,7 +13,7 @@ use derive_setters::Setters;
 use displaydoc::Display;
 use itertools::Itertools;
 use jiff::Zoned;
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use rand::{Rng, prelude::SliceRandom, rng};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use thiserror::Error;
@@ -201,6 +201,162 @@ pub struct CheckOptions {
         clap(long, default_value = "all", requires = "read_data")
     )]
     pub read_data_subset: ReadSubsetOption,
+
+    /// Read in full the packs each checked snapshot adds over its parents (those its backup used); --read-data-subset then chooses among the other packs only. A snapshot without a parent in the repository has all its packs read
+    #[cfg_attr(feature = "clap", clap(long, requires = "read_data"))]
+    pub read_data_new: bool,
+}
+
+/// BackOtter (`--read-data-new`): a checked snapshot's tree and the trees of
+/// the parents whose packs it is read over.
+#[derive(Clone, Debug)]
+pub(crate) struct ReadOver {
+    /// The checked snapshot's tree
+    pub(crate) tree: TreeId,
+    /// Its parents' trees (empty: no parent, every pack of the snapshot is new)
+    pub(crate) parents: Vec<TreeId>,
+}
+
+/// BackOtter (`--read-data-new`): which packs are read in full.
+#[derive(Debug)]
+enum NewPacks {
+    /// `--read-data-new` not given: `--read-data-subset` chooses among all packs.
+    Off,
+    /// Every pack is read in full (no parents given, or a snapshot's own packs
+    /// couldn't be listed).
+    All,
+    /// These are read in full; `--read-data-subset` chooses among the rest.
+    Only(BTreeSet<PackId>),
+}
+
+impl NewPacks {
+    /// Whether the pack is one the snapshots add (read even if `check_trees`
+    /// didn't list it: a pack holding only a root tree).
+    fn contains(&self, id: &PackId) -> bool {
+        match self {
+            Self::Off | Self::All => false,
+            Self::Only(new) => new.contains(id),
+        }
+    }
+
+    /// The packs to read out of `packs`.
+    fn select(
+        &self,
+        subset: ReadSubsetOption,
+        packs: impl IntoIterator<Item = IndexPack>,
+        rng: &mut impl Rng,
+    ) -> Vec<IndexPack> {
+        match self {
+            Self::Off => subset.apply_with_rng(packs, rng),
+            Self::All => {
+                info!("reading every pack in full");
+                packs.into_iter().collect()
+            }
+            Self::Only(new) => {
+                let (mut read, rest): (Vec<_>, Vec<_>) =
+                    packs.into_iter().partition(|p| new.contains(&p.id));
+                let (n_new, n_rest) = (read.len(), rest.len());
+                let rest = subset.apply_with_rng(rest, rng);
+                info!(
+                    "reading the {n_new} packs the snapshots add in full, and {} of the other {n_rest}",
+                    rest.len()
+                );
+                read.extend(rest);
+                read
+            }
+        }
+    }
+}
+
+/// BackOtter (`--read-data-new`): the packs holding the trees under `trees`
+/// (their own included) and their files' data.  Blobs the index lacks are
+/// left out (`check_trees` reports them).
+fn tree_packs<S: Open>(
+    repo: &Repository<S>,
+    be: &impl DecryptReadBackend,
+    index: &impl ReadGlobalIndex,
+    trees: Vec<TreeId>,
+    what: &str,
+) -> RusticResult<BTreeSet<PackId>> {
+    let mut packs: BTreeSet<_> = trees
+        .iter()
+        .filter_map(|id| index.get_tree(id))
+        .map(|entry| entry.pack)
+        .collect();
+    let p = repo.progress_counter(what);
+    let mut tree_streamer = TreeStreamerOnce::new(be, index, trees, p)?;
+    while let Some((_, tree)) = tree_streamer.next().transpose()? {
+        for node in tree.nodes {
+            match node.node_type {
+                NodeType::File => {
+                    for id in node.content.iter().flatten() {
+                        if let Some(entry) = index.get_data(id) {
+                            _ = packs.insert(entry.pack);
+                        }
+                    }
+                }
+                NodeType::Dir => {
+                    if let Some(entry) = node.subtree.and_then(|id| index.get_tree(&id)) {
+                        _ = packs.insert(entry.pack);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(packs)
+}
+
+/// BackOtter (`--read-data-new`): the packs each snapshot of `over` uses
+/// that none of its parents uses.  A snapshot whose parents' packs can't be
+/// listed has all its packs read; one whose own packs can't be, every pack.
+fn new_packs<S: Open>(
+    repo: &Repository<S>,
+    be: &impl DecryptReadBackend,
+    index: &impl ReadGlobalIndex,
+    over: &[ReadOver],
+) -> NewPacks {
+    let mut new = BTreeSet::new();
+    for snap in over {
+        let own = match tree_packs(
+            repo,
+            be,
+            index,
+            vec![snap.tree],
+            "listing the snapshot's packs...",
+        ) {
+            Ok(own) => own,
+            Err(err) => {
+                warn!(
+                    "can't list the packs of tree {}, reading every pack in full: {}",
+                    snap.tree,
+                    err.display_log()
+                );
+                return NewPacks::All;
+            }
+        };
+        let base = if snap.parents.is_empty() {
+            BTreeSet::new()
+        } else {
+            tree_packs(
+                repo,
+                be,
+                index,
+                snap.parents.clone(),
+                "listing its parents' packs...",
+            )
+            .unwrap_or_else(|err| {
+                warn!(
+                    "can't list the packs of tree {}'s parents, reading all its packs in full: {}",
+                    snap.tree,
+                    err.display_log()
+                );
+                BTreeSet::new()
+            })
+        };
+        new.extend(own.difference(&base).copied());
+    }
+    NewPacks::Only(new)
 }
 
 /// Runs the `check` command
@@ -227,6 +383,17 @@ pub(crate) fn check_repository<S: Open>(
     repo: &Repository<S>,
     opts: CheckOptions,
     trees: Vec<TreeId>,
+) -> RusticResult<CheckResults> {
+    check_repository_over(repo, opts, trees, None)
+}
+
+/// Runs the `check` command; with `--read-data-new`, `over` names the
+/// parents of each checked snapshot (None: every pack is read in full).
+pub(crate) fn check_repository_over<S: Open>(
+    repo: &Repository<S>,
+    opts: CheckOptions,
+    trees: Vec<TreeId>,
+    over: Option<&[ReadOver]>,
 ) -> RusticResult<CheckResults> {
     let be = repo.dbe();
     let cache = repo.cache();
@@ -287,14 +454,24 @@ pub(crate) fn check_repository<S: Open>(
         .unwrap_or_default();
 
     if opts.read_data {
+        // BackOtter: --read-data-new
+        let new = match (opts.read_data_new, over) {
+            (false, _) => NewPacks::Off,
+            (true, None) => NewPacks::All,
+            (true, Some(over)) => new_packs(repo, be, &index_be, over),
+        };
+
         let packs = index_be
             .into_index()
             .into_iter()
             .filter(|p| !missing_packs.contains_key(&p.id))
-            .filter(|p| packs.contains(&p.id));
+            .filter(|p| packs.contains(&p.id) || new.contains(&p.id));
 
         debug!("using read-data-subset {:?}", opts.read_data_subset);
-        let packs = opts.read_data_subset.apply(packs);
+        let packs = match &new {
+            NewPacks::Off => opts.read_data_subset.apply(packs),
+            new => new.select(opts.read_data_subset, packs, &mut rng()),
+        };
 
         repo.warm_up_wait(packs.iter().map(|pack| pack.id))?;
 
@@ -1144,5 +1321,46 @@ mod tests {
         run_with("5/5");
 
         assert!(all_packs.is_empty());
+    }
+
+    /// BackOtter: `--read-data-new` reads the new packs in full and lets the
+    /// subset choose among the rest only; off, it is the subset alone.
+    #[rstest]
+    #[case("3/7")]
+    #[case("all")]
+    #[case("5%")]
+    fn test_read_new_select(#[case] s: &str) {
+        let packs = test_packs(&mut rng());
+        let ids =
+            |packs: &[IndexPack]| -> BTreeSet<PackId> { packs.iter().map(|p| p.id).collect() };
+        let new: BTreeSet<_> = packs.iter().step_by(10).map(|p| p.id).collect();
+        let subset: ReadSubsetOption = s.parse().unwrap();
+
+        let chosen = ids(&NewPacks::Only(new.clone()).select(subset, packs.clone(), &mut rng()));
+        assert!(new.is_subset(&chosen));
+        let rest: Vec<_> = packs
+            .iter()
+            .filter(|p| !new.contains(&p.id))
+            .cloned()
+            .collect();
+        let rest_chosen = ids(&subset.apply_with_rng(rest, &mut rng()));
+        assert_eq!(chosen, new.union(&rest_chosen).copied().collect());
+        if let ReadSubsetOption::IdSubSet((n, m)) = subset {
+            for p in &packs {
+                if !new.contains(&p.id) {
+                    assert_eq!(chosen.contains(&p.id), p.id.as_u32() % m == n);
+                }
+            }
+        }
+
+        let off = ids(&NewPacks::Off.select(subset, packs.clone(), &mut rng()));
+        assert_eq!(off, ids(&subset.apply_with_rng(packs.clone(), &mut rng())));
+
+        let all = NewPacks::All.select(subset, packs.clone(), &mut rng());
+        assert_eq!(ids(&all), ids(&packs));
+
+        assert!(NewPacks::Only(new).contains(&packs[0].id));
+        assert!(!NewPacks::Off.contains(&packs[0].id));
+        assert!(!NewPacks::All.contains(&packs[0].id));
     }
 }

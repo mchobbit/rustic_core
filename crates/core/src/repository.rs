@@ -15,7 +15,7 @@ use std::{
 use bytes::Bytes;
 use derive_setters::Setters;
 use jiff::SignedDuration;
-use log::info;
+use log::{info, warn};
 use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
@@ -39,7 +39,7 @@ use crate::{
     commands::{
         self,
         backup::BackupOptions,
-        check::{CheckOptions, CheckResults, check_repository},
+        check::{CheckOptions, CheckResults, ReadOver, check_repository, check_repository_over},
         config::{ConfigOptions, save_config_hot},
         copy::CopySnapshot,
         key::{KeyOptions, add_current_key_to_repo},
@@ -1058,6 +1058,72 @@ impl<S: Open> Repository<S> {
         trees: Vec<TreeId>,
     ) -> RusticResult<CheckResults> {
         check_repository(self, opts, trees)
+    }
+
+    /// BackOtter: check the repository and the given snapshots.  With
+    /// `read_data` and `read_data_new`, the packs each snapshot uses that its
+    /// parents don't are read in full, and `read_data_subset` chooses among
+    /// the others.  The parents are `parents` when given (for every
+    /// snapshot), else those each snapshot's backup recorded (`parents`, or
+    /// `parent`).  A recorded parent no longer in the repository is left out,
+    /// so its packs are read too; a snapshot with no parent has all its packs
+    /// read.  Without `read_data_new` this is `check_with_trees` of the
+    /// snapshots' trees.
+    ///
+    /// # Arguments
+    ///
+    /// * `opts` - The options to use
+    /// * `snaps` - The snapshots to check
+    /// * `parents` - The parents to read the snapshots over, instead of their
+    ///   recorded ones
+    ///
+    /// # Errors
+    ///
+    /// * As `check_with_trees`
+    pub fn check_with_snapshots(
+        &self,
+        opts: CheckOptions,
+        snaps: &[SnapshotFile],
+        parents: Option<&[SnapshotFile]>,
+    ) -> RusticResult<CheckResults> {
+        let trees = snaps.iter().map(|snap| snap.tree).collect();
+        if !(opts.read_data && opts.read_data_new) {
+            return check_repository(self, opts, trees);
+        }
+        let over: Vec<_> = snaps
+            .iter()
+            .map(|snap| ReadOver {
+                tree: snap.tree,
+                parents: parents.map_or_else(
+                    || self.recorded_parent_trees(snap),
+                    |parents| parents.iter().map(|parent| parent.tree).collect(),
+                ),
+            })
+            .collect();
+        check_repository_over(self, opts, trees, Some(&over))
+    }
+
+    /// BackOtter: the trees of the parents `snap`'s backup recorded, those
+    /// still in the repository.
+    fn recorded_parent_trees(&self, snap: &SnapshotFile) -> Vec<TreeId> {
+        let ids = if snap.parents.is_empty() {
+            snap.parent.iter().copied().collect()
+        } else {
+            snap.parents.clone()
+        };
+        ids.iter()
+            .filter_map(|id| match self.dbe().get_file::<SnapshotFile>(id) {
+                Ok(parent) => Some(parent.tree),
+                Err(err) => {
+                    warn!(
+                        "snapshot {}: parent {id} can't be read, its packs are read in full: {}",
+                        snap.id,
+                        err.display_log()
+                    );
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Get the plan about what should be pruned and/or repacked.

@@ -1895,6 +1895,54 @@ stock rustic and restic read it.
 Tests: `archiver/add_files.rs` (8 unit tests), `tests/integration/add_file.rs`
 (5). Since 0.14.0+backotter.5.
 
+### `check --read-data-new`
+
+BackOtter's bko-backup (backotter's `docs/design/bko-backup.md`, open
+question 4) reads back each new snapshot before it drops its
+`bko-unchecked` tag, daily, often against a REST server: all of
+`--read-data` would read the whole machine every day, and
+`--read-data-subset n/m` alone would read only about one in m of the
+packs the backup just wrote. `CheckOptions::read_data_new` (`check
+--read-data --read-data-new`, which needs `--read-data`) splits the
+packs `--read-data` would read in two:
+
+- the packs each checked snapshot uses (its trees, its own root tree
+  included, and its files' data) that none of its parents uses are read
+  in full, whatever `--read-data-subset` says;
+- `--read-data-subset` chooses among the rest only (`all`, the default,
+  reads them all, so `--read-data-new` alone reads what `--read-data`
+  does, and the root trees' packs).
+
+Its parents are those its backup recorded (the snapshot's `parents`,
+else `parent`), or the snapshots `Repository::check_with_snapshots` is
+given in their stead (rustic's `--read-data-parent`), the same for every
+checked snapshot. Every fallback reads more, never less: a recorded
+parent that can't be read (forgotten, or its ID changed by a tag change
+since) is left out, so the packs it shared are read too; a snapshot with
+no parent has all its packs read; a parent whose trees can't be walked
+counts as none; a checked snapshot whose own trees can't be walked
+(which `check_trees` reports as an error anyway) has every pack read;
+and `check_with_trees` and `check`, which know no parents, read every
+pack under `--read-data-new`. A pack a snapshot shares with its parent
+counts as checked by an earlier run: by the parent's own full read of
+the packs it added, or by the rotation of `n/m` over the days (the
+caller's to choose: BackOtter's bko-backup gives its newest checked
+snapshot, `--read-data-parent`, whichever parent the backup took). The selection is logged ("reading the N packs
+the snapshots add in full, and K of the other R").
+
+Without `--read-data-new` nothing changes: `check_repository` reads what
+it read before (`NewPacks::Off` is `--read-data-subset` over the same
+packs). The tree walks are a second pass over the checked snapshot's
+trees and one over its parents'; nothing else is read twice.
+
+Tests: `commands/check.rs` `test_read_new_select` (3 cases),
+`tests/integration/check_new.rs` (5: a damaged pack the snapshot adds is
+caught under a subset that reads no other pack, and missed by that
+subset alone; every pack the backup wrote is read; a damaged pack shared
+with the parent is caught when the subset takes it, and only then; no
+parent, given parents, `check_with_trees`, a forgotten parent). Since
+0.14.0+backotter.9.
+
 ## Base: rustic_core 0.14.0
 
 Since 2026-11-22 the branch is on rustic_core-v0.14.0 (bf1de63, #545;
@@ -1966,6 +2014,10 @@ it is in (`error: archival /usr/bin: ...` for `/usr/bin/ld.gold`; the
 archiver's items carry their tree's path), now by its own path in the
 snapshot, as an open error already named it (by its path in the source).
 The repository format and the nodes are as in .7.
+0.14.0+backotter.9 is .8 with `check --read-data-new` (above): the packs
+a snapshot adds over its parents read in full, `--read-data-subset` over
+the rest. Nothing else changes: the repository format, the nodes, the
+restore output and every check without the option are as in .8.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
