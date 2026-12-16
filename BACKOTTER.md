@@ -1927,7 +1927,14 @@ pack under `--read-data-new`. A pack a snapshot shares with its parent
 counts as checked by an earlier run: by the parent's own full read of
 the packs it added, or by the rotation of `n/m` over the days (the
 caller's to choose: BackOtter's bko-backup gives its newest checked
-snapshot, `--read-data-parent`, whichever parent the backup took). The selection is logged ("reading the N packs
+snapshot, `--read-data-parent`, whichever parent the backup took). That
+holds for the packs a backup writes, which hold only blobs the index
+lacked, never one a parent uses; it fails for the packs `prune` (its
+repack of partly used and small packs) or a repair writes, which can mix
+a parent's blobs with the snapshot's in a pack no check has read: after
+one, the caller must read those packs, or the whole repository, before
+it relies on `--read-data-new` again (BackOtter's bko-backup reads the
+whole repository). The selection is logged ("reading the N packs
 the snapshots add in full, and K of the other R").
 
 Without `--read-data-new` nothing changes: `check_repository` reads what
