@@ -7,6 +7,7 @@ pub use status::*;
 
 use std::{
     cmp::Ordering,
+    collections::BTreeSet,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
@@ -39,7 +40,10 @@ use crate::{
     commands::{
         self,
         backup::BackupOptions,
-        check::{CheckOptions, CheckResults, ReadOver, check_repository, check_repository_over},
+        check::{
+            CheckOptions, CheckResults, ReadChoice, ReadOver, ReadSubsetOption, check_repository,
+            check_repository_over, check_repository_with,
+        },
         config::{ConfigOptions, save_config_hot},
         copy::CopySnapshot,
         key::{KeyOptions, add_current_key_to_repo},
@@ -67,6 +71,7 @@ use crate::{
         ConfigFile, KeyId, PathList, RepoFile, RepoId, SnapshotFile, SnapshotSummary, Tree,
         configfile::ConfigId,
         keyfile::{MasterKey, find_key_in_backend},
+        packfile::PackId,
         snapshotfile::SnapshotId,
     },
     repository::{
@@ -1101,6 +1106,56 @@ impl<S: Open> Repository<S> {
             })
             .collect();
         check_repository_over(self, opts, trees, Some(&over))
+    }
+
+    /// BackOtter: check the repository and the given trees, and read in full
+    /// exactly the packs `packs` names, and no other (rustic's
+    /// `--read-data-pack`; a caller that knows which packs a prune or a
+    /// repair wrote reads those instead of the whole repository).  A named
+    /// pack the index lacks, or that the index has and the backend doesn't,
+    /// is an error in the results (`NamedPackNotInIndex`,
+    /// `NamedPackNotInBackend`), never left out unread.  Every other check
+    /// (the index, the packs' list, the trees) is as `check_with_trees`.
+    ///
+    /// # Arguments
+    ///
+    /// * `opts` - The options to use: `read_data` set, `read_data_new` not,
+    ///   `read_data_subset` `all`
+    /// * `trees` - The trees to check
+    /// * `packs` - The packs to read (a pack named twice is read once)
+    ///
+    /// # Errors
+    ///
+    /// * `opts` doesn't read data, reads by `read_data_new` or by a subset,
+    ///   or `packs` is empty
+    /// * As `check_with_trees`
+    pub fn check_with_packs(
+        &self,
+        opts: CheckOptions,
+        trees: Vec<TreeId>,
+        packs: &[PackId],
+    ) -> RusticResult<CheckResults> {
+        let refuse = |why: &str| {
+            Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Can't read the named packs: {why}.",
+            )
+            .attach_context("why", why))
+        };
+        if !opts.read_data {
+            return refuse("read_data isn't set");
+        }
+        if opts.read_data_new {
+            return refuse("read_data_new chooses other packs");
+        }
+        if !matches!(opts.read_data_subset, ReadSubsetOption::All) {
+            return refuse("read_data_subset chooses other packs");
+        }
+        if packs.is_empty() {
+            return refuse("no pack is named");
+        }
+        let named: BTreeSet<PackId> = packs.iter().copied().collect();
+        check_repository_with(self, opts, trees, ReadChoice::Named(&named))
     }
 
     /// BackOtter: the trees of the parents `snap`'s backup recorded, those

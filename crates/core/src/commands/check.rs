@@ -217,7 +217,19 @@ pub(crate) struct ReadOver {
     pub(crate) parents: Vec<TreeId>,
 }
 
-/// BackOtter (`--read-data-new`): which packs are read in full.
+/// BackOtter: what chooses the packs `read_data` reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReadChoice<'a> {
+    /// `read_data_subset`, and with `read_data_new` the parents of each
+    /// checked snapshot (None: every pack is read in full).
+    Over(Option<&'a [ReadOver]>),
+    /// `--read-data-pack`: exactly these packs are read in full, and no
+    /// other; one the index or the backend lacks is an error.
+    Named(&'a BTreeSet<PackId>),
+}
+
+/// BackOtter (`--read-data-new`, `--read-data-pack`): which packs are read
+/// in full.
 #[derive(Debug)]
 enum NewPacks {
     /// `--read-data-new` not given: `--read-data-subset` chooses among all packs.
@@ -227,6 +239,8 @@ enum NewPacks {
     All,
     /// These are read in full; `--read-data-subset` chooses among the rest.
     Only(BTreeSet<PackId>),
+    /// `--read-data-pack`: these are read in full, and no other.
+    Named(BTreeSet<PackId>),
 }
 
 impl NewPacks {
@@ -235,7 +249,7 @@ impl NewPacks {
     fn contains(&self, id: &PackId) -> bool {
         match self {
             Self::Off | Self::All => false,
-            Self::Only(new) => new.contains(id),
+            Self::Only(new) | Self::Named(new) => new.contains(id),
         }
     }
 
@@ -262,6 +276,17 @@ impl NewPacks {
                     rest.len()
                 );
                 read.extend(rest);
+                read
+            }
+            Self::Named(named) => {
+                let read: Vec<_> = packs
+                    .into_iter()
+                    .filter(|p| named.contains(&p.id))
+                    .collect();
+                info!(
+                    "reading the {} named packs in full, and no other",
+                    read.len()
+                );
                 read
             }
         }
@@ -395,6 +420,16 @@ pub(crate) fn check_repository_over<S: Open>(
     trees: Vec<TreeId>,
     over: Option<&[ReadOver]>,
 ) -> RusticResult<CheckResults> {
+    check_repository_with(repo, opts, trees, ReadChoice::Over(over))
+}
+
+/// Runs the `check` command, `choice` choosing the packs `read_data` reads.
+pub(crate) fn check_repository_with<S: Open>(
+    repo: &Repository<S>,
+    opts: CheckOptions,
+    trees: Vec<TreeId>,
+    choice: ReadChoice<'_>,
+) -> RusticResult<CheckResults> {
     let be = repo.dbe();
     let cache = repo.cache();
     let hot_be = &repo.be_hot;
@@ -454,15 +489,29 @@ pub(crate) fn check_repository_over<S: Open>(
         .unwrap_or_default();
 
     if opts.read_data {
-        // BackOtter: --read-data-new
-        let new = match (opts.read_data_new, over) {
-            (false, _) => NewPacks::Off,
-            (true, None) => NewPacks::All,
-            (true, Some(over)) => new_packs(repo, be, &index_be, over),
+        // BackOtter: --read-data-new, --read-data-pack
+        let new = match choice {
+            ReadChoice::Named(named) => NewPacks::Named(named.clone()),
+            ReadChoice::Over(_) if !opts.read_data_new => NewPacks::Off,
+            ReadChoice::Over(None) => NewPacks::All,
+            ReadChoice::Over(Some(over)) => new_packs(repo, be, &index_be, over),
         };
 
-        let packs = index_be
-            .into_index()
+        let index_packs: Vec<IndexPack> = index_be.into_index().into_iter().collect();
+        if let NewPacks::Named(named) = &new {
+            // a named pack that can't be read is an error, never skipped
+            let indexed: BTreeSet<PackId> = index_packs.iter().map(|p| p.id).collect();
+            for id in named {
+                let id_hex = id.to_hex().as_str().to_string();
+                if !indexed.contains(id) {
+                    collector.add_error(CheckError::NamedPackNotInIndex { id_hex });
+                } else if missing_packs.contains_key(id) {
+                    collector.add_error(CheckError::NamedPackNotInBackend { id_hex });
+                }
+            }
+        }
+
+        let packs = index_packs
             .into_iter()
             .filter(|p| !missing_packs.contains_key(&p.id))
             .filter(|p| packs.contains(&p.id) || new.contains(&p.id));
@@ -1060,6 +1109,10 @@ pub enum CheckError {
     },
     /// pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.
     PackNotReferenced { id: Id },
+    /// pack {id_hex}: named to be read, but the index has no such pack
+    NamedPackNotInIndex { id_hex: String },
+    /// pack {id_hex}: named to be read, but it is not in the repository, only in the index
+    NamedPackNotInBackend { id_hex: String },
     /// hot pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.
     HotPackNotReferenced { id: PackId },
     /// pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. To repair: 'rustic repair index'.
@@ -1358,6 +1411,12 @@ mod tests {
 
         let all = NewPacks::All.select(subset, packs.clone(), &mut rng());
         assert_eq!(ids(&all), ids(&packs));
+
+        // --read-data-pack: exactly the named packs, whatever the subset
+        let named = ids(&NewPacks::Named(new.clone()).select(subset, packs.clone(), &mut rng()));
+        assert_eq!(named, new);
+        assert!(NewPacks::Named(new.clone()).contains(&packs[0].id));
+        assert!(!NewPacks::Named(new.clone()).contains(&packs[1].id));
 
         assert!(NewPacks::Only(new).contains(&packs[0].id));
         assert!(!NewPacks::Off.contains(&packs[0].id));

@@ -1934,7 +1934,8 @@ repack of partly used and small packs) or a repair writes, which can mix
 a parent's blobs with the snapshot's in a pack no check has read: after
 one, the caller must read those packs, or the whole repository, before
 it relies on `--read-data-new` again (BackOtter's bko-backup reads the
-whole repository). The selection is logged ("reading the N packs
+packs the prune wrote, `check_with_packs` below, or the whole repository
+when it can't tell which they are). The selection is logged ("reading the N packs
 the snapshots add in full, and K of the other R").
 
 Without `--read-data-new` nothing changes: `check_repository` reads what
@@ -1949,6 +1950,44 @@ subset alone; every pack the backup wrote is read; a damaged pack shared
 with the parent is caught when the subset takes it, and only then; no
 parent, given parents, `check_with_trees`, a forgotten parent). Since
 0.14.0+backotter.9.
+
+### `check --read-data-pack`
+
+After a prune, `--read-data-new` must not count a pack the prune wrote
+as read (above), and reading the whole repository to cover them reads
+the whole machine. BackOtter's bko-backup (backotter's
+`docs/design/bko-backup.md`, Run step 14) lists the packs before the
+prune and after it, and reads in full only those it wrote:
+`Repository::check_with_packs(opts, trees, packs)` (rustic's `check
+--read-data --read-data-pack PACK` / `--read-data-packs-from FILE`):
+
+- exactly the named packs are read in full, and no other, whether the
+  checked trees use them or not (`NewPacks::Named`; "reading the K
+  named packs in full, and no other", at info); a pack named twice is
+  read once;
+- a named pack the index lacks (`CheckError::NamedPackNotInIndex`: none
+  of the index's packs, a pack only marked for deletion included) or that
+  the index has and the backend doesn't (`NamedPackNotInBackend`, beside
+  upstream's `NoPack`) is an error in the results, by its whole ID,
+  never left out unread;
+- `opts` must set `read_data`, and neither `read_data_new` nor a
+  `read_data_subset` but `all` (each would choose other packs), and at
+  least one pack must be named: else `InvalidInput`, before anything is
+  read;
+- everything else (the index, the packs' list, the trees, the cache)
+  is checked as by `check_with_trees`.
+
+`check_repository_over` is now `check_repository_with(..,
+ReadChoice::Over(over))`, which reads what it read before; only
+`ReadChoice::Named` (this method) reads by name.
+
+Tests: `commands/check.rs` `test_read_new_select` (3 cases, `Named`
+added), `tests/integration/check_packs.rs` (5, on the packs a real prune
+wrote, its repack of a pack it left mostly unused: they pass clean; each,
+damaged, fails; a damaged pack not named isn't read while the whole read
+fails; a named pack in neither the index nor the backend, in the backend
+only, or in the index only fails by its whole ID; the refused options,
+and a pack named twice). Since 0.14.0+backotter.10.
 
 ## Base: rustic_core 0.14.0
 
@@ -2025,6 +2064,11 @@ The repository format and the nodes are as in .7.
 a snapshot adds over its parents read in full, `--read-data-subset` over
 the rest. Nothing else changes: the repository format, the nodes, the
 restore output and every check without the option are as in .8.
+0.14.0+backotter.10 is .9 with `check_with_packs` (`check
+--read-data-pack`, above): exactly the named packs read in full, one
+the index or the backend lacks an error. Nothing else changes: the
+repository format, the nodes, the restore output and every check without
+it are as in .9.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup

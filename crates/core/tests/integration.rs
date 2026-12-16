@@ -34,6 +34,9 @@ mod integration {
     mod check;
     #[cfg(not(windows))]
     mod check_new;
+    // BackOtter: check --read-data-pack.
+    #[cfg(not(windows))]
+    mod check_packs;
     mod chunker;
     mod copy;
     mod dump;
