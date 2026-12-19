@@ -162,6 +162,44 @@ impl<'de> DeserializeAs<'de, Timestamp> for RusticTime {
     }
 }
 
+/// BackOtter: a node's time (mtime, atime, ctime), written as [`RusticTime`]
+/// writes it. Read as it reads it, except a time past the latest instant
+/// jiff holds (9999-12-30T22:00:00Z), which restic writes (it clamps only
+/// years above 9999: a "never" mtime of 9999-12-31, say): warned about and
+/// left unset, so that one such time doesn't make its whole tree, and every
+/// file in it, unreadable. What isn't a time at all is still an error.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NodeTime;
+
+impl SerializeAs<Option<Timestamp>> for NodeTime {
+    fn serialize_as<S>(source: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        <Option<RusticTime> as SerializeAs<Option<Timestamp>>>::serialize_as(source, serializer)
+    }
+}
+
+impl<'de> DeserializeAs<'de, Option<Timestamp>> for NodeTime {
+    fn deserialize_as<D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let Some(s) = <Option<Cow<'de, str>>>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        match Timestamp::from_str(&s) {
+            Ok(ts) => Ok(Some(ts)),
+            // A date and time that parse, at an instant jiff can't hold.
+            Err(err) if Pieces::parse(s.as_ref()).is_ok() => {
+                log::warn!("time {s} out of range, left unset: {err}");
+                Ok(None)
+            }
+            Err(err) => Err(de::Error::custom(err)),
+        }
+    }
+}
+
 // Part of public API
 use crate::Id;
 

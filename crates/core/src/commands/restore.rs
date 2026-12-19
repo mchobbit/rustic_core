@@ -63,6 +63,13 @@ pub(crate) mod constants {
     /// ~1.7 GB and was killed in the OpenBSD rescue image, which has 3 GiB
     /// and no swap.
     pub(crate) const MAX_RESTORE_BYTES_IN_FLIGHT: u64 = 256 * 1024 * 1024;
+    /// BackOtter: how often a pack's part is read before the files that
+    /// were to get its blobs are left without their contents (a backend
+    /// error that outlasts the backend's own retries, a bad sector).
+    pub(crate) const PACK_READ_TRIES: u32 = 3;
+    /// BackOtter: the wait before the second read of a pack's part; it
+    /// doubles before each further one.
+    pub(crate) const PACK_READ_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 }
 
 type Filenames = Vec<PathBuf>;
@@ -584,12 +591,16 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                     }
                     Ordering::Equal => {
                         // process existing node
-                        // BackOtter: under --exact, a special file that is
-                        // already the same (a symlink to the same target)
-                        // stays, and so stays shared.
-                        let kept_special = node.is_special()
-                            && opts.exact
-                            && exact::same_type(destination.path(), node);
+                        // BackOtter: a special file that is already the
+                        // same (a symlink to the same target, a device node
+                        // with the same numbers, a FIFO) stays: under
+                        // --exact so that it stays shared, and always so
+                        // that a restore stopped before its metadata pass
+                        // (an abort, a power loss) leaves an installed
+                        // system its /lib and /bin links. One that differs
+                        // is removed here and made in the metadata pass.
+                        let kept_special =
+                            node.is_special() && exact::same_type(destination.path(), node);
                         if (node.is_dir() && !destination.file_type().is_dir())
                             || (node.is_file() && !destination.file_type().is_file())
                             || (node.is_special() && !kept_special)
@@ -722,9 +733,11 @@ fn restore_metadata(
             trace!("metadata already matches: {}", path.display());
             only_had_xfs
         } else {
-            let create = !(opts.exact
-                && node.is_special()
-                && dest.path(path).is_ok_and(|t| exact::same_type(&t, node)));
+            // BackOtter: a special file kept by the plan, the same as the
+            // node's (Ordering::Equal in collect_and_prepare), isn't made
+            // again: it gets its metadata where it is.
+            let create =
+                !(node.is_special() && dest.path(path).is_ok_and(|t| exact::same_type(&t, node)));
             // BackOtter: a special file made anew is an entry made in its
             // directory (DirChanges); anything else there loses the flags
             // that would refuse its metadata, where its node says what they
@@ -1278,6 +1291,36 @@ impl PackInfo {
     }
 }
 
+/// BackOtter: `length` bytes of the pack `pack_id` at `offset`, read up to
+/// [`constants::PACK_READ_TRIES`] times, with a growing wait between, for a
+/// backend error that outlasts the backend's own retries (a network error, a
+/// disk that hasn't spun up). The last error if no read succeeds.
+fn read_pack_part(
+    be: &impl ReadBackend,
+    pack_id: &PackId,
+    offset: u32,
+    length: u32,
+) -> RusticResult<bytes::Bytes> {
+    let mut wait = constants::PACK_READ_BACKOFF;
+    let mut tries = 1;
+    loop {
+        match be.read_partial(FileType::Pack, pack_id, false, offset, length) {
+            Ok(data) => return Ok(data),
+            Err(err) if tries >= constants::PACK_READ_TRIES => return Err(err),
+            Err(err) => {
+                warn!(
+                    "pack {pack_id} not read (try {tries} of {}), again in {}s: {err}",
+                    constants::PACK_READ_TRIES,
+                    wait.as_secs()
+                );
+                std::thread::sleep(wait);
+                wait *= 2;
+                tries += 1;
+            }
+        }
+    }
+}
+
 /// [`restore_contents`] restores all files contents as described by `file_infos`
 /// using the [`DecryptReadBackend`] `be` and writing them into the [`LocalDestination`] `dest`.
 ///
@@ -1448,9 +1491,27 @@ fn restore_contents<S: Open>(
                             }
                         }
                         None => {
-                            // read needed part of the pack
-                            be.read_partial(FileType::Pack, &pack_id, false, offset, length)
-                                .unwrap()
+                            // read needed part of the pack. BackOtter: one
+                            // that can't be read, after a few tries, leaves
+                            // the files that were to get its blobs without
+                            // their contents, each reported, and the restore
+                            // goes on (its metadata pass too), as in
+                            // BackOtter's restic: not a panic, which the
+                            // release build's `panic = "abort"` made an exit
+                            // 134 with no owner, mode or symlink set at all.
+                            match read_pack_part(be, &pack_id, offset, length) {
+                                Ok(data) => data,
+                                Err(err) => {
+                                    let err = format!("pack {pack_id} not read: {err}");
+                                    for (bl, (_, name_dests)) in blobs {
+                                        for (file_idx, _) in name_dests {
+                                            writer.skip(file_idx, &err);
+                                            p.inc(bl.data_length().into());
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
                         }
                     };
 
@@ -1464,11 +1525,25 @@ fn restore_contents<S: Open>(
                                 .expect("convert from u32 to usize should not fail!");
                             let end = usize::try_from(bl.offset + bl.length - offset)
                                 .expect("convert from u32 to usize should not fail!");
-                            be.read_encrypted_from_partial(
+                            // BackOtter: a blob that doesn't decrypt (a
+                            // damaged pack) is written nowhere, as one with
+                            // other contents below.
+                            match be.read_encrypted_from_partial(
                                 &read_data[start..end],
                                 bl.uncompressed_length,
-                            )
-                            .unwrap()
+                            ) {
+                                Ok(data) => data,
+                                Err(err) => {
+                                    let err = format!(
+                                        "blob {id} from pack {pack_id} not decrypted: {err}"
+                                    );
+                                    for (file_idx, _) in name_dests {
+                                        writer.skip(file_idx, &err);
+                                        p.inc(size);
+                                    }
+                                    continue;
+                                }
+                            }
                         };
                         // BackOtter: a blob with other contents than its
                         // id's is written nowhere: the pack has others there

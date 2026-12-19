@@ -21,7 +21,7 @@ use serde_with::{
 };
 
 use crate::blob::{DataId, tree::TreeId};
-use crate::repofile::RusticTime;
+use crate::repofile::NodeTime;
 use generic_attributes::GenericAttributes;
 
 #[cfg(not(windows))]
@@ -256,13 +256,17 @@ pub struct Metadata {
     // means 0 (`mode_zero_if_missing` in the restore).
     pub mode: Option<u32>,
     /// Unix mtime (last modification time)
-    #[serde_as(as = "Option<RusticTime>")]
+    // BackOtter: one past jiff's range is left unset (NodeTime).
+    #[serde_as(as = "NodeTime")]
+    #[serde(default)]
     pub mtime: Option<Timestamp>,
     /// Unix atime (last access time)
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde_as(as = "NodeTime")]
+    #[serde(default)]
     pub atime: Option<Timestamp>,
     /// Unix ctime (last status change time)
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde_as(as = "NodeTime")]
+    #[serde(default)]
     pub ctime: Option<Timestamp>,
     /// Unix uid (user id)
     pub uid: Option<u32>,
@@ -698,5 +702,49 @@ mod tests {
         );
         let json = serde_json::to_string(&node).unwrap();
         assert!(json.contains("\"device\":258"), "{json}");
+    }
+
+    /// restic writes any time up to the end of year 9999, a "never" mtime
+    /// say; jiff's latest instant is 9999-12-30T22:00:00Z. One such time
+    /// must not make its tree unreadable, and every file in it unrestorable.
+    #[test]
+    fn restic_time_past_jiff_range_reads() {
+        let json = r#"{"nodes":[
+            {"name":"keep","type":"file","mtime":"2001-09-09T01:46:40Z","content":[]},
+            {"name":"never","type":"file","mtime":"9999-12-31T22:30:00Z","content":[]}
+        ]}"#;
+        let tree: Result<crate::blob::tree::Tree, _> = serde_json::from_str(json);
+        let tree = tree.unwrap_or_else(|err| panic!("the tree doesn't read: {err}"));
+        assert_eq!(tree.nodes.len(), 2);
+        // BackOtter (B1): that time is left unset, the others read.
+        assert_eq!(
+            tree.nodes[0].meta.mtime,
+            Some(Timestamp::new(1_000_000_000, 0).unwrap())
+        );
+        assert_eq!(tree.nodes[1].meta.mtime, None);
+    }
+
+    /// BackOtter (B1): what isn't a time at all is still an error, a node
+    /// without times reads, and times are written as before.
+    #[test]
+    fn node_times_read_and_written_as_before() {
+        let bad = r#"{"name":"x","type":"file","mtime":"yesterday","content":[]}"#;
+        assert!(serde_json::from_str::<Node>(bad).is_err());
+        let none = r#"{"name":"x","type":"file","content":[]}"#;
+        let node: Node = serde_json::from_str(none).unwrap();
+        assert_eq!(
+            (node.meta.mtime, node.meta.atime, node.meta.ctime),
+            (None, None, None)
+        );
+        let json = serde_json::to_string(&node).unwrap();
+        assert!(!json.contains("time"), "{json}");
+        let at = r#"{"name":"x","type":"file","mtime":"2001-09-09T03:46:40.5+02:00","atime":"2001-09-09T01:46:40Z","ctime":"2001-09-09T01:46:40Z","content":[]}"#;
+        let node: Node = serde_json::from_str(at).unwrap();
+        assert_eq!(
+            node.meta.mtime,
+            Some(Timestamp::new(1_000_000_000, 500_000_000).unwrap())
+        );
+        let back: Node = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+        assert_eq!(back, node);
     }
 }

@@ -2045,3 +2045,262 @@ fn test_backup_restore_past_path_max(set_up_repo: Result<RepoOpen>) -> Result<()
     assert_eq!(restore_counting(&repo, target.path(), delete)?, 0);
     check()
 }
+
+
+/// BackOtter (audit rs-dest-4): a restore stopped before its metadata pass
+/// (interrupted, crashed), here right after its plan, leaves the symlinks
+/// and FIFOs of the destination that were right already.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_stopped_keeps_right_special_files(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, symlink};
+
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("f"), "f")?;
+    symlink("f", s.join("lib"))?;
+    nix::unistd::mkfifo(
+        &s.join("pipe"),
+        nix::sys::stat::Mode::from_bits_truncate(0o644),
+    )?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    let there = || {
+        (
+            fs::read_link(t.join("lib")).ok(),
+            fs::symlink_metadata(t.join("pipe")).is_ok_and(|m| m.file_type().is_fifo()),
+        )
+    };
+    let right = (Some(PathBuf::from("f")), true);
+    assert_eq!(there(), right);
+
+    let snap = repo.get_snapshot_from_str("latest", |_| true)?;
+    let opts = RestoreOptions::default().origin(SnapshotOrigin::of(&snap));
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let _plan = repo.prepare_restore(&opts, ls, &dest, false)?;
+
+    assert_eq!(
+        there(),
+        right,
+        "(symlink's target, FIFO there) after the plan"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-restore-2): a symlink or FIFO the destination has
+/// already, as the snapshot has it, is still there after the plan, while the
+/// contents are written: a restore stopped there (an abort, Ctrl-C, a power
+/// loss) must not leave an installed system without /lib, /lib64 or a soname
+/// link. Special files are made again only in the metadata pass, after all
+/// contents.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_plan_keeps_identical_special_files(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir_all(s.join("usr/lib"))?;
+    fs::write(s.join("usr/lib/ld.so"), "ld")?;
+    std::os::unix::fs::symlink("usr/lib", s.join("lib"))?;
+    nix::unistd::mkfifo(&s.join("pipe"), nix::sys::stat::Mode::S_IRWXU)?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    let t = target.path().join("test");
+    assert_eq!(fs::read_link(t.join("lib"))?, PathBuf::from("usr/lib"));
+    assert!(fs::symlink_metadata(t.join("pipe"))?.file_type().is_fifo());
+
+    // The same restore again, stopped after its plan, as an abort while the
+    // contents are written would stop it.
+    let snap = repo.get_snapshot_from_str("latest", |_| true)?;
+    let opts = RestoreOptions::default().origin(SnapshotOrigin::of(&snap));
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let _plan = repo.prepare_restore(&opts, ls, &dest, false)?;
+    assert_eq!(
+        (
+            fs::read_link(t.join("lib")).ok(),
+            fs::symlink_metadata(t.join("pipe")).is_ok_and(|m| m.file_type().is_fifo()),
+        ),
+        (Some(PathBuf::from("usr/lib")), true),
+        "(lib's target, pipe there) after the plan, before any contents"
+    );
+    Ok(())
+}
+
+/// BackOtter (audit rs-restore-3): a blob that can't be decrypted (a damaged
+/// pack) leaves the file that has it without its contents, an error, and the
+/// restore goes on: the other files of the same read are written, the
+/// symlinks made and the metadata set. It used to panic (rustic's release
+/// profile has `panic = "abort"`: exit 134, no metadata pass at all).
+#[test]
+#[cfg(not(windows))]
+fn test_restore_damaged_pack_is_no_panic() -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+    use rustic_core::{
+        ConfigOptions, Credentials, FileType, KeyOptions, ReadBackend, Repository,
+        RepositoryBackends, RepositoryOptions, WriteBackend, repofile::MasterKey,
+    };
+    use rustic_testing::backend::in_memory_backend::InMemoryBackend;
+
+    let be = Arc::new(InMemoryBackend::new());
+    let backends = RepositoryBackends::new(be.clone(), None);
+    let repo = Repository::new(&RepositoryOptions::default(), &backends)?.init(
+        &Credentials::Masterkey(MasterKey::new()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let source = tempdir()?;
+    let s = source.path();
+    let [a, b] = [1, 3].map(|seed| noise(200_000, seed));
+    fs::write(s.join("a"), &a)?;
+    fs::write(s.join("b"), &b)?;
+    fs::set_permissions(s.join("b"), fs::Permissions::from_mode(0o700))?;
+    std::os::unix::fs::symlink("b", s.join("lib"))?;
+    let repo = backed_up(repo, s)?;
+
+    // A few bytes of a's blob, overwritten in its pack.
+    let node = repo.node_from_snapshot_path("latest:test/a", |_| true)?;
+    let content = node.content.expect("a file has contents");
+    let ie = repo.get_index_entry(&content[0])?;
+    let at = ie.location.offset as usize + 100;
+    let mut data = be.read_full(FileType::Pack, &ie.pack)?.to_vec();
+    for byte in &mut data[at..at + 16] {
+        *byte ^= 0xff;
+    }
+    be.remove(FileType::Pack, &ie.pack, false)?;
+    be.write_bytes(FileType::Pack, &ie.pack, false, data.into())?;
+
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    let err = restore_to(&repo, target.path(), RestoreOptions::default())
+        .expect_err("the contents of a not restored");
+    assert!(err.to_string().contains("could not be restored"), "{err}");
+    assert!(fs::read(t.join("b"))? == b, "b differs");
+    assert_eq!(fs::metadata(t.join("b"))?.mode() & 0o7777, 0o700);
+    assert_eq!(fs::read_link(t.join("lib"))?, PathBuf::from("b"));
+    Ok(())
+}
+
+/// BackOtter (B1, rs-restore-3): a pack that can't be read at all (gone, a
+/// bad sector, a network error that outlasts the backend's retries), after
+/// a few tries, leaves the files that were to get its blobs without their
+/// contents, an error, and the restore goes on: the other files are
+/// written, the symlinks made and the metadata set. It used to panic at
+/// read_partial's unwrap.
+#[test]
+#[cfg(not(windows))]
+fn test_restore_unreadable_pack_leaves_its_files_only() -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+    use rustic_backend::LocalBackend;
+    use rustic_core::{
+        ConfigOptions, Credentials, FileType, KeyOptions, Repository, RepositoryBackends,
+        RepositoryOptions, WriteBackend, repofile::MasterKey,
+    };
+
+    // A local repository: its pack file is removed, and reading it fails.
+    let repo_dir = tempdir()?;
+    let be = Arc::new(LocalBackend::new(
+        repo_dir.path().to_str().expect("utf-8"),
+        None,
+    )?);
+    let backends = RepositoryBackends::new(be.clone(), None);
+    let options = RepositoryOptions::default().no_cache(true);
+    let key = MasterKey::new();
+    let repo = Repository::new(&options, &backends)?.init(
+        &Credentials::Masterkey(key.clone()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let source = tempdir()?;
+    let s = source.path();
+    let [a, b] = [5, 7].map(|seed| noise(200_000, seed));
+    fs::write(s.join("a"), &a)?;
+    fs::set_permissions(s.join("a"), fs::Permissions::from_mode(0o640))?;
+    // a alone first, so that its blob is in a pack of its own: b's, in the
+    // second backup's pack, is still read.
+    drop(backed_up(repo, s)?);
+    let repo = Repository::new(&options, &backends)?.open(&Credentials::Masterkey(key))?;
+    fs::create_dir(s.join("d"))?;
+    fs::write(s.join("d/b"), &b)?;
+    fs::set_permissions(s.join("d/b"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(s.join("d"), fs::Permissions::from_mode(0o750))?;
+    std::os::unix::fs::symlink("d/b", s.join("lib"))?;
+    let repo = backed_up(repo, s)?;
+
+    // a's pack is gone.
+    let pack_of = |path: &str| -> Result<_> {
+        let node = repo.node_from_snapshot_path(path, |_| true)?;
+        let content = node.content.expect("a file has contents");
+        Ok(repo.get_index_entry(&content[0])?.pack)
+    };
+    let pack = pack_of("latest:test/a")?;
+    assert_ne!(pack, pack_of("latest:test/d/b")?, "a and b in one pack");
+    be.remove(FileType::Pack, &pack, false)?;
+
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    let err = restore_to(&repo, target.path(), RestoreOptions::default())
+        .expect_err("the contents of a not restored");
+    assert!(err.to_string().contains("could not be restored"), "{err}");
+    assert!(err.to_string().contains('1'), "{err}");
+    assert!(fs::read(t.join("d/b"))? == b, "b differs");
+    assert_eq!(fs::metadata(t.join("d/b"))?.mode() & 0o7777, 0o700);
+    assert_eq!(fs::metadata(t.join("d"))?.mode() & 0o7777, 0o750);
+    assert_eq!(fs::read_link(t.join("lib"))?, PathBuf::from("d/b"));
+    // a isn't made (as with a blob of other contents): nothing there looks
+    // restored.
+    assert!(fs::read(t.join("a")).map_or(true, |data| data != a));
+    Ok(())
+}
+
+/// BackOtter (B1, rs-restore-2): a restore over a tree that has the
+/// snapshot's symlinks and FIFOs already, and one symlink that points
+/// elsewhere, ends with each as the snapshot has it: the same ones are kept
+/// (the same inode), the other one replaced, and all get their metadata.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_keeps_same_special_files_replaces_others(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, symlink};
+
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("f"), "f")?;
+    fs::write(s.join("g"), "g")?;
+    symlink("f", s.join("same"))?;
+    symlink("f", s.join("other"))?;
+    nix::unistd::mkfifo(
+        &s.join("pipe"),
+        nix::sys::stat::Mode::from_bits_truncate(0o640),
+    )?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    fs::create_dir_all(&t)?;
+    symlink("f", t.join("same"))?;
+    symlink("g", t.join("other"))?;
+    nix::unistd::mkfifo(
+        &t.join("pipe"),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )?;
+    let ino = |name: &str| fs::symlink_metadata(t.join(name)).map(|m| m.ino());
+    let (same, pipe) = (ino("same")?, ino("pipe")?);
+    restore_to(&repo, target.path(), RestoreOptions::default())?;
+    assert_eq!(fs::read_link(t.join("same"))?, PathBuf::from("f"));
+    assert_eq!(fs::read_link(t.join("other"))?, PathBuf::from("f"));
+    let meta = fs::symlink_metadata(t.join("pipe"))?;
+    assert!(meta.file_type().is_fifo());
+    assert_eq!(meta.mode() & 0o7777, 0o640);
+    assert_eq!((ino("same")?, ino("pipe")?), (same, pipe), "kept, not made anew");
+    Ok(())
+}
