@@ -2304,3 +2304,72 @@ fn test_restore_keeps_same_special_files_replaces_others(
     assert_eq!((ino("same")?, ino("pipe")?), (same, pipe), "kept, not made anew");
     Ok(())
 }
+
+/// BackOtter (B1, rs-restore-3): a pack cut short (a bad sector, a truncated
+/// upload) fails the one read of all the blobs it has for the restore; each
+/// blob is then read alone, and only the files whose blobs are past the cut
+/// are left without their contents.
+#[test]
+#[cfg(not(windows))]
+fn test_restore_pack_cut_short_costs_only_the_blobs_past_the_cut() -> Result<()> {
+    use std::sync::Arc;
+
+    use rustic_backend::LocalBackend;
+    use rustic_core::{
+        ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        repofile::MasterKey,
+    };
+
+    let repo_dir = tempdir()?;
+    let be = LocalBackend::new(repo_dir.path().to_str().expect("utf-8"), None)?;
+    let backends = RepositoryBackends::new(Arc::new(be), None);
+    let options = RepositoryOptions::default().no_cache(true);
+    let repo = Repository::new(&options, &backends)?.init(
+        &Credentials::Masterkey(MasterKey::new()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let source = tempdir()?;
+    let s = source.path();
+    let names = ["f1", "f2", "f3", "f4"];
+    let contents: Vec<_> = [11, 13, 15, 17].map(|seed| noise(200_000, seed)).to_vec();
+    for (name, data) in names.iter().zip(&contents) {
+        fs::write(s.join(name), data)?;
+    }
+    let repo = backed_up(repo, s)?;
+
+    // Each file is one blob, all four in one pack: cut it right after the
+    // first of them.
+    let mut at = Vec::new();
+    for name in names {
+        let node = repo.node_from_snapshot_path(&format!("latest:test/{name}"), |_| true)?;
+        let content = node.content.expect("a file has contents");
+        assert_eq!(content.len(), 1, "{name} is one blob");
+        let ie = repo.get_index_entry(&content[0])?;
+        at.push((ie.location.offset, ie.location.length, ie.pack, name));
+    }
+    at.sort();
+    assert!(at.iter().all(|x| x.2 == at[0].2), "one pack");
+    let (offset, length, pack, first) = at[0];
+    let hex = pack.to_hex();
+    let file = repo_dir.path().join("data").join(&hex[..2]).join(&*hex);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)?
+        .set_len(u64::from(offset + length))?;
+
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    let err = restore_to(&repo, target.path(), RestoreOptions::default())
+        .expect_err("three files not restored");
+    assert!(err.to_string().contains("`3` files"), "{err} {at:?}");
+    for (name, data) in names.iter().zip(&contents) {
+        let restored = fs::read(t.join(name)).ok();
+        assert_eq!(
+            restored.as_ref() == Some(data),
+            *name == first,
+            "{name} restored, the first in the pack {first} only"
+        );
+    }
+    Ok(())
+}
