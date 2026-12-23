@@ -265,7 +265,16 @@ impl PackHeader {
         // guess the header size from size_hint and pack_size
         // If the guess is too small, we have to re-read. If the guess is too large, we have to have read too much
         // but this should normally not matter too much. So we try to overguess here...
-        let size_guess = size_hint.unwrap_or(0);
+        // BackOtter: ... but no more than the pack has: for one cut short, the
+        // offset to read at would wrap around.
+        let Some(size_max) = pack_size.checked_sub(constants::LENGTH_LEN) else {
+            return Err(RusticError::new(
+                ErrorKind::Internal,
+                "The pack has only {pack_size} bytes, too few for a header length!",
+            )
+            .attach_context("pack_size", pack_size.to_string()));
+        };
+        let size_guess = size_hint.unwrap_or(0).min(size_max);
 
         // read (guessed) header + length field
         let read_size = size_guess + constants::LENGTH_LEN;
@@ -284,7 +293,7 @@ impl PackHeader {
             .to_u32();
         trace!("header size: {size_real}");
 
-        if size_real + constants::LENGTH_LEN > pack_size {
+        if size_real > size_max {
             return Err(RusticError::new(
                 ErrorKind::Internal,
                 "Read header length `{size_real}` + `{length}` is larger than `{pack_size}`!",
@@ -394,5 +403,65 @@ impl<'a> PackHeaderRef<'a> {
                 .map_err(PackFileErrorKind::WritingBinaryRepresentationFailed)?;
         }
         Ok(writer.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        backend::{MockBackend, decrypt::DecryptBackend},
+        crypto::{CryptoKey, aespoly1305::Key},
+    };
+
+    /// BackOtter: a pack cut short, to less than its header or a header's
+    /// length even, has none that can be read, and nor has one that ends in
+    /// 0xff bytes (flash that was erased). A guess larger than the pack does no
+    /// harm. Nothing is read from outside of the pack.
+    #[test]
+    fn header_of_a_pack_shorter_than_it() {
+        let key = Key::new();
+        let header = |pack: &[u8], hint| {
+            let mut be = MockBackend::new();
+            let data = pack.to_vec();
+            _ = be
+                .expect_read_partial()
+                .returning(move |_, _, _, offset, length| {
+                    let part = offset as usize..offset as usize + length as usize;
+                    Ok(data[part].to_vec().into())
+                });
+            let be = DecryptBackend::new(Arc::new(be), key);
+            let size = u32::try_from(pack.len()).unwrap();
+            PackHeader::from_file(&be, PackId::default(), hint, size)
+        };
+
+        let blob = |n: u8| {
+            let id = Id::new([n; 32]);
+            HeaderEntry::Data { len: 40, id }.into_blob(40 * u32::from(n))
+        };
+        let blobs = [0, 1, 2].map(blob);
+        let entries = PackHeaderRef(&blobs).to_binary().unwrap();
+        let entries = key.encrypt_data(&entries).unwrap();
+        let size = u32::try_from(entries.len()).unwrap();
+        let length = PackHeaderLength::from_u32(size).to_binary().unwrap();
+        let mut pack = [vec![0; 120], entries, length].concat();
+
+        let whole = u32::try_from(pack.len()).unwrap();
+        for hint in [0, 50, size, size + 50, whole, whole + 50] {
+            let read = header(&pack, Some(hint)).unwrap().into_blobs();
+            assert_eq!(read, blobs, "guess {hint}");
+        }
+        for len in 0..pack.len() {
+            for hint in [None, Some(size)] {
+                assert!(header(&pack[..len], hint).is_err(), "{len} bytes, {hint:?}");
+            }
+        }
+        pack.truncate(120);
+        pack.extend([0xff; 100]);
+        for hint in [None, Some(size)] {
+            assert!(header(&pack, hint).is_err(), "{hint:?}");
+        }
     }
 }

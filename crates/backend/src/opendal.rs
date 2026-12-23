@@ -725,30 +725,6 @@ mod tests {
         Ok(())
     }
 
-    /// BackOtter: a part that ends past the end of the file is an error, not
-    /// what there is of it: `opendal` checks for every service that a read
-    /// gives the whole range. Here with `fs`, whose reads just end at the end
-    /// of the file, as those of `sftp` do.
-    #[test]
-    fn a_part_the_file_does_not_have_is_an_error() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("rustic-opendal-test-{}", std::process::id()));
-        let options = BTreeMap::from([("root".to_string(), root.display().to_string())]);
-        let backend = OpenDALBackend::new("fs", options)?;
-        let file: Bytes = (0..1000_u32).map(|i| i.to_le_bytes()[0]).collect();
-        backend.write_bytes(FileType::Pack, &Id::default(), false, file.clone().into())?;
-        let read = |offset, length| {
-            backend.read_partial(FileType::Pack, &Id::default(), false, offset, length)
-        };
-        let there = [read(200, 800), read(200, 500)];
-        let past = [read(200, 1300), read(1000, 500), read(1500, 1)];
-        fs::remove_dir_all(root)?;
-
-        let there = there.map(Result::unwrap);
-        assert_eq!(there, [file.slice(200..), file.slice(200..700)]);
-        assert!(past.iter().all(Result::is_err), "{past:?}");
-        Ok(())
-    }
-
     #[test]
     fn opendal_error_display_is_single_line() {
         let err = opendal::Error::new(opendal::ErrorKind::Unexpected, "send http request")

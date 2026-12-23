@@ -1,6 +1,7 @@
 //! BackOtter: a restore over REST from a repository whose packs can't all be
 //! read whole: the files that were to get what is missing are reported, and
-//! everything else is restored.
+//! everything else is restored. And what `check`, `dump` and `repair index`
+//! make of a pack cut short.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,7 +12,7 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
     thread,
@@ -23,11 +24,11 @@ use bytesize::ByteSize;
 use tempfile::{TempDir, tempdir};
 use walkdir::WalkDir;
 
-use rustic_backend::{LocalBackend, RestBackend};
+use rustic_backend::{LocalBackend, OpenDALBackend, RestBackend};
 use rustic_core::{
     BackupOptions, CheckOptions, ConfigOptions, Credentials, Id, IndexedFull, KeyOptions,
-    LocalDestination, LsOptions, PathList, Repository, RepositoryBackends, RepositoryOptions,
-    RestoreOptions, WriteBackend,
+    LocalDestination, LsOptions, PathList, RepairIndexOptions, Repository, RepositoryBackends,
+    RepositoryOptions, RestoreOptions, WriteBackend,
     repofile::{MasterKey, PackId, SnapshotFile},
 };
 
@@ -50,6 +51,9 @@ struct Faults {
     /// The bytes of its packs that it can't read (bad sectors): an answer
     /// breaks off before the first of them.
     bad: BTreeMap<PackId, Range<usize>>,
+    /// The first answer for (a part of) each pack has half of the bytes, and
+    /// nothing that says so: the packs that had theirs.
+    half: Option<Mutex<BTreeSet<PackId>>>,
     /// It goes away, and answers nothing for that long, when it is asked for
     /// (a part of) a pack for the nth time.
     away: Option<(u32, Duration)>,
@@ -117,6 +121,11 @@ fn answer(repo: &Path, faults: &Faults, stream: TcpStream) -> Result<()> {
     }
     if range.start > body.len() || status.starts_with("206") && range.is_empty() {
         (status, range) = ("416 Range Not Satisfiable", 0..0);
+    }
+    if let (Some(pack), Some(half)) = (pack, &faults.half)
+        && half.lock().expect("no panic").insert(pack)
+    {
+        range.end = range.start + range.len() / 2;
     }
     let stream = stream.get_mut();
     let length = range.len();
@@ -281,12 +290,19 @@ fn cut_short() -> Result<(TempDir, Vec<String>, Repo, BTreeSet<String>)> {
     let blobs = blobs(&repo.open_rest(Arc::default())?, &names)?;
     assert!(blobs.iter().all(|blob| blob.0 == blobs[0].0), "one pack");
     let (pack, offset, length, _) = &blobs[5];
-    let file = repo.pack_path(pack);
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
-    let file = fs::OpenOptions::new().write(true).open(file)?;
-    file.set_len(u64::from(offset + length / 2))?;
+    cut(&repo.pack_path(pack), (offset + length / 2).into())?;
     let lost = blobs[5..].iter().map(|blob| blob.3.clone()).collect();
     Ok((source, names, repo, lost))
+}
+
+/// Cuts the file `path`, a pack, to `len` bytes.
+fn cut(path: &Path, len: u64) -> Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(len)?;
+    Ok(())
 }
 
 /// A pack file shorter than the index says: the server answers a range past
@@ -302,14 +318,18 @@ fn restore_of_a_pack_cut_short() -> Result<()> {
     check(source.path(), &target.path().join("test"), &names, &lost)
 }
 
-/// `check --read-data` reports such a pack, where it panicked as well, and
-/// `dump` gives the files that are there and fails for the others.
+/// `check --read-data` reports such a pack, where it panicked as well, and no
+/// other, and `dump` gives the files that are there and fails for the others.
 #[test]
 fn check_and_dump_of_a_pack_cut_short() -> Result<()> {
     let (source, names, repo, lost) = cut_short()?;
     let repo = repo.open_rest(Arc::default())?;
+    let pack = format!("pack {} ", blobs(&repo, &names)?[0].0);
     let checked = repo.check(CheckOptions::default().read_data(true))?;
-    assert!(checked.is_ok().is_err());
+    let errors: Vec<_> = checked.0.iter().map(|(_, err)| err.to_string()).collect();
+    assert!(errors.iter().all(|err| err.contains(&pack)), "{errors:?}");
+    let unread = errors.iter().filter(|err| err.contains("reading pack"));
+    assert_ne!(unread.count(), 0, "{errors:?}");
     for name in &names {
         let node = repo.node_from_snapshot_path(&format!("latest:test/{name}"), |_| true)?;
         let mut data = Vec::new();
@@ -319,6 +339,85 @@ fn check_and_dump_of_a_pack_cut_short() -> Result<()> {
             assert_eq!(data, fs::read(source.path().join(name))?, "{name}");
         }
     }
+    Ok(())
+}
+
+/// `repair index` with a pack cut to less than its header: it leaves the
+/// index, as it did with the local backend. The place to read from came out
+/// before the pack's start and wrapped around, and with a backend that gives
+/// what there is of a part, nothing here, that was a panic.
+#[test]
+fn repair_index_with_a_pack_shorter_than_its_header() -> Result<()> {
+    let opts = RepairIndexOptions::default();
+    for len in [0, 3, 100] {
+        for local in [false, true] {
+            let (_source, names, repo, _) = cut_short()?;
+            let dir = repo.dir.path().to_str().expect("utf-8");
+            let opened = repo.open_rest(Arc::default())?;
+            let node = opened.node_from_snapshot_path("latest:test/f000", |_| true)?;
+            let blob = node.content.expect("a file has contents")[0];
+            cut(&repo.pack_path(&blobs(&opened, &names)?[0].0), len)?;
+            // The server takes no writes.
+            opened.repair_index(&opts, true)?;
+            assert!(opened.get_index_entry(&blob).is_ok());
+            if local {
+                repo.open(LocalBackend::new(dir, None)?)?
+                    .repair_index(&opts, false)?;
+            } else {
+                let root = [("root".to_string(), dir.to_string())];
+                repo.open(OpenDALBackend::new("fs", root.into())?)?
+                    .repair_index(&opts, false)?;
+            }
+            // The trees' pack is still in it.
+            let repaired = repo.open_rest(Arc::default())?;
+            _ = repaired.node_from_snapshot_path("latest:test/f000", |_| true)?;
+            assert!(repaired.get_index_entry(&blob).is_err(), "{len} bytes");
+        }
+    }
+    Ok(())
+}
+
+/// A repository with 12 files of a blob each, most of them in a pack of their
+/// own, and faults of its server: the first answer for each pack has only half
+/// of the bytes, and nothing that says so (one that ends with the connection,
+/// of a proxy that gave up).
+fn answers_that_break_off() -> Result<(TempDir, Vec<String>, Repo, Arc<Faults>)> {
+    let source = tempdir()?;
+    let names = tree(source.path(), 12, 20_000)?;
+    let repo = Repo::of(source.path(), Some(10_000))?;
+    let faults = Faults {
+        half: Some(Mutex::default()),
+        ..Default::default()
+    };
+    Ok((source, names, repo, Arc::new(faults)))
+}
+
+/// Such a read is made again, also that of a part that is one blob, or of the
+/// trees when they aren't in the cache, and nothing is lost.
+#[test]
+fn restore_from_answers_that_broke_off() -> Result<()> {
+    for cached in [true, false] {
+        let (source, names, repo, faults) = answers_that_break_off()?;
+        if !cached {
+            fs::remove_dir_all(repo.dir.path().join("cache"))?;
+        }
+        let target = tempdir()?;
+        restore(&repo.open_rest(faults)?, target.path())?;
+        let lost = BTreeSet::new();
+        check(source.path(), &target.path().join("test"), &names, &lost)?;
+    }
+    Ok(())
+}
+
+/// `check --read-data` finds nothing wrong with the packs then.
+#[test]
+fn check_of_answers_that_broke_off() -> Result<()> {
+    let (_source, _, repo, faults) = answers_that_break_off()?;
+    let repo = repo.open_rest(faults)?;
+    let opts = CheckOptions::default().read_data(true).trust_cache(true);
+    let checked = repo.check(opts)?;
+    let errors: Vec<_> = checked.0.iter().map(|(_, err)| err.to_string()).collect();
+    assert!(checked.is_ok().is_ok(), "{errors:?}");
     Ok(())
 }
 

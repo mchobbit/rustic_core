@@ -153,8 +153,12 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// # Errors
     ///
     /// * If the file could not be read.
-    /// * BackOtter: If the file ends before the part does: what there is of it
-    ///   isn't given.
+    ///
+    /// # Returns
+    ///
+    /// BackOtter: the part, or if the file ends before it does, what there is
+    /// of it (some backends give an error). The repository's `DecryptBackend`,
+    /// which all readers use, makes that an error.
     fn read_partial(
         &self,
         tpe: FileType,

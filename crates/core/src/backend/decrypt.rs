@@ -3,6 +3,7 @@ use std::{num::NonZeroU32, sync::Arc};
 use self::zstd_ctx::{copy_encode, decode_all, encode_all};
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, bounded};
+use log::debug;
 use rayon::{prelude::*, spawn};
 
 pub use zstd::compression_level_range;
@@ -12,7 +13,7 @@ use crate::{
     backend::{FileType, ReadBackend, WriteBackend},
     blob::BlobLocation,
     crypto::{CryptoKey, hasher::hash},
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorKind, RusticError, RusticResult, Status},
     id::Id,
     repofile::{RepoFile, RepoId},
 };
@@ -655,7 +656,35 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        self.be.read_partial(tpe, id, cacheable, offset, length)
+        // BackOtter: all of the part, or an error, as blobs are taken from it
+        // by their offsets. Not every backend sees to that: rustic_backend's
+        // REST one, rclone's through it, gives what the server sent, and of a
+        // part that ends past the end of the file that is what there is. It is
+        // asked for once more: an answer may also break off with nothing to
+        // show it. This is the place, and not `crates/backend`, as rustic-bko
+        // builds the published rustic_backend.
+        let read = || self.be.read_partial(tpe, id, cacheable, offset, length);
+        let mut data = read()?;
+        if data.len() < length as usize {
+            debug!(
+                "only {} of the {length} bytes at {offset} of {tpe}:{id} read, reading again",
+                data.len()
+            );
+            data = read()?;
+        }
+        if data.len() < length as usize {
+            return Err(RusticError::new(
+                ErrorKind::Backend,
+                "The repository gave only {got} of the {length} bytes at {offset} of {tpe}:{id}.",
+            )
+            .attach_context("got", data.len().to_string())
+            .attach_context("length", length.to_string())
+            .attach_context("offset", offset.to_string())
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+            .attach_status(Status::Permanent));
+        }
+        Ok(data)
     }
 
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
@@ -845,6 +874,35 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
+
+    /// BackOtter: a part the backend gives fewer bytes of than asked for, and
+    /// no error, is read once more, for an answer that broke off, and is then
+    /// an error that is permanent, for a file that is too short.
+    #[test]
+    fn a_part_given_short_is_read_once_more() {
+        for short in 0..=2 {
+            let mut be = MockBackend::new();
+            let mut reads = 0;
+            _ = be
+                .expect_read_partial()
+                .times(if short == 0 { 1 } else { 2 })
+                .returning(move |_, _, _, _, length| {
+                    reads += 1;
+                    let given = if reads > short { length } else { length / 2 };
+                    Ok(vec![7; given as usize].into())
+                });
+            let be = DecryptBackend::new(Arc::new(be), Key::new());
+            let read = be.read_partial(FileType::Pack, &Id::default(), false, 30, 100);
+            if short < 2 {
+                assert_eq!(read.unwrap(), vec![7; 100], "{short} short answers");
+            } else {
+                let err = read.unwrap_err();
+                assert!(err.is_permanent(), "{err}");
+                let text = err.display_log();
+                assert!(text.contains("only 50 of the 100 bytes at 30"), "{text}");
+            }
+        }
+    }
 
     fn init() -> (DecryptBackend<Key>, &'static [u8]) {
         let be = Arc::new(MockBackend::new());

@@ -15,8 +15,7 @@ use serde::Deserialize;
 use tokio::runtime::Runtime;
 
 use rustic_core::{
-    BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, Status,
-    WriteBackend,
+    BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend,
 };
 
 use crate::reqwest::reqwest_client;
@@ -317,7 +316,6 @@ impl ReadBackend for RestBackend {
     /// # Errors
     ///
     /// * If the backoff failed.
-    /// * BackOtter: If the server answers with another length.
     fn read_partial(
         &self,
         tpe: FileType,
@@ -350,24 +348,6 @@ impl ReadBackend for RestBackend {
             })
         })
         .map_err(construct_backoff_error)
-        // BackOtter: a range that ends past the end of the file (a pack cut
-        // short) is answered with what there is of it (RFC 9110 14.1.2). That
-        // isn't what was asked for, nor is it for restic, and asking again
-        // won't make the file longer.
-        .and_then(|data| {
-            if data.len() == length as usize {
-                return Ok(data);
-            }
-            Err(RusticError::new(
-                ErrorKind::Backend,
-                "The server answered with {got} bytes, not the {length} asked for at {offset} of `{url}`.",
-            )
-            .attach_context("got", data.len().to_string())
-            .attach_context("length", length.to_string())
-            .attach_context("offset", offset.to_string())
-            .attach_context("url", url.path())
-            .attach_status(Status::Permanent))
-        })
     }
 
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
@@ -505,95 +485,11 @@ impl WriteBackend for RestBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
     use std::thread;
     use std::time::Instant;
 
     use super::*;
-
-    /// A server that has `file` at every path and answers the range asked for
-    /// as RFC 9110 14.1.2 says: with the bytes of it that are there, or with
-    /// 416 if none is. With `cut`, its first answer breaks off a byte before
-    /// its end. The backend for it, and the count of the requests it got.
-    fn file_server(file: Vec<u8>, cut: bool) -> (RestBackend, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let options = BTreeMap::from([("retry".to_string(), "1".to_string())]);
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let requests = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&requests);
-        let _server = thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = BufReader::new(stream.unwrap());
-                let mut range = 0..file.len();
-                let mut line = String::new();
-                while stream.read_line(&mut line).unwrap() > 2 {
-                    let header = line.trim_end().to_ascii_lowercase();
-                    if let Some(asked) = header.strip_prefix("range: bytes=") {
-                        let (first, last) = asked.split_once('-').unwrap();
-                        range = first.parse().unwrap()..last.parse::<usize>().unwrap() + 1;
-                    }
-                    line.clear();
-                }
-                let first = count.fetch_add(1, Ordering::Relaxed) == 0;
-                let (status, body) = if range.start < file.len() {
-                    let end = range.end.min(file.len());
-                    ("206 Partial Content", &file[range.start..end])
-                } else {
-                    ("416 Range Not Satisfiable", &[][..])
-                };
-                let length = body.len();
-                let stream = stream.get_mut();
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
-                let sent = length - usize::from(cut && first);
-                stream.write_all(&body[..sent]).unwrap();
-            }
-        });
-        (RestBackend::new(url, options).unwrap(), requests)
-    }
-
-    /// A part that ends past the end of the file is an error, though the server
-    /// answers with what there is of it, and isn't asked for again: the file won't
-    /// get longer. A file longer than the part is read as any other.
-    #[test]
-    fn a_part_the_file_does_not_have_is_an_error() {
-        let file: Vec<_> = (0..1000_u32).map(|i| i.to_le_bytes()[0]).collect();
-        let (backend, requests) = file_server(file.clone(), false);
-        let read = |offset, length| {
-            backend.read_partial(FileType::Pack, &Id::default(), false, offset, length)
-        };
-
-        assert_eq!(read(200, 800).unwrap(), file[200..]);
-        assert_eq!(read(200, 500).unwrap(), file[200..700]);
-        assert_eq!(requests.swap(0, Ordering::Relaxed), 2);
-
-        let err = read(200, 1300).unwrap_err();
-        let text = "with 800 bytes, not the 1300 asked for at 200 of `/data/";
-        assert!(err.to_string().contains(text), "{err}");
-        assert!(err.is_permanent());
-        assert_eq!(requests.swap(0, Ordering::Relaxed), 1);
-
-        assert!(read(1000, 500).is_err());
-        assert_eq!(requests.swap(0, Ordering::Relaxed), 1);
-    }
-
-    /// An answer that breaks off is asked for again, as before.
-    #[test]
-    fn an_answer_that_breaks_off_is_asked_for_again() {
-        let file = vec![7; 1000];
-        let (backend, requests) = file_server(file.clone(), true);
-        let read = backend.read_partial(FileType::Pack, &Id::default(), false, 200, 800);
-        assert_eq!(read.unwrap(), file[200..]);
-        assert_eq!(requests.load(Ordering::Relaxed), 2);
-    }
 
     #[test]
     fn read_timeout_ends_a_request_the_server_never_answers() {

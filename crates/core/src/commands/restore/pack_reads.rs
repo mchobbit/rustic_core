@@ -30,7 +30,7 @@ use super::{constants, files_writer::lock};
 use crate::{
     backend::{FileType, ReadBackend},
     blob::BlobLocation,
-    error::{ErrorKind, RusticError, RusticResult, Status},
+    error::{ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::packfile::PackId,
 };
@@ -44,6 +44,7 @@ const GONE: &str = "the repository doesn't answer any more";
 /// BackOtter: the reads of a restore's packs from the backend `be`.
 #[derive(Debug)]
 pub(super) struct PackReads<'a, B> {
+    /// The repository's: it gives all the bytes asked for, or an error.
     be: &'a B,
     /// [`constants::PACK_READ_BACKOFF`] and [`constants::READ_PATIENCE`];
     /// others in the tests.
@@ -180,7 +181,7 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             let read = self
                 .be
                 .read_partial(FileType::Pack, pack, false, offset, length);
-            match read.and_then(|data| all_of(data, length)) {
+            match read {
                 Ok(data) => {
                     self.unread.store(0, Ordering::Relaxed);
                     *lock(&self.last_read) = Some((*pack, offset));
@@ -262,21 +263,6 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
     }
 }
 
-/// `data`, a backend's answer to a read of `length` bytes, if it has them
-/// all: the blobs are taken from it by their offsets.
-fn all_of(data: Bytes, length: u32) -> RusticResult<Bytes> {
-    if data.len() < length as usize {
-        return Err(RusticError::new(
-            ErrorKind::Backend,
-            "The backend gave {got} bytes, not the {length} asked for.",
-        )
-        .attach_context("got", data.len().to_string())
-        .attach_context("length", length.to_string())
-        .attach_status(Status::Permanent));
-    }
-    Ok(data)
-}
-
 /// Reads the `n` blobs of a part one by one with `read`, which says whether it
 /// read the one it is given, or `None` to stop. A read that fails may take long
 /// (a disk tries for seconds, a REST server is asked again for half a minute),
@@ -329,6 +315,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::error::Status;
 
     /// Packs on a disk that can't read some of their bytes, of a server that
     /// is away for some of the requests it gets.
@@ -682,18 +669,20 @@ mod tests {
         assert_eq!(lost(&reads, &pack(3), 5).0, [0; 0]);
     }
 
-    /// An answer with fewer bytes than asked for is an error, and a pack cut
-    /// short is read once, without a look: it won't get longer.
+    /// A pack cut short is read once, without a look: it won't get longer.
     #[test]
-    fn a_short_answer_is_not_read_from() {
+    fn a_pack_cut_short_is_read_once() {
         let mut be = crate::backend::MockBackend::new();
         _ = be
             .expect_read_partial()
             .times(1)
-            .returning(|_, _, _, _, _| Ok(Bytes::from_static(b"four")));
+            .returning(|_, _, _, _, _| {
+                let err = RusticError::new(ErrorKind::Backend, "cut short");
+                Err(err.attach_status(Status::Permanent))
+            });
         let reads = PackReads::new(&be);
         let read = reads.blobs(&pack(1), 50, BLOB, &blobs(1));
         let why = read[0].as_ref().unwrap_err();
-        assert!(why.contains("gave 4 bytes, not the 100 asked for"), "{why}");
+        assert!(why.contains("cut short"), "{why}");
     }
 }

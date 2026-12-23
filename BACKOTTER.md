@@ -789,20 +789,25 @@ that either program restores what the other backed up.
   failed on a full target as well (0.14.0+backotter.2; before, the
   metadata pass gave it the node's times; stock rustic's panic came before
   that pass, so its second run repaired the file).
-- A part of a file that the file doesn't have (a pack cut short: a bad
-  disk, a truncated upload) is an error from every backend, not what there
-  is of it. A REST server answers a range that ends past the end of the
-  file with the bytes it has (206, RFC 9110 14.1.2), which stock rustic
-  takes for the whole part (restic doesn't): `restore` and `check
-  --read-data` took blobs from past the end of them and panicked, `restore`
-  before any metadata was set, and again at each run. The REST backend, and
-  rclone's through it, checks the length of the answer, the cache that of a
-  tree pack it reads, and `restore` that of each part of a pack; OpenDAL's
-  and the local backend did already. The error is permanent
-  (`RusticError::is_permanent`; OpenDAL's isn't marked so), and the read
-  isn't made again: the file won't get longer. `restore` then reads the
-  part's blobs one by one, and reports only the files whose contents are
-  past the cut (`restore PATH: contents not restored: ...`).
+- A part of a pack that the pack doesn't have (one cut short: a bad disk,
+  a truncated upload) is an error, not what there is of it. A REST server
+  answers a range that ends past the end of the file with the bytes it has
+  (206, RFC 9110 14.1.2), and rustic_backend's REST backend, rclone's
+  through it, gives them for the whole part (restic's doesn't): stock
+  rustic's `restore` and `check --read-data` took blobs from past the end
+  of them and panicked, `restore` before any metadata was set, and again at
+  each run. `DecryptBackend::read_partial`, which every read goes through
+  whatever the backend, compares the lengths. A backend can't be made to:
+  rustic-bko builds the published rustic_backend, so a change in
+  `crates/backend` doesn't reach it. A short answer is asked for once more,
+  as one may also break off with nothing to show it. A second one is an
+  error that is permanent (`RusticError::is_permanent`), and the read isn't
+  tried again: the file won't get longer. `restore` then reads the part's
+  blobs one by one, and reports only the files whose contents are past the
+  cut (`restore PATH: contents not restored: ...`). `repair index` takes a
+  pack that is shorter than its header out of the index, whatever the
+  backend: the offset to read at wrapped around, and over REST and OpenDAL
+  that was a panic too.
 - A read of a pack that fails costs `restore` only the files whose
   contents can't be read (`commands/restore/pack_reads.rs`, `PackReads`;
   stock rustic panicked: an `unwrap`). A pack's part, many blobs in one

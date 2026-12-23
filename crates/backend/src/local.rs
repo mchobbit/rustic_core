@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 
 use rustic_core::{
     ALL_FILE_TYPES, BytesList, CommandInput, ErrorKind, FileType, Id, ReadBackend, RusticError,
-    RusticResult, Status, WriteBackend,
+    RusticResult, WriteBackend,
 };
 
 /// A local backend.
@@ -383,20 +383,13 @@ impl ReadBackend for LocalBackend {
         ];
 
         file.read_exact(&mut vec).map_err(|err| {
-            // BackOtter: a file cut short won't get longer.
-            let cut_short = err.kind() == std::io::ErrorKind::UnexpectedEof;
-            let err = RusticError::with_source(
+            RusticError::with_source(
                 ErrorKind::Backend,
                 "Failed to read the exact length `{length}` of the file `{path}`. Please check the file and try again.",
                 err,
             )
             .attach_context("path", self.path(tpe, id).to_string_lossy())
-            .attach_context("length", length.to_string());
-            if cut_short {
-                err.attach_status(Status::Permanent)
-            } else {
-                err
-            }
+            .attach_context("length", length.to_string())
         })?;
 
         Ok(vec.into())
@@ -629,7 +622,7 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use rustic_core::{FileType, Id, ReadBackend, WriteBackend};
+    use rustic_core::{FileType, Id, WriteBackend};
 
     use super::LocalBackend;
 
@@ -678,21 +671,5 @@ mod tests {
         let hooks_ran = fs::read_to_string(marker).unwrap();
         fs::remove_dir_all(repo).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
-    }
-
-    /// BackOtter: the error of a part the file ends before says that reading
-    /// it again won't help; a missing file's doesn't.
-    #[test]
-    fn a_part_the_file_does_not_have_is_a_permanent_error() {
-        let repo = env::temp_dir().join(format!("rustic-local-backend-part-{}", process::id()));
-        fs::create_dir_all(&repo).unwrap();
-        let backend = LocalBackend::new(repo.to_string_lossy(), None).unwrap();
-        let read = || backend.read_partial(FileType::Config, &Id::default(), false, 200, 1300);
-        let missing = read().unwrap_err();
-        fs::write(repo.join("config"), [7; 1000]).unwrap();
-        let cut_short = read().unwrap_err();
-        fs::remove_dir_all(repo).unwrap();
-        assert!(!missing.is_permanent(), "{missing}");
-        assert!(cut_short.is_permanent(), "{cut_short}");
     }
 }

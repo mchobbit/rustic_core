@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use crate::{
     backend::{BytesList, FileType, ReadBackend, WriteBackend},
-    error::{ErrorKind, RusticError, RusticResult, Status},
+    error::{ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::configfile::RepositoryId,
 };
@@ -177,26 +177,19 @@ impl ReadBackend for CachedBackend {
             match self.be.read_full(tpe, id) {
                 Ok(data) => {
                     let range = offset as usize..(offset + length) as usize;
+                    // BackOtter: a file cut short, or whose answer broke off:
+                    // what there is of the part, as from another backend, not
+                    // a panic; see `DecryptBackend`. Not for the cache.
+                    if data.len() < range.end {
+                        return Ok(data.slice(range.start.min(data.len())..));
+                    }
                     if let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into()) {
                         warn!(
                             "Error in cache backend writing {tpe:?},{id}: {}",
                             err.display_log()
                         );
                     }
-                    // BackOtter: a file cut short may not have the part: an
-                    // error, as from the other backends, not a panic.
-                    data.get(range).map(Bytes::copy_from_slice).ok_or_else(|| {
-                        RusticError::new(
-                            ErrorKind::Backend,
-                            "The {tpe} file `{id}` has {got} bytes, too few for the {length} asked for at {offset}.",
-                        )
-                        .attach_context("tpe", tpe.to_string())
-                        .attach_context("id", id.to_string())
-                        .attach_context("got", data.len().to_string())
-                        .attach_context("length", length.to_string())
-                        .attach_context("offset", offset.to_string())
-                        .attach_status(Status::Permanent)
-                    })
+                    Ok(Bytes::copy_from_slice(&data.slice(range)))
                 }
                 error => error,
             }
@@ -675,29 +668,37 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::MockBackend;
+    use crate::{
+        backend::{MockBackend, decrypt::DecryptBackend},
+        crypto::aespoly1305::Key,
+    };
 
-    /// BackOtter: a part that ends past the end of the pack (a tree pack cut
-    /// short) is an error, as from any other backend, not a panic: when the
-    /// pack is read for the cache, and when it is there.
+    /// BackOtter: a tree pack whose answer breaks off is read again, and the
+    /// cache doesn't keep what there was of it. A part that ends past the end
+    /// of the pack (one cut short) is an error, as from any other backend, not
+    /// a panic: when the pack is read for the cache, and when it is there.
     #[test]
-    fn a_part_the_pack_does_not_have_is_an_error() {
+    fn a_part_the_pack_does_not_have() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::new(RepositoryId::default(), Some(dir.path().into())).unwrap();
         let pack: Bytes = (0..1000_u32).map(|i| i.to_le_bytes()[0]).collect();
         let mut be = MockBackend::new();
-        let full = pack.clone();
-        _ = be
-            .expect_read_full()
-            .returning(move |_, _| Ok(full.clone()));
-        let be = CachedBackend::new_cache(Arc::new(be), cache);
+        let (mut reads, full) = (0, pack.clone());
+        _ = be.expect_read_full().returning(move |_, _| {
+            reads += 1;
+            Ok(full.slice(..if reads < 3 { 500 } else { 1000 }))
+        });
+        let be = CachedBackend::new_cache(Arc::new(be), cache.clone());
+        let be = DecryptBackend::new(Arc::new(be), Key::new());
         let read =
             |offset, length| be.read_partial(FileType::Pack, &Id::default(), true, offset, length);
+        assert!(read(600, 100).unwrap_err().is_permanent());
+        assert!(cache.list_with_size(FileType::Pack).unwrap().is_empty());
+        assert_eq!(read(600, 100).unwrap(), pack[600..700]);
         for _ in 0..2 {
             assert!(read(200, 1300).is_err());
             assert!(read(1500, 1).is_err());
         }
         assert_eq!(read(200, 800).unwrap(), pack[200..]);
-        assert_eq!(read(200, 500).unwrap(), pack[200..700]);
     }
 }
