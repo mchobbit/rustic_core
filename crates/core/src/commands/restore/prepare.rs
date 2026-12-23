@@ -6,22 +6,28 @@
 //! flags.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    hash::{DefaultHasher, Hash, Hasher},
+    num::NonZeroI64,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError, RwLock, RwLockReadGuard},
 };
 
+use jiff::Timestamp;
 use log::{debug, error, info, trace, warn};
 use walkdir::{DirEntry, WalkDir};
 
 use super::{
     AddFileResult, FileDirStats, FileMatch, HardlinkKey, RestoreOptions, RestorePlan, RestoreStats,
-    exact,
+    exact, hardlink_key,
 };
 use crate::{
     backend::{
         local_destination::LocalDestination,
-        node::{Node, NodeType, generic_attributes::XfsOptions},
+        node::{
+            Node, NodeType,
+            generic_attributes::{UNIX_BIRTHTIME, XfsOptions},
+        },
         osattrs,
     },
     error::{ErrorKind, RusticError, RusticResult},
@@ -211,6 +217,136 @@ impl LinkGroup {
         #[cfg(not(unix))]
         false
     }
+}
+
+/// BackOtter: the first name of a hard-linked file of the snapshot, which
+/// the restore links its other names to, and what tells whether its device
+/// and inode numbers are another file's too ([`Self::several`]). A tree can
+/// have millions of these files: no more than that is kept of each.
+#[derive(Debug)]
+pub(super) struct FirstName {
+    /// The name, in the snapshot.
+    pub(super) path: PathBuf,
+    /// Its contents ([`content_hash`]).
+    content: u64,
+    /// When its inode last changed, and was made, where recorded.
+    changed: Option<NonZeroI64>,
+    born: Option<NonZeroI64>,
+    /// How many names the walk has seen with the numbers, from this one on,
+    /// and the most links one of them had.
+    names: u32,
+    links: u32,
+}
+
+impl FirstName {
+    /// The name `path` in the snapshot, whose node is `node`.
+    pub(super) fn new(path: &Path, node: &Node) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            content: content_hash(node),
+            changed: nanos(node.meta.ctime).and_then(NonZeroI64::new),
+            born: born(node),
+            names: 1,
+            links: links(node),
+        }
+    }
+
+    /// Whether the numbers are more than one file's: a bcachefs snapshot's
+    /// and its origin's, or those of an inode freed and used again while a
+    /// live system was backed up. They are where a name with other contents
+    /// has them (`node`), and
+    ///
+    /// * more names have them than the file has links, or
+    /// * the two have another birth time, or
+    /// * they have another change time, which no write while the backup ran
+    ///   (since `start`, if known) explains: one after the first name was
+    ///   read would have given `node` its time, as change time and mtime.
+    ///
+    /// In doubt they are one file's, as in stock rustic: written to between
+    /// the reads of its names (a live log), or its blobs cut otherwise. So
+    /// they are where only the mode or owner differ too, which can change
+    /// then as well, and where the clock was set back. A minute is allowed
+    /// for clocks that differ a little.
+    fn several(&self, node: &Node, start: Option<Timestamp>) -> bool {
+        let other_birth = |first| born(node).is_some_and(|born| born != first);
+        if self.names > self.links || self.born.is_some_and(other_birth) {
+            return true;
+        }
+        let first = self.changed.map(NonZeroI64::get);
+        let (Some(first), Some(later)) = (first, nanos(node.meta.ctime)) else {
+            return false;
+        };
+        let start = nanos(start).unwrap_or(i64::MIN);
+        let written = nanos(node.meta.mtime).unwrap_or(later);
+        let before = |t: i64, read: i64| t < read.saturating_sub(60_000_000_000);
+        (later != first && before(later, start))
+            || (later > first && before(written, first.max(start)))
+    }
+}
+
+/// `t` in nanoseconds since 1970, where they fit (1677 to 2262).
+fn nanos(t: Option<Timestamp>) -> Option<i64> {
+    i64::try_from(t?.as_nanosecond()).ok()
+}
+
+/// The birth time of the file `node`, where its system records one.
+fn born(node: &Node) -> Option<NonZeroI64> {
+    let born = node.meta.generic_attributes.timestamp(UNIX_BIRTHTIME);
+    nanos(born).and_then(NonZeroI64::new)
+}
+
+/// How many links the file `node` had.
+fn links(node: &Node) -> u32 {
+    u32::try_from(node.meta.links).unwrap_or(u32::MAX)
+}
+
+/// The contents of the file `node`: a hash of its list of blobs, never 0,
+/// which is for contents that weren't backed up ([`osattrs::unread_size`]).
+fn content_hash(node: &Node) -> u64 {
+    if osattrs::unread_size(node).is_some() {
+        return 0;
+    }
+    let mut hasher = DefaultHasher::new();
+    let blobs = node.content.as_deref().unwrap_or_default();
+    blobs.hash(&mut hasher);
+    hasher.finish().max(1)
+}
+
+/// BackOtter: which hard-linked file of the snapshot, of those in `files`,
+/// `node` is a name of: where its numbers are more than one file's, the one
+/// with its contents, else the first (only) one.
+pub(super) fn linked_file(
+    files: &BTreeMap<HardlinkKey, FirstName>,
+    node: &Node,
+) -> Option<HardlinkKey> {
+    let first = hardlink_key(node)?;
+    let other = HardlinkKey {
+        other: content_hash(node),
+        ..first
+    };
+    Some(if files.contains_key(&other) {
+        other
+    } else {
+        first
+    })
+}
+
+/// BackOtter: a name of a hard-linked file with other contents than the
+/// first with its numbers, or whose contents weren't backed up, seen before
+/// any whose were: which file's it is is known once the walk has seen every
+/// name ([`Prepare::plan_waiting`]).
+#[derive(Debug)]
+struct WaitingName {
+    /// Its file, should it be another than the first with its numbers.
+    key: HardlinkKey,
+    /// The name, in the snapshot.
+    path: PathBuf,
+    /// Its node.
+    node: Node,
+    /// The name, in the destination.
+    target: PathBuf,
+    /// Whether it is there.
+    exists: bool,
 }
 
 /// BackOtter: the files with other names, by device and inode, a name of
@@ -642,6 +778,8 @@ pub(super) struct Prepare<'a> {
     /// The destination's canonical path, where an entry may be an alias.
     canonical_dest: Option<PathBuf>,
     aliases: Aliases,
+    /// The names of hard-linked files left until the walk has seen them all.
+    waiting: Vec<WaitingName>,
     /// Under `--exact`, the hard-linked files whose first name is a file
     /// with other names, decided once the walk has seen all their names
     /// ([`LinkGroup`]), by what those have in common ([`HardlinkKey`]).
@@ -687,6 +825,7 @@ impl<'a> Prepare<'a> {
             may_alias,
             canonical_dest,
             aliases: Aliases::default(),
+            waiting: Vec::new(),
             groups: Vec::new(),
             group_of: BTreeMap::new(),
             in_the_way: Vec::new(),
@@ -909,6 +1048,41 @@ impl<'a> Prepare<'a> {
         }
     }
 
+    /// The walk is at the name `path` of the hard-linked file `node`, which
+    /// isn't the first with its numbers (`entry`), or whose contents weren't
+    /// backed up; it is there or not (`exists`), at `target`. It is a later
+    /// name of that first one's file, or left waiting ([`WaitingName`]).
+    pub(super) fn later_name(
+        &mut self,
+        entry: Entry<'_, HardlinkKey, FirstName>,
+        path: &Path,
+        node: &Node,
+        target: PathBuf,
+        exists: bool,
+    ) {
+        let key = *entry.key();
+        let content = content_hash(node);
+        if let Entry::Occupied(mut entry) = entry {
+            let first = entry.get_mut();
+            first.names = first.names.saturating_add(1);
+            first.links = first.links.max(links(node));
+            if content == 0 || content == first.content {
+                self.later_link_name(key, node, target, exists);
+                return;
+            }
+        }
+        self.waiting.push(WaitingName {
+            key: HardlinkKey {
+                other: content,
+                ..key
+            },
+            path: path.to_path_buf(),
+            node: node.clone(),
+            target,
+            exists,
+        });
+    }
+
     /// `target` is a later name of the hard-linked file `node` (`key`),
     /// which the metadata pass links to its first name; it is there or not
     /// (`exists`). A name of a [`LinkGroup`]'s is in the way too, when the
@@ -949,8 +1123,6 @@ impl<'a> Prepare<'a> {
     /// before the restore writes to it, so that nothing reaches them,
     /// unless its names are already exactly the snapshot's ([`LinkGroup`]):
     /// that is known once the walk has seen them all ([`Self::finish`]).
-    /// Without it, only one that an earlier restore linked to another file
-    /// of the snapshot's does ([`Self::linked_by_numbers`]).
     ///
     /// # Errors
     ///
@@ -987,7 +1159,7 @@ impl<'a> Prepare<'a> {
             }
         }
         if self.opts.exact && exists && !self.dry_run && exact::has_other_names(target) {
-            if let Some(key) = super::hardlink_key(node) {
+            if let Some(key) = linked_file(&plan.hardlink_candidates, node) {
                 _ = self.group_of.insert(key, self.groups.len());
                 self.groups.push(LinkGroup {
                     path: path.to_path_buf(),
@@ -997,47 +1169,35 @@ impl<'a> Prepare<'a> {
                 });
                 return Ok(());
             }
-            if !self.break_shared(path, node, target) {
+            if !self.break_shared(path, node, target, true) {
                 return Ok(());
             }
-        } else if exists
-            && !self.dry_run
-            && self.linked_by_numbers(plan, node, target)
-            && !self.break_shared(path, node, target)
-        {
-            return Ok(());
         }
         self.plan_file(plan, repo, path, node, target, exists)
     }
 
-    /// Whether `target`, the first name of the hard-linked file `node`, is
-    /// in the destination one file with the first name of another file of
-    /// the snapshot's that has the same device and inode numbers: an
-    /// earlier restore linked them by those alone ([`HardlinkKey`]).
-    /// Written in place, one would get the other's contents.
-    fn linked_by_numbers(&self, plan: &RestorePlan, node: &Node, target: &Path) -> bool {
-        let Some(key) = super::hardlink_key(node) else {
-            return false;
-        };
-        let lowest = HardlinkKey {
-            size: 0,
-            content: 0,
+    /// Whether `target`, a name of the hard-linked file `key`, is in the
+    /// destination a name of another file of the snapshot's with the same
+    /// numbers: an earlier restore linked them by those alone, as stock
+    /// rustic does.
+    fn linked_by_numbers(&self, plan: &RestorePlan, key: HardlinkKey, target: &Path) -> bool {
+        let files = HardlinkKey { other: 0, ..key }..=HardlinkKey {
+            other: u64::MAX,
             ..key
         };
         plan.hardlink_candidates
-            .range(lowest..)
-            .take_while(|(k, _)| (k.device_id, k.inode) == (key.device_id, key.inode))
-            .filter(|(k, _)| **k != key)
-            .filter_map(|(_, other)| self.dest.path(other).ok())
+            .range(files)
+            .filter(|(file, _)| **file != key)
+            .filter_map(|(_, first)| self.dest.path(&first.path).ok())
             .any(|other| exact::same_file(&other, target))
             && exact::has_other_names(target)
     }
 
-    /// Under `--exact`, or where an earlier restore linked it to another
-    /// file of the snapshot's ([`Self::linked_by_numbers`]), the existing
-    /// file `target`, which has other names, gets a name of its own before
-    /// the restore writes to it or sets its metadata, so that nothing
-    /// reaches them (`exact::break_link`). Its
+    /// Under `--exact`, the existing file `target`, which has other names,
+    /// gets a name of its own before the restore writes to it or sets its
+    /// metadata, so that nothing reaches them (`exact::break_link`); with or
+    /// without it, a name of another file of the snapshot's
+    /// ([`Self::linked_by_numbers`]) is removed instead (`clone` false). Its
     /// restricting flags come off first, where its node says what they
     /// are, for the rename or removal, and go back on the file it was,
     /// which its other names still are, through a descriptor held open
@@ -1045,10 +1205,13 @@ impl<'a> Prepare<'a> {
     /// is left exactly as it is (`unbroken`): no contents, no holes filled,
     /// no metadata, nor any of the snapshot's other names for it linked to
     /// it. True if it was broken.
-    fn break_shared(&mut self, path: &Path, node: &Node, target: &Path) -> bool {
+    fn break_shared(&mut self, path: &Path, node: &Node, target: &Path, clone: bool) -> bool {
         self.dirs.change_parent(target);
         let sets = osattrs::node_sets_flags(node, self.known_bko());
         let (broken, put_back) = remove_held(target, sets, &mut self.replaced, |target, _| {
+            if !clone {
+                return std::fs::remove_file(walkdir::short_path(target));
+            }
             exact::break_link(target).map(|cloned| {
                 debug!("hard link of {} broken, cloned: {cloned}", target.display());
             })
@@ -1138,9 +1301,15 @@ impl<'a> Prepare<'a> {
             }
             filled.changed
         };
+        // BackOtter: with --dry-run, a name the restore would remove first
+        // (plan_waiting) is there, and nothing of it would be kept.
+        let gone = dry_run
+            && exists
+            && linked_file(&plan.hardlink_candidates, node)
+                .is_some_and(|key| self.linked_by_numbers(plan, key, target));
         // collect blobs needed for restoring
         let matched = match plan.match_file(
-            self.dest,
+            (!gone).then_some(self.dest),
             node,
             path.to_path_buf(),
             repo,
@@ -1250,7 +1419,73 @@ impl<'a> Prepare<'a> {
         }
     }
 
+    /// Plans the names of hard-linked files the walk left waiting
+    /// ([`WaitingName`]), now that it has seen them all. Where the numbers
+    /// are more than one file's ([`FirstName::several`]), names with the
+    /// same contents are one file; elsewhere all are later names of the
+    /// first, whose contents the file gets. So is one whose contents weren't
+    /// backed up, unless no name's were.
+    ///
+    /// Another file's name that an earlier restore linked to the first's
+    /// ([`Self::linked_by_numbers`]) is removed here, and that file restored
+    /// whole: the first is left with its own names, all of them
+    /// ([`LinkGroup::kept`]), and neither gets the other's contents.
+    fn plan_waiting<S: IndexedFull>(
+        &mut self,
+        plan: &mut RestorePlan,
+        repo: &Repository<S>,
+    ) -> RusticResult<()> {
+        let waiting = std::mem::take(&mut self.waiting);
+        let first_of = |key| HardlinkKey { other: 0, ..key };
+        let several: BTreeSet<_> = waiting
+            .iter()
+            .filter(|name| {
+                name.key.other != 0
+                    && plan
+                        .hardlink_candidates
+                        .get(&first_of(name.key))
+                        .is_some_and(|first| first.several(&name.node, self.opts.backup_start))
+            })
+            .map(|name| first_of(name.key))
+            .collect();
+
+        for WaitingName {
+            mut key,
+            path,
+            node,
+            target,
+            exists,
+        } in waiting
+        {
+            if !several.contains(&first_of(key)) {
+                key.other = 0;
+            }
+            // One whose first name couldn't be removed stays with it.
+            let first = plan.hardlink_candidates.get(&key);
+            let stays = first.is_some_and(|first| self.unbroken.contains(&first.path));
+            let left = exists
+                && !self.dry_run
+                && !stays
+                && self.linked_by_numbers(plan, key, &target)
+                && !self.break_shared(&path, &node, &target, false);
+            match plan.hardlink_candidates.entry(key) {
+                Entry::Vacant(entry) => {
+                    _ = entry.insert(FirstName::new(&path, &node));
+                    if !left {
+                        self.plan_node_file(plan, repo, &path, &node, &target, exists)?;
+                    }
+                }
+                Entry::Occupied(_) if left => {}
+                Entry::Occupied(_) => self.later_link_name(key, &node, target, exists),
+            }
+        }
+        Ok(())
+    }
+
     /// What waits until the walk has seen every name, in this order.
+    ///
+    /// The names of hard-linked files left waiting are planned
+    /// ([`Self::plan_waiting`]).
     ///
     /// Under `--exact`, each hard-linked file whose names in the
     /// destination, all seen now, are exactly the snapshot's keeps its
@@ -1278,21 +1513,23 @@ impl<'a> Prepare<'a> {
         repo: &Repository<S>,
         extra: Vec<(PathBuf, bool)>,
     ) -> RusticResult<()> {
+        self.plan_waiting(plan, repo)?;
+
         for group in std::mem::take(&mut self.groups) {
-            if !group.kept() && !self.break_shared(&group.path, &group.node, &group.target) {
+            if !group.kept() && !self.break_shared(&group.path, &group.node, &group.target, true) {
                 continue;
             }
             self.plan_file(plan, repo, &group.path, &group.node, &group.target, true)?;
         }
 
         for (target, key) in std::mem::take(&mut self.in_the_way) {
-            let Some(canonical) = plan.hardlink_candidates.get(&key) else {
+            let Some(FirstName { path, .. }) = plan.hardlink_candidates.get(&key) else {
                 continue;
             };
-            if self.unbroken.contains(canonical)
+            if self.unbroken.contains(path)
                 || self
                     .dest
-                    .path(canonical)
+                    .path(path)
                     .is_ok_and(|c| exact::same_file(&c, &target))
             {
                 continue;
@@ -1335,6 +1572,136 @@ impl<'a> Prepare<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name of a hard-linked file with the contents `blobs`.
+    fn hard_link(blobs: &[u8]) -> Node {
+        use crate::{backend::node::Metadata, crypto::hasher::hash};
+
+        let meta = Metadata {
+            device_id: 9,
+            inode: 7,
+            links: 2,
+            ..Metadata::default()
+        };
+        let mut node = Node::new_node("f".as_ref(), NodeType::File, meta);
+        node.content = Some(blobs.iter().map(|b| hash(&[*b]).into()).collect());
+        node
+    }
+
+    /// QA 32: numbers are more than one file's only where no write while the
+    /// backup ran explains the later name's other contents, by its change
+    /// time and mtime and the first name's change time, all in seconds since
+    /// the backup began; whether they are is given with that start known,
+    /// and with it unknown.
+    #[test]
+    fn files_told_apart_by_their_times() {
+        const START: i64 = 1_700_000_000;
+        let at = |secs: Option<i64>| Timestamp::from_second(START + secs?).ok();
+        let (old, older, before, during) = (Some(-9000), Some(-9500), Some(-500), Some(5));
+        let (a_little, future, y1970) = (Some(-30), Some(9000), Some(-START));
+
+        for (first, later, mtime, several) in [
+            // Written to between the reads, once or again, or cut otherwise.
+            (old, during, during, [false, false]),
+            (during, Some(9), Some(9), [false, false]),
+            (old, old, older, [false, false]),
+            // The same, with the clock set back before the backup.
+            (future, during, during, [false, false]),
+            (future, during, older, [false, false]),
+            // An inode used again by an older file, as a package's is.
+            (old, during, older, [true, true]),
+            (old, during, y1970, [true, true]),
+            (old, during, before, [true, false]),
+            // The later file from before the backup, or both.
+            (old, before, before, [true, false]),
+            (before, old, old, [true, false]),
+            (during, old, old, [true, false]),
+            // Clocks can differ a little.
+            (old, a_little, a_little, [false, false]),
+            (old, during, a_little, [false, false]),
+            (during, a_little, a_little, [false, false]),
+            // Not every time is known.
+            (None, during, older, [false, false]),
+            (old, None, older, [false, false]),
+            (old, during, None, [false, false]),
+            (old, before, None, [true, false]),
+        ] {
+            let (mut first_node, mut node) = (hard_link(&[1]), hard_link(&[2]));
+            first_node.meta.ctime = at(first);
+            (node.meta.ctime, node.meta.mtime) = (at(later), at(mtime));
+            let first_name = FirstName::new("a".as_ref(), &first_node);
+            let found = [at(Some(0)), None].map(|start| first_name.several(&node, start));
+            assert_eq!(found, several, "{first:?}, {later:?}, {mtime:?}");
+        }
+    }
+
+    /// QA 32: they are too where there are more names than links, or two
+    /// birth times, but not where only the mode or owner differ.
+    #[test]
+    fn files_told_apart_by_their_links_and_birth() {
+        let born = |secs: Option<i64>| {
+            let mut node = hard_link(&[1]);
+            if let Some(born) = secs.and_then(|secs| Timestamp::from_second(secs).ok()) {
+                let attrs = &mut node.meta.generic_attributes;
+                attrs.set_timestamp(UNIX_BIRTHTIME, born);
+            }
+            node
+        };
+        for (first, later, several) in [
+            (Some(1000), Some(1001), true),
+            (Some(1000), Some(1000), false),
+            (Some(1000), None, false),
+            (None, Some(1000), false),
+        ] {
+            let first_name = FirstName::new("a".as_ref(), &born(first));
+            assert_eq!(first_name.several(&born(later), None), several);
+        }
+
+        let mut node = hard_link(&[2]);
+        (node.meta.mode, node.meta.uid) = (Some(0o600), Some(5));
+        let mut first = FirstName::new("a".as_ref(), &hard_link(&[1]));
+        first.names = 2;
+        assert!(!first.several(&node, None));
+        first.names = 3;
+        assert!(first.several(&node, None));
+    }
+
+    /// QA 32: a name is of the first file with its numbers unless another
+    /// with its contents was found. A name whose contents weren't backed up
+    /// is always of the first.
+    #[test]
+    fn linked_file_goes_by_contents_where_there_are_several() {
+        let node = hard_link(&[1, 2]);
+        let first = hardlink_key(&node).unwrap();
+        let mut unread = hard_link(&[]);
+        assert_ne!(content_hash(&unread), 0);
+        unread.content = None;
+        assert_eq!(content_hash(&unread), content_hash(&hard_link(&[])));
+        osattrs::keep_unread("f".as_ref(), &mut unread);
+        assert_eq!(content_hash(&unread), 0);
+
+        let mut files = BTreeMap::from([(first, FirstName::new("a".as_ref(), &node))]);
+        let others = [&[1, 3][..], &[2, 1], &[1], &[]].map(hard_link);
+        for other in &others {
+            assert_ne!(content_hash(other), content_hash(&node));
+            assert_eq!(linked_file(&files, other), Some(first));
+        }
+        for other in &others {
+            let key = HardlinkKey {
+                other: content_hash(other),
+                ..first
+            };
+            _ = files.insert(key, FirstName::new("b".as_ref(), other));
+            assert_eq!(linked_file(&files, other), Some(key));
+        }
+        assert_eq!(files.len(), 1 + others.len());
+        assert_eq!(linked_file(&files, &node), Some(first));
+        assert_eq!(linked_file(&files, &unread), Some(first));
+
+        let mut one_name = node;
+        one_name.meta.links = 1;
+        assert_eq!(linked_file(&files, &one_name), None);
+    }
 
     /// ForkAudit1 G6-03: restricting flags that didn't go back on the
     /// other names of a file removed early are reported whether its name

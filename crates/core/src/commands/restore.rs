@@ -10,7 +10,6 @@ use std::{
     cell::Cell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -47,7 +46,7 @@ mod prepare;
 pub use fresh::restore_target_is_fresh;
 pub(crate) use prepare::making_entries;
 pub use prepare::put_back_xfs_options;
-use prepare::{DirChanges, Prepare, Replaced, remove_held};
+use prepare::{DirChanges, FirstName, Prepare, Replaced, linked_file, remove_held};
 #[cfg(test)]
 pub(crate) mod test_log;
 
@@ -148,6 +147,11 @@ pub struct RestoreOptions {
     /// What wrote the snapshot restored, which says what a node's missing attributes mean
     #[cfg_attr(feature = "clap", clap(skip))]
     pub origin: SnapshotOrigin,
+
+    // BackOtter: nor is this ([`RestoreOptions::for_snapshot`] sets both).
+    /// When the backup of the snapshot restored began, if known, which helps tell hard-linked files with the same inode number apart
+    #[cfg_attr(feature = "clap", clap(skip))]
+    pub backup_start: Option<Timestamp>,
 }
 
 /// BackOtter: what wrote the snapshot a restore restores, by its
@@ -210,6 +214,22 @@ impl RestoreOptions {
             self.verify_existing = true;
         }
         self
+    }
+
+    /// BackOtter: the options to restore the snapshot `snap` with, which
+    /// says what wrote it (`origin`) and when its backup began
+    /// (`backup_start`). A snapshot merged from others says when it was
+    /// merged, and one whose backup ended before it began had its clock set
+    /// back meanwhile: unknown. A summary without a start reads as now, but
+    /// the snapshot has its own time from when its backup began.
+    #[must_use]
+    pub fn for_snapshot(self, snap: &SnapshotFile) -> Self {
+        let start = snap.summary.as_ref().and_then(|summary| {
+            let merged = summary.command.split(' ').any(|word| word == "merge");
+            (!merged && summary.backup_start <= summary.backup_end)
+                .then(|| (&summary.backup_start).min(&snap.time).timestamp())
+        });
+        self.origin(SnapshotOrigin::of(snap)).backup_start(start)
     }
 }
 
@@ -368,22 +388,17 @@ impl RestoreTally {
     }
 }
 
-/// BackOtter: what the names of one hard-linked file have in common: its
-/// size and contents too, as different files of a snapshot can have the same
-/// device and inode numbers (those of a bcachefs snapshot and its origin, or
-/// of an inode freed and used again while a live system was backed up). By
-/// the numbers alone, as in stock rustic, the second such file came back as
-/// a link to the first, its own contents lost.
+/// BackOtter: a hard-linked file of the snapshot, by what its names have in
+/// common. Different files of a snapshot can have the same device and inode
+/// numbers ([`FirstName::several`]); by those alone, as in stock rustic, the
+/// second such file came back as a link to the first, its own contents lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct HardlinkKey {
     device_id: u64,
     inode: u64,
-    /// BackOtter: the size it had, also where its contents weren't backed
-    /// up.
-    size: u64,
-    /// BackOtter: a hash of its list of blobs, not the list: a tree can have
-    /// millions of hard-linked files.
-    content: u64,
+    /// BackOtter: 0 for the first file with these numbers, mostly the only
+    /// one; for another, a hash of its contents ([`linked_file`]).
+    other: u64,
 }
 
 /// Restore the repository to the given destination.
@@ -601,13 +616,17 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
             NodeType::File => {
                 if let Some(key) = hardlink_key(node) {
                     match restore_infos.hardlink_candidates.entry(key) {
-                        std::collections::btree_map::Entry::Vacant(entry) => {
+                        std::collections::btree_map::Entry::Vacant(entry)
+                            if osattrs::unread_size(node).is_none() =>
+                        {
                             trace!("Adding hardlink candidate {}", path.display());
-                            _ = entry.insert(path.clone());
+                            _ = entry.insert(FirstName::new(path, node));
                         }
                         // this is a hardlink to an existing candidate, will be processed later while setting metadata
-                        std::collections::btree_map::Entry::Occupied(_) => {
-                            prep.later_link_name(key, node, target, exists);
+                        // BackOtter: or which file's it is is known once the
+                        // walk has seen every name (Prepare::plan_waiting).
+                        entry => {
+                            prep.later_name(entry, path, node, target, exists);
                             return Ok(());
                         }
                     }
@@ -746,7 +765,7 @@ fn without_sockets(
 #[allow(clippy::too_many_lines)]
 fn restore_metadata(
     mut node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
-    hardlink_candidates: &BTreeMap<HardlinkKey, PathBuf>,
+    hardlink_candidates: &BTreeMap<HardlinkKey, FirstName>,
     unbroken: &BTreeSet<PathBuf>,
     contents_failed: &BTreeSet<PathBuf>,
     dirs: DirChanges,
@@ -817,9 +836,9 @@ fn restore_metadata(
             let failed = !contents_failed.is_empty()
                 && node.is_file()
                 && (contents_failed.contains(path)
-                    || hardlink_key(node)
+                    || linked_file(hardlink_candidates, node)
                         .and_then(|key| hardlink_candidates.get(&key))
-                        .is_some_and(|first| contents_failed.contains(first)));
+                        .is_some_and(|first| contents_failed.contains(&first.path)));
             if set_metadata(dest, opts, path, node, create, failed, tally) {
                 LateAttrs {
                     flags: osattrs::file_flags(node),
@@ -831,7 +850,10 @@ fn restore_metadata(
                 only_had_xfs
             }
         };
-        if attrs.any() && hardlink_key(node).is_none_or(|key| late.flags_linked.insert(key)) {
+        if attrs.any()
+            && linked_file(hardlink_candidates, node)
+                .is_none_or(|key| late.flags_linked.insert(key))
+        {
             late.file_flags.push((
                 path.clone(),
                 node.node_type.clone(),
@@ -861,8 +883,8 @@ fn restore_metadata(
             continue;
         }
         // Create hardlink directly, if this is one.
-        if let Some(key) = hardlink_key(&node)
-            && let Some(canonical) = hardlink_candidates.get(&key)
+        if let Some(key) = linked_file(hardlink_candidates, &node)
+            && let Some(canonical) = hardlink_candidates.get(&key).map(|first| &first.path)
             && canonical != &path
         {
             if unbroken.contains(canonical) {
@@ -1159,16 +1181,10 @@ fn hardlink_key(node: &Node) -> Option<HardlinkKey> {
         && node.meta.links > 1
         && node.meta.device_id != 0
         && node.meta.inode != 0)
-        .then(|| {
-            let mut content = DefaultHasher::new();
-            let blobs = node.content.as_deref().unwrap_or_default();
-            blobs.hash(&mut content);
-            HardlinkKey {
-                device_id: node.meta.device_id,
-                inode: node.meta.inode,
-                size: osattrs::unread_size(node).unwrap_or(node.meta.size),
-                content: content.finish(),
-            }
+        .then_some(HardlinkKey {
+            device_id: node.meta.device_id,
+            inode: node.meta.inode,
+            other: 0,
         })
 }
 
@@ -1651,7 +1667,7 @@ pub struct RestorePlan {
     /// The restore information
     r: RestoreInfo,
     /// candidates for hardlinks
-    hardlink_candidates: BTreeMap<HardlinkKey, PathBuf>,
+    hardlink_candidates: BTreeMap<HardlinkKey, FirstName>,
     /// BackOtter: the existing directories the restore hasn't changed, and
     /// those whose XFS options came off before the restore put entries in
     /// them, with those they had, for the late pass to put back where their
@@ -1734,20 +1750,20 @@ impl RestorePlan {
     /// blobs, each matched or not, for [`Self::push_file`]. BackOtter: stock
     /// rustic's `add_file`, split so that the restore can clone the file or
     /// ready it (its restricting flags) between the two, once it knows the
-    /// file changes.
+    /// file changes; without a `dest`, nothing is there to match.
     ///
     /// # Errors
     ///
     /// * If the file could not be matched.
     fn match_file<S: IndexedFull>(
         &mut self,
-        dest: &LocalDestination,
+        dest: Option<&LocalDestination>,
         file: &Node,
         name: PathBuf,
         repo: &Repository<S>,
         ignore_mtime: bool,
     ) -> RusticResult<FileMatch> {
-        let mut open_file = dest.get_matching_file(&name, file.meta.size);
+        let mut open_file = dest.and_then(|dest| dest.get_matching_file(&name, file.meta.size));
 
         // Empty files which exists with correct size should always return Ok(Existing)!
         if file.meta.size == 0
@@ -2024,73 +2040,36 @@ mod tests {
         assert!(!SnapshotOrigin::of(&old_restic).known_bko());
     }
 
-    /// Names are one hard-linked file where the numbers, the size and the
-    /// contents agree, whatever else of their nodes differs. An empty file's
-    /// contents may be written as none at all. A file whose contents weren't
-    /// backed up is one only with another such, of its size.
+    /// QA 32: a backup began when its summary says, or, where that says
+    /// nothing (it reads as now), at the snapshot's own time. Not known are
+    /// the start of one without a summary, of a merged one (the merge's
+    /// time), and of one that ended before it began (a clock set back).
     #[test]
-    fn hardlink_key_goes_by_numbers_size_and_contents() {
-        use crate::backend::node::{Metadata, generic_attributes::ILLUMOS_UNREAD_SIZE};
-
-        let node = |size: u64, blobs: &[u8]| {
-            let meta = Metadata {
-                device_id: 9,
-                inode: 7,
-                links: 2,
-                size,
-                ..Metadata::default()
-            };
-            let mut node = Node::new_node("f".as_ref(), NodeType::File, meta);
-            node.content = Some(blobs.iter().map(|b| hasher::hash(&[*b]).into()).collect());
-            node
+    fn backup_start_as_the_snapshot_says() {
+        let start = |time: &str, summary: &str| {
+            let tree = "0".repeat(64);
+            let snap = format!(
+                r#"{{"time":"{time}","tree":"{tree}","paths":["/"],
+                "program_version":"restic 0.18.1"{summary}}}"#
+            );
+            let snap: SnapshotFile = serde_json::from_str(&snap).unwrap();
+            let opts = RestoreOptions::default().for_snapshot(&snap);
+            assert_eq!(opts.origin, SnapshotOrigin::Restic);
+            opts.backup_start.map(|t| t.to_string())
         };
-        let key = |node: &Node| hardlink_key(node).unwrap();
+        let (at, later) = ("2020-01-01T10:00:00Z", "2020-01-01T10:09:00Z");
+        let times = format!(r#""backup_start":"{at}","backup_end":"{later}""#);
+        let backed_up = format!(r#","summary":{{{times}}}"#);
+        assert_eq!(start(at, &backed_up).as_deref(), Some(at));
+        assert_eq!(start(later, &backed_up).as_deref(), Some(at));
+        let no_start = r#","summary":{"files_new":1}"#;
+        assert_eq!(start(at, no_start).as_deref(), Some(at));
 
-        let file = node(10, &[1, 2]);
-        let mut other_meta = node(10, &[1, 2]);
-        other_meta.name = "g".to_string();
-        other_meta.meta.mode = Some(0o600);
-        other_meta.meta.uid = Some(5);
-        assert_eq!(key(&file), key(&other_meta));
-        for (size, blobs) in [
-            (10, &[1, 3][..]),
-            (10, &[2, 1]),
-            (10, &[1]),
-            (11, &[1, 2]),
-            (0, &[]),
-        ] {
-            assert_ne!(key(&file), key(&node(size, blobs)), "{size} {blobs:?}");
-        }
-        let (mut other_inode, mut other_device) = (file.clone(), file.clone());
-        other_inode.meta.inode = 8;
-        other_device.meta.device_id = 8;
-        assert_ne!(key(&file), key(&other_inode));
-        assert_ne!(key(&file), key(&other_device));
-
-        let mut empty = node(0, &[]);
-        assert_eq!(key(&empty), key(&node(0, &[])));
-        empty.content = None;
-        assert_eq!(key(&empty), key(&node(0, &[])));
-
-        let unread = |size| {
-            let mut node = node(0, &[]);
-            node.meta
-                .generic_attributes
-                .set_u64(ILLUMOS_UNREAD_SIZE, size);
-            node
-        };
-        assert_eq!(key(&unread(10)), key(&unread(10)));
-        assert_ne!(key(&unread(10)), key(&unread(11)));
-        assert_ne!(key(&unread(10)), key(&empty));
-        assert_ne!(key(&unread(10)), key(&file));
-
-        // No hard link at all.
-        let mut one_name = file.clone();
-        one_name.meta.links = 1;
-        assert_eq!(hardlink_key(&one_name), None);
-        let mut dir = file;
-        dir.node_type = NodeType::Dir;
-        assert_eq!(hardlink_key(&dir), None);
+        assert_eq!(start(at, ""), None);
+        let merged = format!(r#","summary":{{{times},"command":"rustic merge 1 2"}}"#);
+        assert_eq!(start(at, &merged), None);
+        let set_back = format!(r#","summary":{{"backup_start":"{later}","backup_end":"{at}"}}"#);
+        assert_eq!(start(later, &set_back), None);
     }
 
     /// Holes of a file left as it is are filled only in BackOtter's

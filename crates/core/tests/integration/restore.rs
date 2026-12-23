@@ -97,12 +97,13 @@ fn test_restore_preserves_hardlinks(
 /// BackOtter (QA 32): a snapshot can hold different hard-linked files with
 /// the same device and inode numbers: those of a bcachefs snapshot and its
 /// origin, or of an inode freed and used again while a live system was
-/// backed up. Two names are one file only where their size and contents
-/// agree too, so each of these files comes back with its own names,
-/// contents, mode, time and flags, and is in the plan's figures, with every
-/// option; each used to come back as a link to the first, and nothing was
-/// said. A second restore leaves them as they are, and one over such links
-/// gives each a file of its own again.
+/// backed up. Where it has more names with them than links, each of these
+/// files comes back with its own names, contents, mode, time and flags, and
+/// is in the plan's figures, with every option; each used to come back as a
+/// link to the first, and nothing was said. A second restore leaves them as
+/// they are. One over such links gives each a file of its own again, the
+/// first keeps the file there, and `--dry-run` says so. With no more names
+/// than links they are one file, as in stock rustic.
 #[rstest]
 #[cfg(not(windows))]
 fn test_restore_files_with_the_same_inode_number(set_up_repo: Result<RepoOpen>) -> Result<()> {
@@ -133,34 +134,17 @@ fn test_restore_files_with_the_same_inode_number(set_up_repo: Result<RepoOpen>) 
     let flagged = chattr("+d", &s.join("a")) && chattr("+d", &s.join("b"));
     let repo = backed_up(set_up_repo?, &s)?;
     let snap = repo.get_snapshot_from_str("latest", |_| true)?;
-    let node = repo.node_from_snapshot_path("latest", |_| true)?;
-    let ls_opts = LsOptions::default();
 
-    // The files the plan restores and modifies, its bytes, and the errors.
-    let restore = |dir: &Path, opts: RestoreOptions, dry_run: bool| -> Result<[u64; 4]> {
+    // Nothing but the names' number and their links tells the files apart.
+    let restore = |dir: &Path, opts: RestoreOptions, dry_run: bool, links: u64| {
         let opts = opts.origin(SnapshotOrigin::of(&snap));
-        let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
-        let ls = repo.ls(&node, &ls_opts)?.map(|item| {
-            item.map(|(path, mut node)| {
-                if node.meta.links > 1 {
-                    (node.meta.device_id, node.meta.inode) = (1, 42);
-                }
-                (path, node)
-            })
-        });
-        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, dry_run)?;
-        let (planned, bytes) = (plan.stats, plan.restore_size);
-        let failed = if dry_run {
-            0
-        } else {
-            repo.restore(plan, &opts, ls, &dest)?.errors
-        };
-        Ok([
-            planned.files.restore,
-            planned.files.modify,
-            bytes,
-            planned.errors + failed,
-        ])
+        restore_figures(&repo, dir, opts, dry_run, |mut node| {
+            if node.meta.links > 1 {
+                (node.meta.device_id, node.meta.inode) = (1, 42);
+                (node.meta.links, node.meta.ctime) = (links, None);
+            }
+            node
+        })
     };
     // Each file's inode number, once it is as it was backed up.
     let inodes = |t: &Path| -> Result<BTreeSet<u64>> {
@@ -195,13 +179,13 @@ fn test_restore_files_with_the_same_inode_number(set_up_repo: Result<RepoOpen>) 
     ] {
         let target = tempdir()?;
         let t = target.path().join("test");
-        let planned = restore(target.path(), opts, true)?;
-        let restored = restore(target.path(), opts, false)?;
+        let planned = restore(target.path(), opts, true, 2)?;
+        let restored = restore(target.path(), opts, false, 2)?;
         let first = inodes(&t)?;
         assert_eq!(planned, [4, 0, bytes, 0]);
         assert_eq!(restored, planned);
 
-        assert_eq!(restore(target.path(), opts, false)?, [0; 4]);
+        assert_eq!(restore(target.path(), opts, false, 2)?, [0; 4]);
         assert_eq!(inodes(&t)?, first);
 
         // One file, as that restore left it.
@@ -211,20 +195,168 @@ fn test_restore_files_with_the_same_inode_number(set_up_repo: Result<RepoOpen>) 
         }
         let b_mtime = fs::metadata(s.join("b"))?.modified()?;
         filetime::set_file_mtime(t.join("a"), b_mtime.into())?;
-        assert_eq!(restore(target.path(), opts, false)?[3], 0);
-        assert_eq!(inodes(&t)?.len(), files.len());
+        let one_file = fs::metadata(t.join("a"))?.ino();
+        let planned = restore(target.path(), opts, true, 2)?;
+        let restored = restore(target.path(), opts, false, 2)?;
+        assert_eq!(planned, [0, 3, bytes - "first".len() as u64, 0]);
+        assert_eq!(restored, planned);
+        let again = inodes(&t)?;
+        assert_eq!(again.len(), files.len());
+        assert!(again.contains(&one_file), "the first one's file");
+    }
+
+    let target = tempdir()?;
+    let restored = restore(target.path(), opts, false, 7)?;
+    assert_eq!(restored, [1, 0, "first".len() as u64, 0]);
+    let t = target.path().join("test");
+    let first = fs::metadata(t.join("a"))?;
+    assert_eq!(first.nlink(), 7);
+    assert_eq!(fs::read_to_string(t.join("g"))?, "first");
+    Ok(())
+}
+
+/// BackOtter (QA 32): a name an earlier restore linked to another file, and
+/// that can't be removed (its directory refuses it, not running as root), is
+/// an error and is left as it is. So is its file's other name, an error too:
+/// removed, it would be lost. Not as root, who may remove both.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_name_of_another_file_not_removed(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir(s.join("d"))?;
+    fs::write(s.join("a"), "first")?;
+    fs::write(s.join("d/b"), "other")?;
+    fs::hard_link(s.join("d/b"), s.join("z"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+
+    let opts = RestoreOptions::default();
+    for opts in [opts, opts.exact(true)] {
+        let target = tempdir()?;
+        let t = target.path().join("test");
+        fs::create_dir_all(t.join("d"))?;
+        fs::write(t.join("a"), "first")?;
+        fs::hard_link(t.join("a"), t.join("d/b"))?;
+        fs::hard_link(t.join("a"), t.join("z"))?;
+        fs::set_permissions(t.join("d"), fs::Permissions::from_mode(0o555))?;
+        let restored = restore_figures(&repo, target.path(), opts, false, |mut node| {
+            if node.is_file() {
+                (node.meta.links, node.meta.device_id, node.meta.inode) = (2, 1, 42);
+            }
+            node
+        });
+        fs::set_permissions(t.join("d"), fs::Permissions::from_mode(0o755))?;
+        let errors = restored?[3];
+        assert_eq!(errors, 2, "one name not removed, the other not linked");
+        for name in ["a", "d/b", "z"] {
+            assert_eq!(fs::read_to_string(t.join(name))?, "first", "{name}");
+        }
+        let (b, z) = (fs::metadata(t.join("d/b"))?, fs::metadata(t.join("z"))?);
+        assert_eq!(b.ino(), z.ino());
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): names with the same device and inode numbers, no more
+/// of them than links, are one file where one can have been read with other
+/// contents, as in stock rustic: it was written to between the reads of its
+/// names, or its blobs were cut otherwise. It has the contents of its first
+/// name. They are two where the later name's change time or mtime (here in
+/// seconds since the backup began) says that no write while the backup ran
+/// explains them, some only where the restore is told when it began.
+#[rstest]
+#[case::written_to(-9000, 5, 5, 0o644, None)]
+#[case::written_to_and_its_mode_changed(-9000, 6, 5, 0o600, None)]
+#[case::written_to_once_the_clock_was_set_back(9000, 5, 5, 0o644, None)]
+#[case::blobs_cut_otherwise(-9000, -9000, -9999, 0o644, None)]
+#[case::used_again_by_an_older_file(-9000, 5, -9500, 0o644, Some(false))]
+#[case::used_again_by_a_file_from_before(-9000, 5, -500, 0o600, Some(true))]
+#[case::changed_since_the_snapshot_beside_it(-9000, -500, -500, 0o644, Some(true))]
+#[case::the_snapshot_beside_a_live_file(5, -9000, -9000, 0o644, Some(true))]
+#[cfg(not(windows))]
+fn test_restore_names_read_with_other_contents(
+    set_up_repo: Result<RepoOpen>,
+    #[case] a_ctime: i64,
+    #[case] b_ctime: i64,
+    #[case] b_mtime: i64,
+    #[case] b_mode: u32,
+    // Whether they are two files, and if only where the start is known.
+    #[case] two_files: Option<bool>,
+) -> Result<()> {
+    use rustic_core::repofile::Node;
+
+    const START: i64 = 1_700_000_000;
+    let at = |secs| jiff::Timestamp::from_second(START + secs).ok();
+
+    let source = tempdir()?;
+    let s = source.path();
+    for (name, data) in [("a", "onetwo"), ("b", "other"), ("x", "one"), ("y", "two")] {
+        fs::write(s.join(name), data)?;
+    }
+    let repo = backed_up(set_up_repo?, s)?;
+    let blobs = |name: &str| -> Result<_> {
+        let node = repo.node_from_snapshot_path(&format!("latest:test/{name}"), |_| true)?;
+        Ok(node.content.unwrap_or_default())
+    };
+    let pieces = [blobs("x")?, blobs("y")?].concat();
+    let change = |mut node: Node| {
+        let meta = &mut node.meta;
+        if node.name == "a" {
+            (meta.links, meta.device_id, meta.inode) = (2, 1, 42);
+            (meta.ctime, meta.mtime) = (at(a_ctime), at(-9999));
+        } else if node.name == "b" {
+            (meta.links, meta.device_id, meta.inode) = (2, 1, 42);
+            (meta.ctime, meta.mtime) = (at(b_ctime), at(b_mtime));
+            meta.mode = Some(b_mode);
+            if a_ctime == b_ctime {
+                (node.content, meta.size) = (Some(pieces.clone()), 6);
+            }
+        }
+        node
+    };
+
+    for start in [None, at(0)] {
+        let two_files = two_files.is_some_and(|known| !known || start.is_some());
+        let opts = RestoreOptions::default().backup_start(start);
+        for opts in [opts, opts.exact(true)] {
+            let target = tempdir()?;
+            let planned = restore_figures(&repo, target.path(), opts, true, change)?;
+            let restored = restore_figures(&repo, target.path(), opts, false, change)?;
+            let one_more = u64::from(two_files);
+            assert_eq!(planned, [3 + one_more, 0, 12 + 5 * one_more, 0]);
+            assert_eq!(restored, planned);
+
+            let t = target.path().join("test");
+            let (a, b) = (fs::metadata(t.join("a"))?, fs::metadata(t.join("b"))?);
+            assert_eq!(a.ino() != b.ino(), two_files, "start known: {start:?}");
+            assert_eq!(fs::read_to_string(t.join("a"))?, "onetwo");
+            let b_data = fs::read_to_string(t.join("b"))?;
+            assert_eq!(b_data, if two_files { "other" } else { "onetwo" });
+            assert_eq!((b.mtime(), b.mode() & 0o7777), (START + b_mtime, b_mode));
+
+            // Again, over what that left.
+            let again = restore_figures(&repo, target.path(), opts, false, change)?;
+            assert_eq!(again, [0; 4]);
+            let inodes = ["a", "b"].map(|name| fs::metadata(t.join(name)).map(|m| m.ino()));
+            let [a_again, b_again] = inodes;
+            assert_eq!((a_again?, b_again?), (a.ino(), b.ino()));
+        }
     }
     Ok(())
 }
 
 /// BackOtter (QA 32): a name whose contents weren't backed up (illumos
-/// quarantined the file before that name was read) is no link to one whose
-/// contents were, whichever comes first: it comes back empty, the other
-/// with its contents, which it lost to an unread first name. Two such names
-/// are still one file.
+/// quarantined the file before that name was read) is still a link to the
+/// others, and has the contents backed up under any of them, the first name
+/// too. A file none of whose names was read comes back empty, as one file.
 #[rstest]
 #[cfg(not(windows))]
-fn test_restore_unread_name_not_linked_to_a_read_one(set_up_repo: Result<RepoOpen>) -> Result<()> {
+fn test_restore_unread_name_linked_to_a_read_one(set_up_repo: Result<RepoOpen>) -> Result<()> {
     let names = ["a", "b", "c", "d"];
     let source = tempdir()?;
     let s = source.path();
@@ -234,24 +366,31 @@ fn test_restore_unread_name_not_linked_to_a_read_one(set_up_repo: Result<RepoOpe
     }
     let repo = backed_up(set_up_repo?, s)?;
 
-    for unread in [["a", "c"], ["b", "d"]] {
-        let target = tempdir()?;
-        let opts = RestoreOptions::default();
-        restore_with(&repo, target.path(), opts, |mut node| {
-            if unread.contains(&&*node.name) {
-                (node.content, node.meta.size) = (Some(Vec::new()), 0);
-                let attrs = &mut node.meta.generic_attributes;
-                attrs.set_u64("illumos.unread_size", 8);
+    let opts = RestoreOptions::default();
+    for unread in [&["b", "d"][..], &["a", "c"], &names] {
+        for opts in [opts, opts.exact(true)] {
+            let target = tempdir()?;
+            // Twice: the second restore leaves the one file there.
+            for _ in 0..2 {
+                restore_with(&repo, target.path(), opts, |mut node| {
+                    if unread.contains(&&*node.name) {
+                        (node.content, node.meta.size) = (Some(Vec::new()), 0);
+                        let attrs = &mut node.meta.generic_attributes;
+                        attrs.set_u64("illumos.unread_size", 8);
+                    }
+                    node
+                })?;
+                let t = target.path().join("test");
+                let first = fs::metadata(t.join("a"))?;
+                assert_eq!(first.nlink(), 4, "{unread:?}");
+                let data = fs::read_to_string(t.join("a"))?;
+                let want = if unread.len() == 4 { "" } else { "contents" };
+                assert_eq!(data, want, "{unread:?}");
+                for name in names {
+                    let ino = fs::metadata(t.join(name))?.ino();
+                    assert_eq!(ino, first.ino(), "{name}, {unread:?}");
+                }
             }
-            node
-        })?;
-        let t = target.path().join("test");
-        for name in names {
-            let is_unread = unread.contains(&name);
-            let want = if is_unread { "" } else { "contents" };
-            let data = fs::read_to_string(t.join(name))?;
-            assert_eq!(data, want, "{name}, {unread:?}");
-            assert_eq!(fs::metadata(t.join(name))?.nlink(), 2, "{name}, {unread:?}");
         }
     }
     Ok(())
@@ -294,6 +433,32 @@ fn restore_with(
     let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
     _ = repo.restore(plan, &opts, ls, &dest)?;
     Ok(())
+}
+
+/// BackOtter: [`restore_with`], or its plan alone with `dry_run`: the files
+/// it restores and modifies, the bytes it writes, and the errors.
+#[cfg(not(windows))]
+fn restore_figures(
+    repo: &rustic_core::Repository<impl rustic_core::IndexedFull>,
+    dir: &Path,
+    opts: RestoreOptions,
+    dry_run: bool,
+    change: impl Fn(rustic_core::repofile::Node) -> rustic_core::repofile::Node + Copy,
+) -> Result<[u64; 4]> {
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
+    let ls = repo
+        .ls(&node, &LsOptions::default())?
+        .map(move |item| item.map(|(p, n)| (p, change(n))));
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, dry_run)?;
+    let (stats, bytes) = (plan.stats, plan.restore_size);
+    let failed = if dry_run {
+        0
+    } else {
+        repo.restore(plan, &opts, ls, &dest)?.errors
+    };
+    let errors = stats.errors + failed;
+    Ok([stats.files.restore, stats.files.modify, bytes, errors])
 }
 
 /// BackOtter: whether the file at `path` has all its blocks.

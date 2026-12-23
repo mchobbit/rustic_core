@@ -1037,7 +1037,8 @@ that either program restores what the other backed up.
   and counted in `error_count` and `items_incomplete`: the backup exits 3
   under rustic's `--strict-exit` and, since rustic v0.12.0, without it
   too. The source's attribute is
-  never cleared or changed. A restore makes such a file empty, a new one
+  never cleared or changed. A restore makes such a file empty (one read
+  under another of its names has the contents read there), a new one
   in place of any file there (which may be quarantined, its contents and
   extended attributes closed to the restore too), as BackOtter's restic
   does, gives it the rest of its metadata, the system attributes last as
@@ -1417,15 +1418,27 @@ that either program restores what the other backed up.
   restored to), which would change every node, and so every tree, of the
   next backup. Restores use it as before: only for nodes with more than
   one link, so snapshots that have it on every node (stock restic's,
-  BackOtter's restic's before) restore as they did. Names are one file
-  only where their size and contents agree too: different files of a
-  snapshot can have the same device and inode numbers (a bcachefs
-  snapshot's and its origin's, or two that had one inode in turn while a
-  live system was backed up), and stock rustic links the second to the
-  first, whose contents it gets. So a hard-linked file written to between
-  the backup's reads of its names comes back as a file for each of the
-  contents read. Names that differ in their metadata alone are one file,
-  with the last name's owner, mode and times.
+  BackOtter's restic's before) restore as they did. Names with the same
+  device and inode numbers are one file, as in stock rustic, with the
+  first name's contents and the last one's owner, mode and times, also
+  where they were read with other contents: a file can be written to
+  between the backup's reads of its names (a log, a database), or its
+  blobs be cut otherwise for one. Only where they can't be one file (a
+  bcachefs snapshot's and its origin's, or two that had one inode in turn
+  while a live system was backed up) are they one for each of the
+  contents. Stock rustic links the second such file to the first, its own
+  contents lost, and so does BackOtter's restic, which goes by the numbers
+  alone: there the two tools' restores differ. What tells such files apart
+  is more names than links, two birth times, or two change times that no
+  write while the backup ran explains: the second name's is from before it
+  began, or newer than the first's with an mtime from before the backup or
+  before the first's change time (a minute is allowed for clocks). When
+  the backup began is the snapshot's to say, through the caller
+  (`RestoreOptions::for_snapshot`); unknown, it tells nothing. In doubt
+  they are one file, so an inode used again while the backup ran, by a
+  file written then with no more names than links, still comes back as the
+  first file, also with another owner or mode (a `chown` or `chmod`
+  between the reads does that to one file too).
 - Sockets are skipped, as restic skips them: a backup leaves them out
   (stock rustic stored them), and a restore leaves out the socket nodes
   of older snapshots (stock rustic made them with `mknod`, which works on
@@ -1865,9 +1878,9 @@ that either program restores what the other backed up.
   that name is gone (an error then). A file with other names that a
   restore without `--exact` rewrites is written in place, as in stock
   rustic, and its other names see it (BackOtter's restic writes a new
-  file); only one that an earlier restore linked to another of the
-  snapshot's by their device and inode numbers alone gets a file of its
-  own first.
+  file); only a name that an earlier restore linked to another file of the
+  snapshot's by their device and inode numbers alone is removed first, and
+  its file restored whole, which `--dry-run` counts too.
 
   Known limits found by the review of 0.13.0+backotter.13, not fixed: a
   directory in the way of a snapshot file or special file is removed
