@@ -12,13 +12,15 @@
 //! restore looks, after each read that failed, whether the backend answers at
 //! all. While it doesn't, nothing is read; after [`constants::READ_PATIENCE`]
 //! it is given up on, once, with all that wasn't read yet.
+//!
+//! One that answers may have nothing more to give either (a server whose disk
+//! has failed). When nothing was read for [`constants::READ_HOPE`], each part
+//! left is tried once only. It is tried, though: many packs in a row may be
+//! unreadable (those of a damaged directory), and the next ones not.
 
 use std::{
-    collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+    collections::BinaryHeap,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -46,17 +48,39 @@ const GONE: &str = "the repository doesn't answer any more";
 pub(super) struct PackReads<'a, B> {
     /// The repository's: it gives all the bytes asked for, or an error.
     be: &'a B,
-    /// [`constants::PACK_READ_BACKOFF`] and [`constants::READ_PATIENCE`];
-    /// others in the tests.
+    /// [`constants::PACK_READ_BACKOFF`], [`constants::READ_PATIENCE`] and
+    /// [`constants::READ_HOPE`]; others in the tests.
     backoff: Duration,
     patience: Duration,
-    /// The parts of packs in a row that gave nothing.
-    unread: AtomicU32,
-    /// Where a pack was read last.
-    last_read: Mutex<Option<(PackId, u32)>>,
+    hope: Duration,
+    last_read: Mutex<LastRead>,
     /// Locked by the thread that looks whether the backend answers until it
     /// does, or is given up on: no read begins meanwhile.
     backend: Mutex<Backend>,
+}
+
+/// What was read last, and what failed since.
+#[derive(Debug)]
+struct LastRead {
+    /// Where in which pack that was, if one was read.
+    at: Option<(PackId, u32)>,
+    /// When, or when the restore began.
+    when: Instant,
+    /// The parts of packs in a row that failed since.
+    failed: u32,
+    /// Whether it was said that there is no hope to read more.
+    said: bool,
+}
+
+impl LastRead {
+    fn now(at: Option<(PackId, u32)>) -> Self {
+        Self {
+            at,
+            when: Instant::now(),
+            failed: 0,
+            said: false,
+        }
+    }
 }
 
 /// What is known of the backend.
@@ -74,17 +98,18 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             be,
             backoff: constants::PACK_READ_BACKOFF,
             patience: constants::READ_PATIENCE,
-            unread: AtomicU32::new(0),
-            last_read: Mutex::new(None),
+            hope: constants::READ_HOPE,
+            last_read: Mutex::new(LastRead::now(None)),
             backend: Mutex::new(Backend::default()),
         }
     }
 
     /// The `blobs` of `pack`, which lie in its `length` bytes at `offset`: all
-    /// from one read, or if that fails, each from one of its own. When
-    /// [`constants::BLOB_READ_TRIES`] of these in a row have failed, and that
-    /// took [`constants::READ_PATIENCE`], the blobs left are given up on:
-    /// [`one_by_one`] keeps those for last that likely can't be read either.
+    /// from one read, or if that fails, each from one of its own
+    /// ([`one_by_one`]). However many of these fail, the others are read too:
+    /// some blobs on a big bad place can be read, and nothing else shows
+    /// which. They are left unread only when there is no hope to read
+    /// anything ([`Self::has_hope`]).
     pub(super) fn blobs<T>(
         &self,
         pack: &PackId,
@@ -93,15 +118,15 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
         blobs: &[(BlobLocation, T)],
     ) -> Vec<BlobRead> {
         let not_read = |err: &str| -> Arc<str> { format!("pack {pack} not read: {err}").into() };
-        // Once parts in a row gave nothing, though the backend answers (its
-        // disk may be gone), less is tried with each further one.
-        let hopeful = self.unread.load(Ordering::Relaxed) < constants::PACK_READ_TRIES;
-        let (tries, patience) = if hopeful {
-            (constants::PACK_READ_TRIES, self.patience)
+        let hope = self.has_hope(constants::PACK_READ_TRIES);
+        // If there is none, a blob shows whether that has changed: all of the
+        // part can't be read if that one can't.
+        let first = if hope {
+            Ok(Bytes::new())
         } else {
-            (1, Duration::ZERO)
+            self.read(pack, blobs[0].0.offset, blobs[0].0.length)
         };
-        let err = match self.part(pack, offset, length, tries) {
+        let err = match first.and_then(|_| self.part(pack, offset, length)) {
             Ok(data) => {
                 let slice = |bl: &BlobLocation| {
                     let start = (bl.offset - offset) as usize;
@@ -111,33 +136,38 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             }
             Err(err) => err.display_log(),
         };
+        let parts = {
+            let mut last_read = lock(&self.last_read);
+            last_read.failed += 1;
+            if last_read.failed < constants::PACK_READ_TRIES {
+                constants::HOPELESS_PARTS
+            } else {
+                constants::PACK_READ_TRIES
+            }
+        };
         let mut read = vec![None; blobs.len()];
         // One that is all of the part was read alone just now.
-        if blobs.iter().any(|(bl, _)| bl.length < length) && !self.is_gone() {
+        if blobs.iter().any(|(bl, _)| bl.length < length)
+            && !self.is_gone()
+            && (hope || self.has_hope(parts))
+        {
             warn!(
                 "pack {pack} not read from {offset} ({length} bytes), each blob read alone: {err}"
             );
-            let (mut failed, mut since) = (0, Instant::now());
             _ = one_by_one(blobs.len(), |i| {
                 let bl = &blobs[i].0;
                 match self.read(pack, bl.offset, bl.length) {
                     Ok(data) => {
                         read[i] = Some(Ok(data));
-                        (failed, since) = (0, Instant::now());
                         Some(true)
                     }
                     Err(_) if self.is_gone() => None,
                     Err(err) => {
                         read[i] = Some(Err(not_read(&err.display_log())));
-                        failed += 1;
-                        (failed < constants::BLOB_READ_TRIES || since.elapsed() < patience)
-                            .then_some(false)
+                        self.has_hope(parts).then_some(false)
                     }
                 }
             });
-        }
-        if !read.iter().flatten().any(Result::is_ok) {
-            _ = self.unread.fetch_add(1, Ordering::Relaxed);
         }
         let why = not_read(if self.is_gone() { GONE } else { &err });
         read.into_iter()
@@ -145,11 +175,37 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             .collect()
     }
 
-    /// `length` bytes of `pack` at `offset`, read up to `tries` times with a
-    /// growing wait between, as what is wrong may pass (a disk that has to
-    /// spin up, a server that has too much to do). Once if the pack is cut
-    /// short: it won't get longer.
-    fn part(&self, pack: &PackId, offset: u32, length: u32, tries: u32) -> RusticResult<Bytes> {
+    /// Whether to go on with the blobs of a part that failed: fewer than
+    /// `parts` in a row did, or something was read in the last
+    /// [`constants::READ_HOPE`]. The first two are given
+    /// [`constants::HOPELESS_PARTS`], as they alone may be damaged; those
+    /// that fail after them, [`constants::PACK_READ_TRIES`].
+    fn has_hope(&self, parts: u32) -> bool {
+        let mut last_read = lock(&self.last_read);
+        let hope = last_read.failed < parts || last_read.when.elapsed() < self.hope;
+        if !hope && !last_read.said {
+            last_read.said = true;
+            error!(
+                "nothing was read for {}s, though the repository answers (its disk may have \
+                 failed): each pack left is tried once only",
+                self.hope.as_secs()
+            );
+        }
+        drop(last_read);
+        hope
+    }
+
+    /// `length` bytes of `pack` at `offset`, read up to
+    /// [`constants::PACK_READ_TRIES`] times with a growing wait between, as
+    /// what is wrong may pass (a disk that has to spin up, a server that has
+    /// too much to do). Once if as many parts in a row failed, or if the pack
+    /// is cut short: it won't get longer.
+    fn part(&self, pack: &PackId, offset: u32, length: u32) -> RusticResult<Bytes> {
+        let tries = if lock(&self.last_read).failed < constants::PACK_READ_TRIES {
+            constants::PACK_READ_TRIES
+        } else {
+            1
+        };
         let mut nth = 1;
         let mut wait = self.backoff;
         loop {
@@ -183,8 +239,7 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
                 .read_partial(FileType::Pack, pack, false, offset, length);
             match read {
                 Ok(data) => {
-                    self.unread.store(0, Ordering::Relaxed);
-                    *lock(&self.last_read) = Some((*pack, offset));
+                    *lock(&self.last_read) = LastRead::now(Some((*pack, offset)));
                     return Ok(data);
                 }
                 // The backend answered: the pack is too short.
@@ -210,10 +265,18 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             return false;
         }
         let start = Instant::now();
-        let looked = self.look();
-        // One that took long is one the backend made again itself, until it
-        // was answered.
-        if looked.is_err() || start.elapsed() >= constants::PACK_READ_BACKOFF {
+        let mut looked = self.look();
+        let took = start.elapsed();
+        // One that took long may be one the backend made again itself, until
+        // it was answered. Or the backend is slow: then so is the next.
+        if looked.is_ok() && took >= constants::PACK_READ_BACKOFF {
+            let again = Instant::now();
+            looked = self.look();
+            if took >= again.elapsed() + constants::PACK_READ_BACKOFF {
+                backend.away += 1;
+            }
+        }
+        if looked.is_err() {
             backend.away += 1;
         }
         let Err(err) = looked else {
@@ -229,7 +292,10 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             let left = self.patience.saturating_sub(start.elapsed());
             if left.is_zero() {
                 backend.gone = true;
-                error!("{GONE}: what isn't read yet is given up on");
+                error!(
+                    "{GONE}: what isn't read yet is given up on (the same restore, run again \
+                     when it does, reads only what is missing)"
+                );
                 return false;
             }
             thread::sleep(wait.min(left));
@@ -245,7 +311,7 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
     /// what was read last, or if nothing was, or the pack is gone since (a
     /// prune elsewhere), the repository's config.
     fn look(&self) -> RusticResult<()> {
-        let last_read = *lock(&self.last_read);
+        let last_read = lock(&self.last_read).at;
         let read = last_read.map(|(pack, offset)| {
             self.be
                 .read_partial(FileType::Pack, &pack, false, offset, 1)
@@ -253,9 +319,17 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
         if let Some(Ok(_)) = read {
             return Ok(());
         }
-        self.be
-            .read_full(FileType::Config, &Id::default())
-            .map(drop)
+        _ = self.be.read_full(FileType::Config, &Id::default())?;
+        // A hot/cold repository reads that from its hot part. It lists what
+        // is in the cold one, where the packs are.
+        if self.be.list_with_size(FileType::Config)?.is_empty() {
+            let err = "The repository's config isn't there any more.";
+            return Err(RusticError::new(ErrorKind::Backend, err));
+        }
+        // What was read last can't be any more. A read of it that fails takes
+        // long, too: no further look makes one.
+        lock(&self.last_read).at = None;
+        Ok(())
     }
 
     fn is_gone(&self) -> bool {
@@ -269,12 +343,15 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
 /// so those likely to be read come first: from each end on to the first that
 /// fails, which leaves one bad place alone; then, as there may be good ones
 /// between two of them, from the middle of what is left on both ways, or if
-/// that one fails too, from the middles of its halves, and so on.
+/// that one fails too, from the middle of the longest range then left, and so
+/// on.
 fn one_by_one(n: usize, mut read: impl FnMut(usize) -> Option<bool>) -> Option<()> {
-    // What is left, and for each of its two ends whether to go on from there:
-    // not next to one that failed.
-    let mut left = VecDeque::from([(0..n, true, true)]);
-    while let Some((mut at, from_start, from_end)) = left.pop_front() {
+    // The ranges left, those first that are next to one that was read, and
+    // then the longest: whether one is, its length and start, and for each of
+    // its two ends whether to go on from there.
+    let mut left = BinaryHeap::from([(true, n, 0, true, true)]);
+    while let Some((next_to_read, len, start, from_start, from_end)) = left.pop() {
+        let mut at = start..start + len;
         if from_start {
             for i in at.by_ref() {
                 if !read(i)? {
@@ -292,16 +369,14 @@ fn one_by_one(n: usize, mut read: impl FnMut(usize) -> Option<bool>) -> Option<(
         if at.is_empty() {
             continue;
         }
-        let middle = at.start + at.len() / 2;
-        let before = at.start..middle;
-        let after = middle + 1..at.end;
-        if read(middle)? {
-            left.push_front((after, true, false));
-            left.push_front((before, false, true));
-        } else {
-            left.push_back((before, false, false));
-            left.push_back((after, false, false));
+        if next_to_read {
+            left.push((false, at.len(), at.start, false, false));
+            continue;
         }
+        let middle = at.start + at.len() / 2;
+        let good = read(middle)?;
+        left.push((good, middle - at.start, at.start, false, good));
+        left.push((good, at.end - middle - 1, middle + 1, good, false));
     }
     Some(())
 }
@@ -311,23 +386,34 @@ mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
         ops::Range,
-        sync::Barrier,
+        sync::{
+            Barrier,
+            atomic::{AtomicU32, Ordering},
+        },
     };
 
     use super::*;
-    use crate::error::Status;
+    use crate::{
+        backend::{MockBackend, hotcold::HotColdBackend},
+        commands::restore::test_log,
+        error::Status,
+    };
 
     /// Packs on a disk that can't read some of their bytes, of a server that
     /// is away for some of the requests it gets.
     #[derive(Debug, Default)]
     struct Server {
-        bad: BTreeMap<PackId, Range<u32>>,
+        bad: BTreeMap<PackId, Vec<Range<u32>>>,
         /// The requests, counted from 0, it doesn't answer, and one that it
         /// answers after a second: when it is back, to a backend that asked
         /// again itself.
         away: Range<u32>,
         late: Option<u32>,
+        /// It takes a second to read the config.
+        slow: bool,
         requests: AtomicU32,
+        /// Those among them that aren't made to look whether it answers.
+        reads: AtomicU32,
         /// Reads of more bytes than a blob has, by as many threads, are made
         /// at the same time.
         together: Option<Barrier>,
@@ -349,11 +435,14 @@ mod tests {
             self.requests.load(Ordering::SeqCst)
         }
 
-        /// The reads of a restore from it, with short waits.
-        fn reads(&self, patience: Duration) -> PackReads<'_, Self> {
+        /// The reads of a restore from it, with short waits, that waits for
+        /// it as long as `patience`, and after `hope` without anything read
+        /// tries less.
+        fn reads(&self, patience: Duration, hope: Duration) -> PackReads<'_, Self> {
             PackReads {
                 backoff: Duration::from_millis(1),
                 patience,
+                hope,
                 ..PackReads::new(self)
             }
         }
@@ -364,12 +453,16 @@ mod tests {
             String::new()
         }
 
-        fn list_with_size(&self, _: FileType) -> RusticResult<Vec<(Id, u32)>> {
-            Ok(Vec::new())
+        fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+            assert_eq!(tpe, FileType::Config);
+            self.answer(false, 0..1).map(|_| vec![(Id::default(), 1)])
         }
 
         fn read_full(&self, tpe: FileType, _: &Id) -> RusticResult<Bytes> {
             assert_eq!(tpe, FileType::Config);
+            if self.slow {
+                thread::sleep(constants::PACK_READ_BACKOFF);
+            }
             self.answer(false, 0..1)
         }
 
@@ -384,9 +477,15 @@ mod tests {
             if let Some(together) = self.together.as_ref().filter(|_| length > BLOB) {
                 _ = together.wait();
             }
+            if length > 1 {
+                _ = self.reads.fetch_add(1, Ordering::SeqCst);
+            }
             let bytes = offset..offset + length;
             let bad = self.bad.get(&PackId::from(*id));
-            let bad = bad.is_some_and(|bad| bad.start < bytes.end && bytes.start < bad.end);
+            let bad = bad.is_some_and(|bad| {
+                bad.iter()
+                    .any(|bad| bad.start < bytes.end && bytes.start < bad.end)
+            });
             self.answer(bad, bytes)
         }
 
@@ -395,8 +494,12 @@ mod tests {
         }
     }
 
-    /// Longer than any test takes.
+    /// Longer than any test takes, and over at once.
     const LONG: Duration = Duration::from_hours(1);
+    const NONE: Duration = Duration::ZERO;
+
+    /// All of a pack.
+    const ALL: Range<u32> = 0..u32::MAX;
 
     /// The length of a blob, and of what lies between two.
     const BLOB: u32 = 100;
@@ -486,9 +589,8 @@ mod tests {
         }
     }
 
-    /// What lies between two bad places is found before so many reads in a
-    /// row have failed that the part is given up on, unless there is little
-    /// of it.
+    /// What lies between two bad places is found after few reads that fail,
+    /// unless there is little of it.
     #[test]
     fn blobs_between_two_bad_places_are_found() {
         let n = 34;
@@ -499,7 +601,7 @@ mod tests {
                         let bad = |i| (a..b).contains(&i) || (c..d).contains(&i);
                         let (all, row) = failed_before_the_last_read(n, bad);
                         let of = format!("{a}..{b} and {c}..{d}");
-                        assert!(row < constants::BLOB_READ_TRIES, "{of}: {row} in a row");
+                        assert!(row < 5, "{of}: {row} in a row");
                         assert!(all <= 6, "{of}: {all}");
                     }
                 }
@@ -507,24 +609,67 @@ mod tests {
         }
     }
 
+    /// Of many bad places, too, the long ranges between them are read before
+    /// the short ones on them: no 5 reads in a row fail before all good
+    /// blobs are read.
+    #[test]
+    fn long_ranges_are_read_before_short_ones() {
+        let bad_places: [(usize, &[Range<usize>]); 3] = [
+            (400, &[8..9, 47..50, 197..202, 297..299, 393..394]),
+            (
+                1000,
+                &[
+                    11..18,
+                    175..181,
+                    196..201,
+                    410..418,
+                    546..548,
+                    757..762,
+                    968..974,
+                ],
+            ),
+            (
+                400,
+                &[
+                    21..28,
+                    133..137,
+                    154..158,
+                    186..190,
+                    205..211,
+                    302..309,
+                    394..399,
+                ],
+            ),
+        ];
+        for (n, bad) in bad_places {
+            let is_bad = |i: &usize| bad.iter().any(|bad| bad.contains(i));
+            let mut good: BTreeSet<_> = (0..n).filter(|i| !is_bad(i)).collect();
+            let mut row = 0;
+            _ = one_by_one(n, |i| {
+                row = if good.remove(&i) { 0 } else { row + 1 };
+                (row < 5).then_some(row == 0)
+            });
+            assert_eq!(good.len(), 0, "of {n} with {bad:?}");
+        }
+    }
+
     /// Packs with a bad place each that fail together, with no other read
     /// between, as those a restore that is run again has left to read: each
-    /// loses the blobs on it only. Also after others that gave nothing, when
-    /// less is tried.
+    /// loses the blobs on it only. Also after others that gave nothing.
     #[test]
     fn packs_damaged_at_once_lose_their_bad_blobs_only() {
         const PACKS: u8 = 16;
         const BLOBS: u32 = 200;
         let first = |n: u8| u32::from(n) * 12;
-        for unread in [0, constants::PACK_READ_TRIES] {
-            let bad = |n| (pack(n), sectors(first(n), first(n) + u32::from(n)));
+        for failed in [0, constants::PACK_READ_TRIES] {
+            let bad = |n| (pack(n), vec![sectors(first(n), first(n) + u32::from(n))]);
             let server = Server {
                 bad: (0..PACKS).map(bad).collect(),
                 together: Some(Barrier::new(PACKS.into())),
                 ..Default::default()
             };
-            let reads = server.reads(Duration::ZERO);
-            reads.unread.store(unread, Ordering::Relaxed);
+            let reads = server.reads(NONE, LONG);
+            lock(&reads.last_read).failed = failed;
             thread::scope(|s| {
                 for n in 0..PACKS {
                     let reads = &reads;
@@ -541,29 +686,187 @@ mod tests {
         }
     }
 
-    /// A part of which nothing can be read costs 3 reads of all of it, and
-    /// then 5 of a blob if these take long, or one of each blob. After 3 such
-    /// parts in a row it is one and 5, until something is read again.
+    /// Whatever can't be read, and however long that takes (longer than there
+    /// is hope, here), nothing is lost that was read when nothing limited the
+    /// reads that fail: every blob that can be read of the first two parts in
+    /// a row that fail, and every part that can be read whole.
     #[test]
-    fn a_pack_that_gives_nothing_is_soon_given_up_on() {
-        for (patience, blobs) in [(Duration::ZERO, 5), (LONG, 200)] {
+    fn nothing_is_lost_that_reads_without_a_limit_got() {
+        const PARTS: u8 = 60;
+        const BLOBS: u32 = 40;
+        let mut seed = 0x9e37_79b9_u32;
+        let mut random = |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        };
+        for _ in 0..200 {
+            // How many of a part's blobs can be read, in percent; none of
+            // some parts in a row, as those of a damaged directory.
+            let none = random(PARTS.into())..random(PARTS.into());
+            let mut bad_blobs = |n: u8| -> Vec<_> {
+                let good = [0, 0, 3, 50, 97, 100][random(6) as usize];
+                let good = if none.contains(&n.into()) { 0 } else { good };
+                (0..BLOBS).filter(|_| random(100) >= good).collect()
+            };
+            let bad: Vec<_> = (0..PARTS).map(&mut bad_blobs).collect();
+            let places = |bad: &Vec<u32>| bad.iter().map(|&i| sectors(i, i)).collect();
             let server = Server {
-                bad: (1..9).map(|n| (pack(n), 0..u32::MAX)).collect(),
+                bad: (0..PARTS).map(pack).zip(bad.iter().map(places)).collect(),
                 ..Default::default()
             };
-            let reads = server.reads(patience);
-            let mut requests = Vec::new();
-            for n in [1, 2, 3, 4, 5, 0, 6] {
-                let before = server.requests();
-                assert_eq!(
-                    lost(&reads, &pack(n), 200).0.len(),
-                    usize::from(n > 0) * 200
-                );
-                requests.push(server.requests() - before);
+            let reads = PackReads {
+                backoff: NONE,
+                ..server.reads(NONE, NONE)
+            };
+            let mut failed = 0;
+            for (n, bad) in (0..PARTS).zip(&bad) {
+                let (lost, _) = lost(&reads, &pack(n), BLOBS);
+                failed = if bad.is_empty() { 0 } else { failed + 1 };
+                if failed < 3 {
+                    assert_eq!(&lost, bad, "part {n} of {none:?}");
+                    if bad.len() < BLOBS as usize {
+                        failed = 0;
+                    }
+                }
             }
-            // After each that fails it is looked whether the server answers.
-            let (all, less) = (2 * (3 + blobs), 2 * (1 + 5));
-            assert_eq!(requests, [all, all, all, less, less, 1, all]);
+            assert!(!reads.is_gone());
+        }
+    }
+
+    /// A part of which nothing can be read costs 3 reads of all of it, or
+    /// after 3 such parts in a row one, and one of each blob. When nothing
+    /// was read for long, it is a single one, of a blob, until one can be
+    /// read again. That is said once.
+    #[test]
+    fn packs_that_give_nothing_are_soon_tried_once_only() {
+        const BLOBS: u32 = 200;
+        const HOPE: Duration = Duration::from_secs(2);
+        test_log::capture();
+        // Each of these has a bad place, too, but it isn't the first blob.
+        let damaged = [20, 21];
+        let mut bad: BTreeMap<_, _> = (1..20).map(|n| (pack(n), vec![ALL])).collect();
+        bad.extend(damaged.map(|n| (pack(n), vec![sectors(9, 9), sectors(80, 90)])));
+        let server = Server {
+            bad,
+            ..Default::default()
+        };
+        let reads = server.reads(LONG, HOPE);
+        let costs = |n: u8| {
+            let before = server.reads.load(Ordering::SeqCst);
+            let lost = lost(&reads, &pack(n), BLOBS).0.len();
+            (server.reads.load(Ordering::SeqCst) - before, lost)
+        };
+        let hopeful = [1, 2, 3, 4, 5].map(costs);
+        thread::sleep(HOPE);
+        let hopeless = [6, 7, 8].map(costs);
+        let again = [damaged[0], damaged[1], 9, 10, 0].map(costs);
+        assert_eq!(
+            (hopeful, hopeless, again),
+            (
+                [3, 3, 3, 1, 1].map(|part| (part + BLOBS, 200)),
+                [(1, 200); 3],
+                [
+                    (1 + 3 + BLOBS, 12),
+                    (3 + BLOBS, 12),
+                    (3 + BLOBS, 200),
+                    (3 + BLOBS, 200),
+                    (1, 0)
+                ]
+            )
+        );
+        assert!(!reads.is_gone());
+        let said = test_log::lines("nothing was read for 2s, though the repository answers");
+        assert_eq!(said.len(), 1, "{said:?}");
+    }
+
+    /// The first two parts that fail are read to their last blob, the only
+    /// one here that can be read, though others fail with them and there is no
+    /// hope left. Not if these are 20 in all.
+    #[test]
+    fn the_first_two_parts_are_read_on_until_twenty_fail() {
+        const BLOBS: u32 = 100_000;
+        let blobs = blobs(BLOBS);
+        let mut last = 0;
+        _ = one_by_one(blobs.len(), |i| {
+            last = i;
+            Some(false)
+        });
+        let good = blobs[last].0.offset;
+        for parts in [19, 20] {
+            let bad = vec![0..good, good + BLOB..u32::MAX];
+            let server = Server {
+                bad: (0..parts).map(|n| (pack(n), bad.clone())).collect(),
+                together: Some(Barrier::new(parts.into())),
+                ..Default::default()
+            };
+            let reads = server.reads(LONG, NONE);
+            let found = AtomicU32::new(0);
+            thread::scope(|s| {
+                for n in 0..parts {
+                    let (reads, blobs, found) = (&reads, &blobs, &found);
+                    _ = s.spawn(move || {
+                        let read = reads.blobs(&pack(n), 50, BLOBS * (BLOB + HOLE) - HOLE, blobs);
+                        if read[last].is_ok() {
+                            _ = found.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            let found = found.into_inner();
+            let right = if parts < 20 { found >= 2 } else { found == 0 };
+            assert!(right, "{found} of {parts}");
+        }
+    }
+
+    /// Each read that fails is made once if the server is as slow to answer
+    /// when it is looked whether it does.
+    #[test]
+    fn a_slow_server_isnt_taken_for_one_that_was_away() {
+        let server = Server {
+            bad: BTreeMap::from([(pack(1), vec![ALL])]),
+            slow: true,
+            ..Default::default()
+        };
+        let reads = server.reads(LONG, LONG);
+        lock(&reads.last_read).failed = constants::PACK_READ_TRIES;
+        assert_eq!(lost(&reads, &pack(1), 1).0, [0]);
+        assert_eq!(server.reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// The packs are in the cold part of a hot/cold repository: when that is
+    /// gone it is given up on, though the hot one still answers.
+    #[test]
+    fn a_cold_part_gone_is_given_up_on() {
+        type Config = fn() -> RusticResult<Vec<(Id, u32)>>;
+        let not_answered = || Err(RusticError::new(ErrorKind::Backend, "not answered"));
+        let cases: [(Config, bool); 3] = [
+            (|| Ok(vec![(Id::default(), 1)]), false),
+            // The server is gone, and the disk isn't mounted.
+            (not_answered, true),
+            (|| Ok(Vec::new()), true),
+        ];
+        for (config, gone) in cases {
+            let (mut cold, mut hot) = (MockBackend::new(), MockBackend::new());
+            _ = cold
+                .expect_read_partial()
+                .returning(move |_, _, _, _, _| not_answered().map(|_| Bytes::new()));
+            _ = cold.expect_list_with_size().returning(move |_| config());
+            _ = hot.expect_read_full().returning(|_, _| Ok(Bytes::new()));
+            let be = HotColdBackend::new(cold, hot);
+            let reads = PackReads {
+                backoff: Duration::from_millis(1),
+                patience: Duration::from_millis(30),
+                ..PackReads::new(&be)
+            };
+            let read = reads.blobs(&pack(1), 50, BLOB, &blobs(1));
+            let why = read[0].as_ref().unwrap_err();
+            assert_eq!(
+                (reads.is_gone(), why.ends_with(GONE)),
+                (gone, gone),
+                "{why}"
+            );
         }
     }
 
@@ -576,7 +879,7 @@ mod tests {
             away: 0..u32::MAX,
             ..Default::default()
         };
-        let reads = server.reads(Duration::from_millis(30));
+        let reads = server.reads(Duration::from_millis(30), LONG);
         thread::scope(|s| {
             for n in 0..THREADS {
                 let reads = &reads;
@@ -600,14 +903,15 @@ mod tests {
     /// given up on at the first that fails; those read before are kept.
     #[test]
     fn a_server_gone_amid_a_pack_is_given_up_on() {
-        // It answers 3 reads of all of the pack, each with a look, and then
-        // those of 24 blobs.
+        // It answers 3 reads of all of the pack, each with a look at the
+        // config in two requests, and then those of 24 blobs.
+        const READ: u32 = 3 * 3 + 24;
         let mut server = Server {
-            bad: BTreeMap::from([(pack(1), sectors(90, 90))]),
-            away: 6 + 24..u32::MAX,
+            bad: BTreeMap::from([(pack(1), vec![sectors(90, 90)])]),
+            away: READ..u32::MAX,
             ..Default::default()
         };
-        let reads = server.reads(Duration::from_millis(30));
+        let reads = server.reads(Duration::from_millis(30), LONG);
         let (lost_blobs, why) = lost(&reads, &pack(1), 1000);
         assert_eq!(lost_blobs, (24..1000).collect::<Vec<_>>());
         assert!(
@@ -616,17 +920,14 @@ mod tests {
         );
         // Two for each look: at what was read last, and at the config.
         let requests = server.requests();
-        assert!(requests <= 6 + 24 + 1 + 2 * 23, "{requests} requests");
+        assert!(requests <= READ + 1 + 2 * 23, "{requests} requests");
 
         // Back in time, nothing is lost but the blob on the bad place; also
         // when it is back while it is looked at the first time.
-        for (away, late) in [
-            (6 + 24..6 + 24 + 7, None),
-            (6 + 24..6 + 24 + 1, Some(6 + 25)),
-        ] {
+        for (away, late) in [(READ..READ + 7, None), (READ..READ + 1, Some(READ + 1))] {
             (server.away, server.late) = (away, late);
             server.requests = AtomicU32::new(0);
-            let reads = server.reads(LONG);
+            let reads = server.reads(LONG, LONG);
             assert_eq!(lost(&reads, &pack(1), 1000).0, [90], "{late:?}");
             assert!(!reads.is_gone());
         }
@@ -639,11 +940,11 @@ mod tests {
     fn a_server_back_in_time_costs_nothing() {
         for from in 0..60 {
             let server = Server {
-                bad: BTreeMap::from([(pack(1), sectors(20, 21))]),
+                bad: BTreeMap::from([(pack(1), vec![sectors(20, 21)])]),
                 away: from..from + 4,
                 ..Default::default()
             };
-            let reads = server.reads(LONG);
+            let reads = server.reads(LONG, LONG);
             assert_eq!(lost(&reads, &pack(0), 5).0, [0; 0], "away from {from}");
             assert_eq!(lost(&reads, &pack(1), 30).0, [20, 21], "away from {from}");
             assert_eq!(lost(&reads, &pack(2), 5).0, [0; 0], "away from {from}");
@@ -656,14 +957,14 @@ mod tests {
     fn a_pack_gone_since_is_no_server_gone() {
         let mut server = Server::default();
         let last_read = {
-            let reads = server.reads(Duration::ZERO);
+            let reads = server.reads(NONE, LONG);
             assert_eq!(lost(&reads, &pack(1), 5).0, [0; 0]);
-            *lock(&reads.last_read)
+            lock(&reads.last_read).at
         };
         assert!(last_read.is_some());
-        server.bad = [1, 2].map(|n| (pack(n), 0..u32::MAX)).into();
-        let mut reads = server.reads(Duration::ZERO);
-        reads.last_read = Mutex::new(last_read);
+        server.bad = [1, 2].map(|n| (pack(n), vec![ALL])).into();
+        let reads = server.reads(NONE, LONG);
+        lock(&reads.last_read).at = last_read;
         assert_eq!(lost(&reads, &pack(2), 5).0.len(), 5);
         assert!(!reads.is_gone());
         assert_eq!(lost(&reads, &pack(3), 5).0, [0; 0]);
@@ -672,7 +973,7 @@ mod tests {
     /// A pack cut short is read once, without a look: it won't get longer.
     #[test]
     fn a_pack_cut_short_is_read_once() {
-        let mut be = crate::backend::MockBackend::new();
+        let mut be = MockBackend::new();
         _ = be
             .expect_read_partial()
             .times(1)

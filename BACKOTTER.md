@@ -811,21 +811,29 @@ that either program restores what the other backed up.
 - A read of a pack that fails costs `restore` only the files whose
   contents can't be read (`commands/restore/pack_reads.rs`, `PackReads`;
   stock rustic panicked: an `unwrap`). A pack's part, many blobs in one
-  read, is read up to 3 times, waiting 1 s and 2 s, and then its blobs one
-  by one: from both ends on to the first that fails, then what may be good
-  between those two. That stops after 5 blobs in a row that failed if they
-  took 5 minutes, or, when the last three parts gave nothing at all (the
-  whole part is then read once), as soon as 5 have failed. After each read
-  that fails the restore looks whether the repository answers at all (a
-  byte of what was read last, or the config). While it doesn't, nothing is
-  read: one that is back within 5 minutes cost nothing, any other is given
-  up on once, with all that isn't read yet (`pack ID not read: the
-  repository doesn't answer any more`). 0.14.0+backotter.10 took three
-  parts in a row that failed for a repository that is gone. Packs with a
-  bad sector each that were read at the same time, as in a second run
-  after one that failed, were so given up on whole; and a server that did
-  go away was still asked for each blob of the packs under way, half a
-  minute each, for hours.
+  read, is read up to 3 times, waiting 1 s and 2 s (once, when three parts
+  in a row have failed), and then its blobs one by one: from both ends on
+  to the first that fails, then from the middle of the longest range left.
+  However many fail, each is read: some on a big bad place can be, and any
+  limit misses some of those. So a pack of which nothing can be read takes
+  a read for each blob, over REST half a minute if the server answers 500.
+  After each read that fails the restore looks whether the repository
+  answers at all (a byte of what was read last, or the config, that of a
+  hot/cold repository's cold part too). While it doesn't, nothing is read:
+  one that is back within 5 minutes cost nothing, any other is given up on
+  once, with all that isn't read yet (`pack ID not read: the repository
+  doesn't answer any more`); the same restore run again reads only what is
+  missing. When one that answers gave nothing for 15 minutes, and three
+  parts in a row failed (its disk may have failed), each part left is
+  tried with one read, of its first blob, until one can be read again. No
+  part is left out: those of a damaged directory come in a row, and the
+  ones after them can be read. The first two parts of such a row are read
+  on, blob by blob, until 20 in a row have failed. 0.14.0+backotter.10
+  took three parts in a row that failed for a repository that is gone.
+  Packs with a bad sector each that were read at the same time, as in a
+  second run after one that failed, were so given up on whole; and a
+  server that did go away was still asked for each blob of the packs under
+  way, half a minute each, for hours.
 - An owner, a mode or times that can't be set are warned of as in stock
   rustic, to the letter (`restore PATH: setting UID/GID failed.`,
   `setting User/Group failed.`, `chmod failed.`, `setting file times

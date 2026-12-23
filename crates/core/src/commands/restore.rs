@@ -65,21 +65,21 @@ pub(crate) mod constants {
     pub(crate) const MAX_RESTORE_BYTES_IN_FLIGHT: u64 = 256 * 1024 * 1024;
     /// BackOtter: how often a pack's part is read before each of its blobs is
     /// read alone (a backend error that outlasts the backend's own retries, a
-    /// bad sector).
+    /// bad sector); once when as many parts in a row have failed.
     pub(crate) const PACK_READ_TRIES: u32 = 3;
     /// BackOtter: the wait before the second read of a pack's part; it
     /// doubles before each further one.
     pub(crate) const PACK_READ_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
-    /// BackOtter: how many blobs of such a part in a row may fail before the
-    /// others are left unread, if that took [`READ_PATIENCE`]. Five are the
-    /// first of one bad place, the last of another, and the middle and the
-    /// quarters of what is between: good blobs there are found if they are a
-    /// quarter of it.
-    pub(crate) const BLOB_READ_TRIES: u32 = 5;
-    /// BackOtter: how long the restore goes on without anything read: with
-    /// the blobs of a damaged part, and waiting for a backend that doesn't
-    /// answer (a server that restarts, a network that is down).
+    /// BackOtter: how long the restore waits for a backend that doesn't answer
+    /// (a server that restarts, a network that is down).
     pub(crate) const READ_PATIENCE: std::time::Duration = std::time::Duration::from_mins(5);
+    /// BackOtter: how long nothing can be read from a backend that answers
+    /// before each part left is tried once only (a server whose disk has
+    /// failed), if [`PACK_READ_TRIES`] parts in a row failed. The blobs of
+    /// the first two of them are read on until [`HOPELESS_PARTS`] did.
+    pub(crate) const READ_HOPE: std::time::Duration = std::time::Duration::from_mins(15);
+    /// BackOtter: see [`READ_HOPE`].
+    pub(crate) const HOPELESS_PARTS: u32 = 20;
 }
 
 type Filenames = Vec<PathBuf>;
