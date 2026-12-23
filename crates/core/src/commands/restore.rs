@@ -10,6 +10,7 @@ use std::{
     cell::Cell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -367,10 +368,22 @@ impl RestoreTally {
     }
 }
 
+/// BackOtter: what the names of one hard-linked file have in common: its
+/// size and contents too, as different files of a snapshot can have the same
+/// device and inode numbers (those of a bcachefs snapshot and its origin, or
+/// of an inode freed and used again while a live system was backed up). By
+/// the numbers alone, as in stock rustic, the second such file came back as
+/// a link to the first, its own contents lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct HardlinkKey {
     device_id: u64,
     inode: u64,
+    /// BackOtter: the size it had, also where its contents weren't backed
+    /// up.
+    size: u64,
+    /// BackOtter: a hash of its list of blobs, not the list: a tree can have
+    /// millions of hard-linked files.
+    content: u64,
 }
 
 /// Restore the repository to the given destination.
@@ -841,7 +854,7 @@ fn restore_metadata(
                 break;
             }
         };
-        // BackOtter: a file whose hard link --exact couldn't break is left
+        // BackOtter: a file whose hard link couldn't be broken is left
         // exactly as it is, and the snapshot's other names for it aren't
         // linked to it: an error each.
         if unbroken.contains(&path) {
@@ -1146,9 +1159,16 @@ fn hardlink_key(node: &Node) -> Option<HardlinkKey> {
         && node.meta.links > 1
         && node.meta.device_id != 0
         && node.meta.inode != 0)
-        .then_some(HardlinkKey {
-            device_id: node.meta.device_id,
-            inode: node.meta.inode,
+        .then(|| {
+            let mut content = DefaultHasher::new();
+            let blobs = node.content.as_deref().unwrap_or_default();
+            blobs.hash(&mut content);
+            HardlinkKey {
+                device_id: node.meta.device_id,
+                inode: node.meta.inode,
+                size: osattrs::unread_size(node).unwrap_or(node.meta.size),
+                content: content.finish(),
+            }
         })
 }
 
@@ -1639,9 +1659,9 @@ pub struct RestorePlan {
     /// restored) puts them all back.
     dirs: DirChanges,
     /// BackOtter: the files, by their paths in the snapshot, whose hard
-    /// link `--exact` couldn't break, left exactly as they are: no
-    /// contents, no metadata, and the snapshot's other names for them not
-    /// linked to them.
+    /// link couldn't be broken, left exactly as they are: no contents, no
+    /// metadata, and the snapshot's other names for them not linked to
+    /// them.
     unbroken: BTreeSet<PathBuf>,
     /// The total restore size
     pub restore_size: u64,
@@ -2002,6 +2022,75 @@ mod tests {
         };
         assert!(!mode_zero_if_missing(opts(&stock_rustic), &unix));
         assert!(!SnapshotOrigin::of(&old_restic).known_bko());
+    }
+
+    /// Names are one hard-linked file where the numbers, the size and the
+    /// contents agree, whatever else of their nodes differs. An empty file's
+    /// contents may be written as none at all. A file whose contents weren't
+    /// backed up is one only with another such, of its size.
+    #[test]
+    fn hardlink_key_goes_by_numbers_size_and_contents() {
+        use crate::backend::node::{Metadata, generic_attributes::ILLUMOS_UNREAD_SIZE};
+
+        let node = |size: u64, blobs: &[u8]| {
+            let meta = Metadata {
+                device_id: 9,
+                inode: 7,
+                links: 2,
+                size,
+                ..Metadata::default()
+            };
+            let mut node = Node::new_node("f".as_ref(), NodeType::File, meta);
+            node.content = Some(blobs.iter().map(|b| hasher::hash(&[*b]).into()).collect());
+            node
+        };
+        let key = |node: &Node| hardlink_key(node).unwrap();
+
+        let file = node(10, &[1, 2]);
+        let mut other_meta = node(10, &[1, 2]);
+        other_meta.name = "g".to_string();
+        other_meta.meta.mode = Some(0o600);
+        other_meta.meta.uid = Some(5);
+        assert_eq!(key(&file), key(&other_meta));
+        for (size, blobs) in [
+            (10, &[1, 3][..]),
+            (10, &[2, 1]),
+            (10, &[1]),
+            (11, &[1, 2]),
+            (0, &[]),
+        ] {
+            assert_ne!(key(&file), key(&node(size, blobs)), "{size} {blobs:?}");
+        }
+        let (mut other_inode, mut other_device) = (file.clone(), file.clone());
+        other_inode.meta.inode = 8;
+        other_device.meta.device_id = 8;
+        assert_ne!(key(&file), key(&other_inode));
+        assert_ne!(key(&file), key(&other_device));
+
+        let mut empty = node(0, &[]);
+        assert_eq!(key(&empty), key(&node(0, &[])));
+        empty.content = None;
+        assert_eq!(key(&empty), key(&node(0, &[])));
+
+        let unread = |size| {
+            let mut node = node(0, &[]);
+            node.meta
+                .generic_attributes
+                .set_u64(ILLUMOS_UNREAD_SIZE, size);
+            node
+        };
+        assert_eq!(key(&unread(10)), key(&unread(10)));
+        assert_ne!(key(&unread(10)), key(&unread(11)));
+        assert_ne!(key(&unread(10)), key(&empty));
+        assert_ne!(key(&unread(10)), key(&file));
+
+        // No hard link at all.
+        let mut one_name = file.clone();
+        one_name.meta.links = 1;
+        assert_eq!(hardlink_key(&one_name), None);
+        let mut dir = file;
+        dir.node_type = NodeType::Dir;
+        assert_eq!(hardlink_key(&dir), None);
     }
 
     /// Holes of a file left as it is are filled only in BackOtter's

@@ -620,8 +620,8 @@ pub(super) struct Prepare<'a> {
     pub(super) dirs: DirChanges,
     /// The files with other names a name of which the restore removed.
     replaced: Replaced,
-    /// The files left shared whose hard link `--exact` couldn't break, by
-    /// their paths in the snapshot.
+    /// The files left shared whose hard link couldn't be broken, by their
+    /// paths in the snapshot.
     unbroken: BTreeSet<PathBuf>,
     /// The failures restic counts as errors (`RestoreStats::errors`).
     errors: u64,
@@ -644,7 +644,7 @@ pub(super) struct Prepare<'a> {
     aliases: Aliases,
     /// Under `--exact`, the hard-linked files whose first name is a file
     /// with other names, decided once the walk has seen all their names
-    /// ([`LinkGroup`]), by the device and inode in the snapshot.
+    /// ([`LinkGroup`]), by what those have in common ([`HardlinkKey`]).
     groups: Vec<LinkGroup>,
     group_of: BTreeMap<HardlinkKey, usize>,
     /// Under `--delete`, the later names of hard-linked files in the way of
@@ -949,6 +949,8 @@ impl<'a> Prepare<'a> {
     /// before the restore writes to it, so that nothing reaches them,
     /// unless its names are already exactly the snapshot's ([`LinkGroup`]):
     /// that is known once the walk has seen them all ([`Self::finish`]).
+    /// Without it, only one that an earlier restore linked to another file
+    /// of the snapshot's does ([`Self::linked_by_numbers`]).
     ///
     /// # Errors
     ///
@@ -998,13 +1000,44 @@ impl<'a> Prepare<'a> {
             if !self.break_shared(path, node, target) {
                 return Ok(());
             }
+        } else if exists
+            && !self.dry_run
+            && self.linked_by_numbers(plan, node, target)
+            && !self.break_shared(path, node, target)
+        {
+            return Ok(());
         }
         self.plan_file(plan, repo, path, node, target, exists)
     }
 
-    /// Under `--exact`, the existing file `target`, which has other names,
-    /// gets a name of its own before the restore writes to it or sets its
-    /// metadata, so that nothing reaches them (`exact::break_link`). Its
+    /// Whether `target`, the first name of the hard-linked file `node`, is
+    /// in the destination one file with the first name of another file of
+    /// the snapshot's that has the same device and inode numbers: an
+    /// earlier restore linked them by those alone ([`HardlinkKey`]).
+    /// Written in place, one would get the other's contents.
+    fn linked_by_numbers(&self, plan: &RestorePlan, node: &Node, target: &Path) -> bool {
+        let Some(key) = super::hardlink_key(node) else {
+            return false;
+        };
+        let lowest = HardlinkKey {
+            size: 0,
+            content: 0,
+            ..key
+        };
+        plan.hardlink_candidates
+            .range(lowest..)
+            .take_while(|(k, _)| (k.device_id, k.inode) == (key.device_id, key.inode))
+            .filter(|(k, _)| **k != key)
+            .filter_map(|(_, other)| self.dest.path(other).ok())
+            .any(|other| exact::same_file(&other, target))
+            && exact::has_other_names(target)
+    }
+
+    /// Under `--exact`, or where an earlier restore linked it to another
+    /// file of the snapshot's ([`Self::linked_by_numbers`]), the existing
+    /// file `target`, which has other names, gets a name of its own before
+    /// the restore writes to it or sets its metadata, so that nothing
+    /// reaches them (`exact::break_link`). Its
     /// restricting flags come off first, where its node says what they
     /// are, for the rename or removal, and go back on the file it was,
     /// which its other names still are, through a descriptor held open
