@@ -513,7 +513,7 @@ fn same_metadata(now: &Node, node: &Node, how: Compared) -> bool {
         && (!how.ownership || (a.uid == b.uid && a.gid == b.gid))
         && a.size == b.size
         && sorted(&a.extended_attributes) == sorted(&b.extended_attributes)
-        && same_generic_attributes(now, node, how.ownership, how.origin.known_bko())
+        && same_generic_attributes(now, node, how.ownership, how.origin)
 }
 
 /// Whether `now`, what a backup would record for a file, has the mode a
@@ -538,19 +538,24 @@ fn same_mode(now: &Node, node: &Node, origin: SnapshotOrigin) -> bool {
 /// apart), the birth time, compared as a restore can set it
 /// ([`same_birth_time`]: on FreeBSD and NetBSD a backup records one for
 /// every file, which a node from elsewhere hasn't got), nor, unless the
-/// snapshot is BackOtter's (`known_bko`), one that `node` hasn't got: that
+/// snapshot is BackOtter's (`origin`), one that `node` hasn't got: that
 /// is unknown, and the restore leaves what the file has. As in BackOtter's
 /// restic (`sameGenericAttributes`), but for FreeBSD's and NetBSD's system
 /// extended attributes, which a node may lack in a snapshot of BackOtter's
 /// too without saying the file had none ([`osattrs::absent_is_unknown`]),
-/// and the illumos ACLs an older BackOtter left out of a snapshot
-/// ([`osattrs::without_acls_left_out`]).
+/// and the illumos ACLs an older BackOtter left out of its snapshot
+/// ([`SnapshotOrigin::may_lack_acls`], [`osattrs::without_acls_left_out`]).
 /// Without `ownership`, nor the owners of illumos' extended attributes
 /// ([`osattrs::same_generic_attribute`]). Each is compared as a restore of
 /// its node sets it ([`osattrs::generic_attribute_as_restored`]): illumos'
 /// extended attributes' metadata only for the attributes the node has
 /// values for.
-fn same_generic_attributes(now: &Node, node: &Node, ownership: bool, known_bko: bool) -> bool {
+fn same_generic_attributes(
+    now: &Node,
+    node: &Node,
+    ownership: bool,
+    origin: SnapshotOrigin,
+) -> bool {
     /// The generic attribute `name` of `of`, as a restore of it sets it.
     fn restored<'a>(of: &'a Node, name: &str) -> Option<Cow<'a, serde_json::Value>> {
         let value = of.meta.generic_attributes.value(name)?;
@@ -564,14 +569,18 @@ fn same_generic_attributes(now: &Node, node: &Node, ownership: bool, known_bko: 
     b.names().all(wanted_is_there)
         && a.names().filter(|name| !skipped(name)).all(|name| {
             let want = restored(node, name);
-            let Some(have) = restored(now, name)
-                .and_then(|have| osattrs::without_acls_left_out(name, have, want.as_deref()))
-            else {
+            let Some(have) = restored(now, name).and_then(|have| {
+                if origin.may_lack_acls() {
+                    osattrs::without_acls_left_out(name, have, want.as_deref())
+                } else {
+                    Some(have)
+                }
+            }) else {
                 return true;
             };
             // BackOtter: nor one a missing attribute says nothing of even
             // then (FreeBSD's system extended attributes).
-            let unknown = !known_bko || osattrs::absent_is_unknown(name);
+            let unknown = !origin.known_bko() || osattrs::absent_is_unknown(name);
             want.map_or(unknown, |want| {
                 osattrs::same_generic_attribute(name, &have, &want, ownership)
             })
@@ -824,8 +833,9 @@ mod tests {
     /// QA 33: an illumos ACL that an older BackOtter left out of a snapshot
     /// though it isn't the mode's is no difference where the node has none,
     /// for a file or an extended attribute: setting the metadata would take
-    /// it off, and the file may have had it at backup. One every BackOtter
-    /// kept still is, and so is any where the node has another.
+    /// it off, and the file may have had it at backup. In a newer one's the
+    /// file had none, and it is. One every BackOtter kept is in either, and
+    /// so is any where the node has another.
     #[test]
     fn acls_an_older_backup_left_out_are_no_difference() {
         // A file of mode 0640: its group may append, too; user 60001 read.
@@ -860,12 +870,21 @@ mod tests {
         };
         for of_file in [true, false] {
             let with = |acl| if of_file { file(acl) } else { attribute(acl) };
-            let same = |now, want| same_metadata(&with(now), &with(want), how(true, true));
-            assert!(same(Some(&append), None));
-            assert!(!same(Some(&named), None));
-            assert!(!same(None, Some(&append)));
-            assert!(!same(Some(&append), Some(&named)));
-            assert!(same(Some(&append), Some(&append)));
+            for (version, older) in [
+                ("rustic 0.12.0+backotter.10", true),
+                ("rustic 0.12.0+backotter.11", false),
+            ] {
+                let how = Compared {
+                    origin: SnapshotOrigin::from_program_version(version),
+                    ..how(true, true)
+                };
+                let same = |now, want| same_metadata(&with(now), &with(want), how);
+                assert_eq!(same(Some(&append), None), older, "{version}");
+                assert!(!same(Some(&named), None), "{version}");
+                assert!(!same(None, Some(&append)), "{version}");
+                assert!(!same(Some(&append), Some(&named)), "{version}");
+                assert!(same(Some(&append), Some(&append)), "{version}");
+            }
         }
     }
 

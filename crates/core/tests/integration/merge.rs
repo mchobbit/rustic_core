@@ -13,7 +13,9 @@ use super::{RepoOpen, TestSource, set_up_repo, tar_gz_testdata};
 /// A merged snapshot is BackOtter's (its program version has `+backotter`,
 /// and its nodes' missing attributes were zero) only if every snapshot
 /// merged is; one of stock rustic among them makes it stock rustic's
-/// (`rustic X.Y.Z`, without `+backotter`).
+/// (`rustic X.Y.Z`, without `+backotter`). One of an older BackOtter, whose
+/// backup left illumos ACLs out (QA 33), gives it its own version: its nodes
+/// may lack them too.
 #[rstest]
 fn test_merge_known_bko_only_if_all_are(
     tar_gz_testdata: Result<TestSource>,
@@ -55,6 +57,17 @@ fn test_merge_known_bko_only_if_all_are(
     let merged = merge(&[bko1.clone(), bko2])?;
     assert_eq!(merged.program_version, bko.program_version);
     assert!(SnapshotOrigin::of(&merged).known_bko());
+
+    let older_version = "rustic 0.12.0+backotter.10";
+    let older = SnapshotFile {
+        program_version: older_version.to_string(),
+        ..bko1.clone()
+    };
+    let merged = merge(&[bko1.clone(), older.clone()])?;
+    assert_eq!(merged.program_version, older_version);
+    assert!(SnapshotOrigin::of(&merged).may_lack_acls());
+    let merged = merge(&[older, stock.clone()])?;
+    assert_eq!(merged.program_version, stock_version);
 
     let merged = merge(&[bko1, stock])?;
     assert_eq!(merged.program_version, stock_version);

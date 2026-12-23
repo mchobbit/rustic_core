@@ -36,7 +36,8 @@ fn without_backotter(program_version: &str) -> String {
 
 /// Merges the given snapshots into a new snapshot. BackOtter: `snap`'s
 /// program version loses its `+backotter` unless every snapshot merged is
-/// BackOtter's ([`without_backotter`]).
+/// BackOtter's ([`without_backotter`]), and becomes that of an older one of
+/// BackOtter's among them ([`SnapshotOrigin::OlderBackOtter`]).
 ///
 /// # Arguments
 ///
@@ -57,12 +58,18 @@ pub(crate) fn merge_snapshots<S: IndexedTree>(
     let now = Zoned::now();
 
     // BackOtter: the merged snapshot is BackOtter's (missing attributes
-    // were zero at backup) only if every snapshot merged is.
+    // were zero at backup) only if every snapshot merged is, and may lack
+    // illumos ACLs if one of them may.
     if !snapshots
         .iter()
         .all(|sn| SnapshotOrigin::of(sn).known_bko())
     {
         snap.program_version = without_backotter(&snap.program_version);
+    } else if let Some(older) = snapshots
+        .iter()
+        .find(|sn| SnapshotOrigin::of(sn).may_lack_acls())
+    {
+        snap.program_version.clone_from(&older.program_version);
     }
 
     let paths = snapshots

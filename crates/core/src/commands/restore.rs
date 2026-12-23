@@ -169,6 +169,34 @@ pub enum SnapshotOrigin {
     Restic,
     /// BackOtter's restic or rustic: missing attributes are zero or none
     BackOtter,
+    /// An older BackOtter's: the same, but a missing illumos ACL is unknown
+    OlderBackOtter,
+}
+
+/// The last versions of BackOtter's restic and rustic whose backups left out
+/// illumos ACLs that aren't the mode's (QA 33), without a warning: as a
+/// snapshot's `program_version` has them, rustic's own, not this crate's.
+/// BackOtter's restic has the same (`lastLeavingACLsOut`). Should a later
+/// version come out without that fix, it belongs here in its place.
+const LAST_LEAVING_ACLS_OUT: [(&str, [u32; 4]); 2] =
+    [("restic", [0, 20, 0, 4]), ("rustic", [0, 12, 0, 10])];
+
+/// Whether BackOtter's `program_version` is later than that program's in
+/// [`LAST_LEAVING_ACLS_OUT`], by its numbers (0, 12, 0 and 10 of `rustic
+/// v0.12.0+backotter.10`). Not if it isn't made of numbers.
+fn records_every_acl(program_version: &str) -> bool {
+    let Some((program, version)) = program_version.split_once(' ') else {
+        return false;
+    };
+    let numbers: Option<Vec<u32>> = version
+        .trim_start_matches('v')
+        .replace("+backotter", "")
+        .split('.')
+        .map(|n| n.parse().ok())
+        .collect();
+    LAST_LEAVING_ACLS_OUT.iter().any(|(name, last)| {
+        *name == program && numbers.as_deref().is_some_and(|n| n > last.as_slice())
+    })
 }
 
 impl RestoreOptions {
@@ -192,7 +220,11 @@ impl SnapshotOrigin {
     #[must_use]
     pub fn from_program_version(program_version: &str) -> Self {
         if program_version.contains("+backotter") {
-            Self::BackOtter
+            if records_every_acl(program_version) {
+                Self::BackOtter
+            } else {
+                Self::OlderBackOtter
+            }
         } else if program_version.is_empty() || program_version.starts_with("restic ") {
             // restic before 0.16 wrote no program version; rustic always has.
             Self::Restic
@@ -211,7 +243,14 @@ impl SnapshotOrigin {
     /// a snapshot of BackOtter's restic or rustic.
     #[must_use]
     pub const fn known_bko(self) -> bool {
-        matches!(self, Self::BackOtter)
+        matches!(self, Self::BackOtter | Self::OlderBackOtter)
+    }
+
+    /// Whether a node may lack an illumos ACL that its file had and that
+    /// BackOtter records now: in any snapshot but one of a version that did.
+    #[must_use]
+    pub const fn may_lack_acls(self) -> bool {
+        !matches!(self, Self::BackOtter)
     }
 
     /// Whether a regular file read from a Unix file system without a mode
@@ -219,7 +258,7 @@ impl SnapshotOrigin {
     /// BackOtter's rustic before it wrote `"mode":0`.
     #[must_use]
     pub const fn omits_zero_mode(self) -> bool {
-        matches!(self, Self::Restic | Self::BackOtter)
+        matches!(self, Self::Restic | Self::BackOtter | Self::OlderBackOtter)
     }
 }
 
@@ -1865,8 +1904,8 @@ mod tests {
     #[test]
     fn snapshot_origins() {
         let of = SnapshotOrigin::from_program_version;
-        assert_eq!(of("rustic 0.11.4+backotter.3"), SnapshotOrigin::BackOtter);
-        assert_eq!(of("restic 0.19.1+backotter.3"), SnapshotOrigin::BackOtter);
+        assert_eq!(of("rustic 0.13.0+backotter.3"), SnapshotOrigin::BackOtter);
+        assert_eq!(of("restic 0.20.1+backotter.3"), SnapshotOrigin::BackOtter);
         assert_eq!(of("restic 0.18.1"), SnapshotOrigin::Restic);
         assert_eq!(of("rustic v0.11.4"), SnapshotOrigin::Other);
         assert_eq!(of("rustic 0.11.4"), SnapshotOrigin::Other);
@@ -1874,16 +1913,48 @@ mod tests {
         assert_eq!(of(""), SnapshotOrigin::Restic);
         assert_eq!(RestoreOptions::default().origin, SnapshotOrigin::Other);
         assert!(SnapshotOrigin::BackOtter.known_bko());
+        assert!(SnapshotOrigin::OlderBackOtter.known_bko());
         assert!(!SnapshotOrigin::Restic.known_bko());
         assert!(!SnapshotOrigin::Other.known_bko());
         assert!(SnapshotOrigin::Restic.omits_zero_mode());
         assert!(SnapshotOrigin::BackOtter.omits_zero_mode());
+        assert!(SnapshotOrigin::OlderBackOtter.omits_zero_mode());
         assert!(!SnapshotOrigin::Other.omits_zero_mode());
         let snap = SnapshotFile {
             program_version: "restic 0.17.3".to_string(),
             ..SnapshotFile::default()
         };
         assert_eq!(SnapshotOrigin::of(&snap), SnapshotOrigin::Restic);
+    }
+
+    /// QA 33: which snapshots of BackOtter's may lack an illumos ACL their
+    /// file had: those up to the last versions that left some out, and any
+    /// whose version doesn't say. BackOtter's restic has the same versions
+    /// (`TestSnapshotMayLackACLs`).
+    #[test]
+    fn snapshots_that_may_lack_acls() {
+        for (version, may) in [
+            ("restic 0.19.1+backotter.12", true),
+            ("restic 0.20.0+backotter.4", true),
+            ("restic 0.20.0+backotter.5", false),
+            ("restic 0.20.0+backotter.10", false),
+            ("restic 0.20.1+backotter.1", false),
+            ("rustic 0.11.4+backotter.12", true),
+            ("rustic 0.12.0+backotter.9", true),
+            ("rustic v0.12.0+backotter.10", true),
+            ("rustic 0.12.0+backotter.11", false),
+            ("rustic v0.13.0+backotter.1", false),
+            ("rustic 1.0.0+backotter.1", false),
+            ("rustic 0.13.0-dev+backotter.1", true),
+            ("another 1.0.0+backotter.1", true),
+            ("restic 0.21.0", true),
+            ("rustic 0.13.0", true),
+            ("", true),
+        ] {
+            let origin = SnapshotOrigin::from_program_version(version);
+            assert_eq!(origin.may_lack_acls(), may, "{version}");
+            assert_eq!(origin.known_bko(), version.contains('+'), "{version}");
+        }
     }
 
     /// A regular file without a mode is restored with mode 0 only where

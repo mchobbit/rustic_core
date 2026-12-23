@@ -95,11 +95,14 @@ that either program restores what the other backed up.
     `ls(1)` shows no `+` for, though one can differ from the mode's: a log
     its group may append to but not write, a directory whose group may add
     files but delete none, `owner@` alone. The restored file got the
-    mode's, without a warning. Such a snapshot doesn't say which files had
-    one, so where a node has no ACL `--exact` leaves one that the file has,
-    as no difference. An ACL that says the mode's rights in other entries,
-    as OpenSolaris gave every file, is kept too: that costs a little space,
-    never metadata.
+    mode's, without a warning. A snapshot's program version tells: rustic's
+    up to 0.12.0+backotter.10 and restic's up to 0.20.0+backotter.4 left
+    them out (`SnapshotOrigin::OlderBackOtter`). Such a snapshot doesn't
+    say which files had one, so where a node has no ACL `--exact` leaves
+    one that the file has, as no difference; from a later one it takes it
+    off, since the source had none. An ACL that says a mode's rights in
+    other entries, as OpenSolaris gave every file, is kept too: that costs
+    a little space, never metadata.
   - `illumos.owner_sid`, `illumos.group_sid`: the SID a file's owner or
     group is, as a string (`"S-1-5-21-1111-2222-3333-1001"`), when its uid
     or gid is ephemeral. See "SIDs on illumos" below.
@@ -1046,7 +1049,8 @@ that either program restores what the other backed up.
   passes in `RestoreOptions::origin`; a caller that doesn't gets stock
   rustic's behaviour): in a snapshot of BackOtter's restic or rustic
   (`+backotter`), which record everything they can, a missing attribute
-  was zero or absent at backup (no flags, no project ID, no holes); in any
+  was zero or absent at backup (no flags, no project ID, no holes; older
+  ones left illumos ACLs out, `illumos.acl`, above); in any
   other it is unknown, and the restore leaves the destination as it is.
   A snapshot without a program version is restic's before 0.16, which wrote
   none (stock rustic always writes `rustic VERSION`): a stock restic
@@ -1146,7 +1150,9 @@ that either program restores what the other backed up.
   only if every snapshot merged is. Otherwise the program version it is
   given loses its `+backotter`, each word cut there (`rustic
   0.11.4+backotter.3` becomes `rustic 0.11.4`, stock rustic's own form),
-  so that a stock snapshot's missing attributes stay unknown in it. Stock
+  so that a stock snapshot's missing attributes stay unknown in it. One
+  whose backup left illumos ACLs out (`illumos.acl`, above) gives the
+  merge its own program version, since the merge may lack them too. Stock
   rustic stamps a merge with its own version whatever was merged.
   `rewrite`, `copy` and `repair snapshots` keep each snapshot's own
   program version, as in stock rustic.
