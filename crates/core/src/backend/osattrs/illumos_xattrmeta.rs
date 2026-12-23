@@ -45,9 +45,8 @@ pub(super) fn attr_name_refused(name: &str) -> Option<io::Error> {
 }
 
 /// The metadata of one attribute file. The times are in UTC, in the form of
-/// a node's mtime; the ACL is there only when it isn't the one the mode
-/// gives ([`given_by_mode`](super::illumos_acl::given_by_mode)), as
-/// `illumos.acl`.
+/// a node's mtime; the ACL is there only when a backup doesn't leave it out
+/// ([`left_out`](super::illumos_acl::left_out)), as `illumos.acl`.
 ///
 /// An owner or group that is a SID (an ephemeral id, above
 /// [`MAX_UID`](super::illumos_acl::MAX_UID)) has the SID too, as a file's

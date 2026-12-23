@@ -330,7 +330,7 @@ fn fill_acl(path: &Path, node: &mut Node, sids: &mut SidNamer) -> io::Result<()>
     if node.is_symlink() {
         return Ok(());
     }
-    let mut entries = match get_ace(AclOf::Path(path)) {
+    let entries = match get_ace(AclOf::Path(path)) {
         Ok(entries) => entries,
         Err(err) if unsupported(&err) => {
             debug!("no ACL for {}: {err}", path.display());
@@ -338,15 +338,7 @@ fn fill_acl(path: &Path, node: &mut Node, sids: &mut SidNamer) -> io::Result<()>
         }
         Err(err) => return Err(path_error("acl ACE_GETACL", path, &err)),
     };
-    let given_by = |mode| illumos_acl::given_by_mode(&entries, mode, node.is_dir());
-    if entries.is_empty() || node.meta.mode.is_some_and(given_by) {
-        return Ok(());
-    }
-    sids.aces(&mut entries);
-    node.meta
-        .generic_attributes
-        .set(ILLUMOS_ACL, &entries)
-        .map_err(io::Error::other)
+    illumos_acl::record(node, entries, |acl| sids.aces(acl)).map_err(io::Error::other)
 }
 
 /// Finds the SIDs of a node's ephemeral ids, keeping idmap's first failure
@@ -1240,13 +1232,9 @@ fn read_xattr_meta(dir: &File, path: &Path, name: &CStr, sids: &mut SidNamer) ->
     match open_attr(dir, name, libc::O_RDONLY | libc::O_NONBLOCK)
         .and_then(|f| get_ace(AclOf::File(&f, &at)))
     {
-        Ok(mut entries)
-            if !entries.is_empty() && !illumos_acl::given_by_mode(&entries, meta.mode, false) =>
-        {
-            sids.aces(&mut entries);
-            meta.acl = entries;
+        Ok(entries) => {
+            meta.acl = illumos_acl::recorded(entries, meta.mode, false, |acl| sids.aces(acl));
         }
-        Ok(_) => {}
         Err(err) => debug!("no ACL for {}: {err}", at.display()),
     }
     Some(meta)

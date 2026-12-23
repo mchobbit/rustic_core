@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::backend::node::{Node, generic_attributes::ILLUMOS_ACL};
+
 // a_type
 const ACCESS_ALLOWED: u16 = 0x0000;
 const ACCESS_DENIED: u16 = 0x0001;
@@ -103,8 +105,7 @@ pub(super) fn split_sid(sid: &str) -> Option<(&str, u32)> {
 /// an ACL has entries for owner@, group@ and everyone@ alone, and none of a
 /// kind no mode gives. It can still say more than the mode does (a group
 /// allowed `append_data` and not `write_data`), so a backup doesn't go by it
-/// but by [`given_by_mode`]. An older BackOtter's did, and left such an ACL
-/// out.
+/// alone ([`left_out`]). An older BackOtter's did, and left such an ACL out.
 pub(super) fn is_trivial(acl: &[AceEntry]) -> bool {
     for e in acl {
         let kind = e.flags & TYPE_FLAGS;
@@ -191,26 +192,108 @@ pub(super) fn trivial(mode: u32, dir: bool) -> Vec<AceEntry> {
 }
 
 /// Whether `acl` is the one the permission bits `mode` give a file (a
-/// directory, if `dir`), [`trivial`]'s, entry for entry. The mode alone
-/// restores that one, so a backup leaves it out, and no other. Whatever
-/// ZFS's `aclmode` and `aclinherit` are, a new file has it, and one whose
-/// mode was set, unless entries were added or its directory handed some
-/// down. (An ACL that says the mode's rights in other entries, as
-/// `OpenSolaris` gave every file, counts as another here, and is kept: that
-/// costs a little space, never metadata.)
+/// directory, if `dir`), [`trivial`]'s, entry for entry. A file can have a
+/// directory's too, as ZFS 2.2 on Linux gives it: `delete_child` says
+/// nothing of a file. (An ACL that says the mode's rights in other entries,
+/// as `OpenSolaris` gave every file, counts as another here, and is kept:
+/// that costs a little space, never metadata.)
 pub(super) fn given_by_mode(acl: &[AceEntry], mode: u32, dir: bool) -> bool {
     // owner@, group@ and everyone@ carry no id; don't let a file system's
     // choice of filler for it matter.
     let entry = |e: &AceEntry| (e.mask, e.flags, e.ace_type);
-    acl.iter()
-        .map(entry)
-        .eq(trivial(mode, dir).iter().map(entry))
+    let is = |dir| {
+        let given = trivial(mode, dir);
+        acl.iter().map(entry).eq(given.iter().map(entry))
+    };
+    is(dir) || !dir && is(true)
+}
+
+/// The permission bits that the trivial ACL `acl` ([`is_trivial`]) gives a
+/// file, as illumos' `zfs_mode_compute()` makes them: the first entry that
+/// names a right decides it, for owner@ or group@, or for everyone@, who is
+/// all three classes.
+fn mode_of(acl: &[AceEntry]) -> u32 {
+    let (mut mode, mut seen) = (0, 0);
+    for e in acl {
+        let classes = match e.flags & TYPE_FLAGS {
+            OWNER => 0o100,
+            EVERYONE => 0o111,
+            _ => 0o010,
+        };
+        for (mask, bit) in [(READ_DATA, 4), (WRITE_DATA, 2), (EXECUTE, 1)] {
+            if e.mask & mask != 0 {
+                let bits = (classes * bit) & !seen;
+                seen |= bits;
+                if e.ace_type == ACCESS_ALLOWED {
+                    mode |= bits;
+                }
+            }
+        }
+    }
+    mode
+}
+
+/// Whether a backup leaves out `acl`, that of a file (a directory, if
+/// `dir`) with the permission bits `mode`, so that the restored file gets
+/// the one its mode gives.
+///
+/// On illumos that is the ACL it had: whatever ZFS's `aclmode` and
+/// `aclinherit` are, a new file has it, and one whose mode was set, unless
+/// entries were added or its directory handed some down. Any other gives
+/// the file its mode there, so the two always agree.
+///
+/// Not so in a dataset received from Linux: with `acltype=posix` ZFS builds
+/// a new file's ACL there from the mode asked for, and then takes the umask
+/// off the mode alone, so that a file of mode 0644 has 0666's ACL. A
+/// restore, which sets the ACL after the mode, would open the file to
+/// everyone. So a trivial ACL of another mode is left out, too, as an older
+/// BackOtter's backup left out every trivial one.
+pub(super) fn left_out(acl: &[AceEntry], mode: u32, dir: bool) -> bool {
+    given_by_mode(acl, mode, dir) || is_trivial(acl) && mode_of(acl) != mode & 0o777
+}
+
+/// `acl`, that of a file (a directory, if `dir`) or an extended attribute
+/// with the permission bits `mode`, as a backup records it: none if it is
+/// [`left_out`], else with the SIDs of its entries, which `name_sids` finds.
+pub(super) fn recorded(
+    mut acl: Vec<AceEntry>,
+    mode: u32,
+    dir: bool,
+    name_sids: impl FnOnce(&mut [AceEntry]),
+) -> Vec<AceEntry> {
+    if left_out(&acl, mode, dir) {
+        return Vec::new();
+    }
+    name_sids(&mut acl);
+    acl
+}
+
+/// Records `acl`, that of `node`'s file, as its `illumos.acl`, unless a
+/// backup leaves it out ([`recorded`]).
+///
+/// # Errors
+///
+/// * If it can't be made JSON.
+pub(super) fn record(
+    node: &mut Node,
+    acl: Vec<AceEntry>,
+    name_sids: impl FnOnce(&mut [AceEntry]),
+) -> serde_json::Result<()> {
+    let mode = node.meta.mode.unwrap_or_default();
+    let acl = recorded(acl, mode, node.is_dir(), name_sids);
+    if acl.is_empty() {
+        return Ok(());
+    }
+    node.meta.generic_attributes.set(ILLUMOS_ACL, &acl)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::hasher::hash;
+    use crate::{
+        backend::node::{Metadata, NodeType},
+        crypto::hasher::hash,
+    };
 
     /// ForkAudit1 G5-02: the trivial ACL of a mode, as illumos'
     /// `acl_trivial_create()` builds it (`ls -V` of new files on OmniOS).
@@ -279,12 +362,16 @@ mod tests {
         assert_eq!(trivial(0o206, false).len(), 6);
         // The setuid, setgid and sticky bits and the file's type say nothing.
         assert_eq!(trivial(0o104_755, false), trivial(0o755, false));
-        // A file with one has no `illumos.acl` in its next backup, and a
-        // restore that finds one leaves it (`is_trivial`).
+        // A file with one has no `illumos.acl` in its next backup, though it
+        // be a directory's or another mode's, and a restore that finds one
+        // leaves it (`is_trivial`).
         for mode in 0..0o10_000 {
             for dir in [false, true] {
                 let acl = trivial(mode, dir);
                 assert!(given_by_mode(&acl, mode, dir), "{mode:o} {dir}");
+                assert!(given_by_mode(&acl, mode, false), "{mode:o} {dir}");
+                assert_eq!(mode_of(&acl), mode & 0o777, "{dir}");
+                assert!(left_out(&acl, mode ^ 0o022, dir), "{mode:o} {dir}");
                 assert!(is_trivial(&acl), "{mode:o} {dir}");
             }
         }
@@ -297,6 +384,42 @@ mod tests {
         assert_eq!(
             hash(lines.as_bytes()).to_hex().as_str(),
             "0ece452bcb57c318f2e51ef0398807c667fa6f6b7c34e5f6abf71272aaf4545e"
+        );
+    }
+
+    /// The modes of ACLs of three entries that each allow or deny owner@,
+    /// group@ or everyone@ some of read, write and execute, a line each: as
+    /// illumos' own `zfs_mode_compute()` makes them, compiled, and as
+    /// BackOtter's restic does (`TestACEMode`).
+    #[test]
+    fn modes_of_acls() {
+        use std::io::Write as _;
+        let mut entries = Vec::new();
+        for flags in [OWNER, GROUP | IDENTIFIER_GROUP, EVERYONE] {
+            for ace_type in [ACCESS_ALLOWED, ACCESS_DENIED] {
+                for rights in 0..8 {
+                    let right = |bit, mask| if rights & bit == 0 { 0 } else { mask };
+                    entries.push(AceEntry {
+                        mask: right(4, READ_DATA) | right(2, WRITE_DATA) | right(1, EXECUTE),
+                        flags,
+                        ace_type,
+                        ..AceEntry::default()
+                    });
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        for a in &entries {
+            for b in &entries {
+                for c in &entries {
+                    let mode = mode_of(&[a.clone(), b.clone(), c.clone()]);
+                    writeln!(lines, "{mode:o}").unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            hash(&lines).to_hex().as_str(),
+            "6d56f813aac0ee0027c1994b89beb2ec6c67f304d335206348eca31102130177"
         );
     }
 
@@ -393,6 +516,27 @@ mod tests {
   {"who":0,"mask":1966495,"flags":4096},
   {"who":0,"mask":1179785,"flags":8256},
   {"who":0,"mask":1179785,"flags":16384}]},
+{"what":"a file made 0666 under umask 022 on Linux, with acltype=posix","mode":"0644","acl":[
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179791,"flags":8256},
+  {"who":4294967295,"mask":1179791,"flags":16384}]},
+{"what":"a directory made 0777 there","mode":"0755","dir":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179887,"flags":8256},
+  {"who":4294967295,"mask":1179887,"flags":16384}]},
+{"what":"a file made 0666 there by ZFS 2.2, which gives it a directory's entries","mode":"0644","acl":[
+  {"who":4294967295,"mask":1966559,"flags":4096},
+  {"who":4294967295,"mask":1179855,"flags":8256},
+  {"who":4294967295,"mask":1179855,"flags":16384}]},
+{"what":"a file made by ZFS 2.2 on Linux, with acltype=off","mode":"0644","acl":[
+  {"who":4294967295,"mask":1966559,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a file made 0666 there in a directory that hands an entry down","mode":"0644","acl":[
+  {"who":4294967295,"mask":1179785,"flags":8384},
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179791,"flags":8256},
+  {"who":4294967295,"mask":1179791,"flags":16384}]},
 {"what":"a log its group may only append to","mode":"0640","kept":true,"lost":true,"acl":[
   {"who":4294967295,"mask":1966495,"flags":4096},
   {"who":4294967295,"mask":1179789,"flags":8256},
@@ -437,12 +581,14 @@ mod tests {
   {"who":4294967295,"mask":1179817,"flags":8256},
   {"who":4294967295,"mask":1179817,"flags":16387}]}]"#;
 
-    /// QA 33: a backup leaves out the ACL the mode gives, and no other.
-    /// Before, it left out any that `is_trivial` calls so, and a restore
-    /// gave the file the mode's: the group of a log it may only append to
-    /// could no longer append.
+    /// QA 33: what a backup records of each of [`ACLS`], in its file's node
+    /// and as an extended attribute's: nothing of the one its mode gives, or
+    /// of a trivial one of another mode, which a restore would give the
+    /// file; any other whole, with its SIDs. Before, it left out any that
+    /// `is_trivial` calls so, and a restore gave the file the mode's: the
+    /// group of a log it may only append to could no longer append.
     #[test]
-    fn acls_given_by_the_mode() {
+    fn acls_as_a_backup_records_them() {
         #[derive(Deserialize)]
         struct Example {
             what: String,
@@ -456,11 +602,34 @@ mod tests {
             acl: Vec<AceEntry>,
         }
         let examples: Vec<Example> = serde_json::from_str(ACLS).unwrap();
-        assert_eq!(examples.len(), 16);
+        assert_eq!(examples.len(), 21);
+        let name_sids = |acl: &mut [AceEntry]| {
+            for e in acl {
+                e.sid = Some(format!("S-1-5-{}", e.mask));
+            }
+        };
         for e in examples {
-            let mode = u32::from_str_radix(&e.mode, 8).unwrap();
-            assert_eq!(!given_by_mode(&e.acl, mode, e.dir), e.kept, "{}", e.what);
             assert_eq!(!is_trivial(&e.acl), e.kept && !e.lost, "{}", e.what);
+            let mode = u32::from_str_radix(&e.mode, 8).unwrap();
+            let mut want = if e.kept { e.acl.clone() } else { Vec::new() };
+            name_sids(&mut want);
+
+            let meta = Metadata {
+                mode: Some(mode),
+                ..Metadata::default()
+            };
+            let kind = if e.dir { NodeType::Dir } else { NodeType::File };
+            let mut node = Node::new_node("f".as_ref(), kind, meta);
+            record(&mut node, e.acl.clone(), name_sids).unwrap();
+            let got = node.meta.generic_attributes.get(ILLUMOS_ACL);
+            let got: Option<Vec<AceEntry>> = got.map(Result::unwrap);
+            assert_eq!(got.is_some(), e.kept, "{}", e.what);
+            assert_eq!(got.unwrap_or_default(), want, "{}", e.what);
+
+            if !e.dir {
+                let got = recorded(e.acl, mode, false, name_sids);
+                assert_eq!(got, want, "{}", e.what);
+            }
         }
     }
 

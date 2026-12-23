@@ -72,8 +72,14 @@ that either program restores what the other backed up.
     The ACL the mode gives, entry for entry, is not kept: a new file's or
     directory's on ZFS, and that of one whose mode was set, whatever
     `aclmode` and `aclinherit` are, unless entries were added or its
-    directory handed some down. So in a snapshot of BackOtter's a node
-    without `illumos.acl` had that ACL, and a restore gives its file
+    directory handed some down. Nor is one without a `+` in `ls(1)` that
+    says another mode than the file's. illumos makes none, but a file made
+    on Linux, in a dataset received from there, can have one: with
+    `acltype=posix` ZFS builds the ACL there from the mode asked for, and
+    then takes the umask off the mode alone, so a 0644 file has 0666's.
+    Set after the mode, it would open the restored file to everyone. So in
+    a snapshot of BackOtter's a node without `illumos.acl` had one of
+    these, and a restore gives its file
     the trivial ACL of its mode (as `acl_strip(3SEC)` builds it: `owner@`,
     `group@` and `everyone@`, with deny entries where a class has less than
     a later one) wherever the file has another: named or deny entries
@@ -109,8 +115,8 @@ that either program restores what the other backed up.
   - `illumos.xattr_meta`: the owner, group, mode, times and ACL of each of
     a file's extended attributes (attribute files, `runat(1)`), by name:
     `{"note":{"uid":1500,"gid":1501,"mode":416,"mtime":"2001-09-09T01:46:40.123456789Z","atime":"2001-09-09T01:46:40Z","acl":[...]}}`,
-    the times in the form of the node's, `"acl"` only when it isn't the
-    one the mode gives, in `illumos.acl`'s form, SIDs included. An owner
+    the times in the form of the node's, `"acl"` only when it is kept, as
+    `illumos.acl` is, in that form, SIDs included. An owner
     or group that is a SID (an ephemeral uid or gid) has the SID too, in
     `"owner_sid"` and `"group_sid"` after `"gid"`, left out otherwise,
     which older readers ignore; a restore gives the attribute the id the
