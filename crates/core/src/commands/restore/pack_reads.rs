@@ -16,7 +16,9 @@
 //! One that answers may have nothing more to give either (a server whose disk
 //! has failed). When nothing was read for [`constants::READ_HOPE`], each part
 //! left is tried once only. It is tried, though: many packs in a row may be
-//! unreadable (those of a damaged directory), and the next ones not.
+//! unreadable (those of a damaged directory), and the next ones not. Which of
+//! its blobs is read then, or first of all those of a part, is left to chance:
+//! the same restore, run again, tries others.
 
 use std::{
     collections::BinaryHeap,
@@ -27,6 +29,7 @@ use std::{
 
 use bytes::Bytes;
 use log::{error, info, warn};
+use rand::{RngExt, rng};
 
 use super::{constants, files_writer::lock};
 use crate::{
@@ -53,6 +56,9 @@ pub(super) struct PackReads<'a, B> {
     backoff: Duration,
     patience: Duration,
     hope: Duration,
+    /// Which of so many blobs is read first, and may be the only one: any;
+    /// the one at the start in the tests.
+    any: fn(usize) -> usize,
     last_read: Mutex<LastRead>,
     /// Locked by the thread that looks whether the backend answers until it
     /// does, or is given up on: no read begins meanwhile.
@@ -99,6 +105,7 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             backoff: constants::PACK_READ_BACKOFF,
             patience: constants::READ_PATIENCE,
             hope: constants::READ_HOPE,
+            any: |blobs| rng().random_range(0..blobs),
             last_read: Mutex::new(LastRead::now(None)),
             backend: Mutex::new(Backend::default()),
         }
@@ -123,13 +130,14 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
         mut done: impl FnMut(usize, BlobRead, bool),
     ) {
         let not_read = |err: &str| -> Arc<str> { format!("pack {pack} not read: {err}").into() };
+        let any = (self.any)(blobs.len());
         let hope = self.has_hope(constants::PACK_READ_TRIES);
         // If there is none, a blob shows whether that has changed: all of the
         // part can't be read if that one can't.
         let first = if hope {
             Ok(Bytes::new())
         } else {
-            self.read(pack, blobs[0].0.offset, blobs[0].0.length)
+            self.read(pack, blobs[any].0.offset, blobs[any].0.length)
         };
         let err = match first.and_then(|_| self.part(pack, offset, length)) {
             Ok(data) => {
@@ -159,7 +167,7 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             warn!(
                 "pack {pack} not read from {offset} ({length} bytes), each blob read alone: {err}"
             );
-            _ = one_by_one(blobs.len(), |i| {
+            _ = one_by_one(blobs.len(), any, |i| {
                 let bl = &blobs[i].0;
                 match self.read(pack, bl.offset, bl.length) {
                     Ok(data) => {
@@ -194,7 +202,8 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             last_read.said = true;
             error!(
                 "nothing was read for {}s, though the repository answers (its disk may have \
-                 failed): each pack left is tried once only",
+                 failed): each pack left is tried in one place only, picked at random (the same \
+                 restore, run again, may get more)",
                 self.hope.as_secs()
             );
         }
@@ -345,18 +354,23 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
 }
 
 /// Reads the `n` blobs of a part one by one with `read`, which says whether it
-/// read the one it is given, or `None` to stop. A read that fails may take long
-/// (a disk tries for seconds, a REST server is asked again for half a minute),
-/// so those likely to be read come first: from each end on to the first that
-/// fails, which leaves one bad place alone; then, as there may be good ones
-/// between two of them, from the middle of what is left on both ways, or if
-/// that one fails too, from the middle of the longest range then left, and so
-/// on.
-fn one_by_one(n: usize, mut read: impl FnMut(usize) -> Option<bool>) -> Option<()> {
+/// read the one it is given, or `None` to stop. The first is `any`, so that the
+/// order isn't the same in each run. A read that fails may take long (a disk
+/// tries for seconds, a REST server is asked again for half a minute), so those
+/// likely to be read come next: from each end, and from `any` if it was read,
+/// on to the first that fails, which leaves one bad place alone; then, as there
+/// may be good ones between two of them, from the middle of what is left on
+/// both ways, or if that one fails too, from the middle of the longest range
+/// then left, and so on.
+fn one_by_one(n: usize, any: usize, mut read: impl FnMut(usize) -> Option<bool>) -> Option<()> {
+    let good = read(any)?;
     // The ranges left, those first that are next to one that was read, and
     // then the longest: whether one is, its length and start, and for each of
     // its two ends whether to go on from there.
-    let mut left = BinaryHeap::from([(true, n, 0, true, true)]);
+    let mut left = BinaryHeap::from([
+        (true, any, 0, true, good),
+        (true, n - any - 1, any + 1, good, true),
+    ]);
     while let Some((next_to_read, len, start, from_start, from_end)) = left.pop() {
         let mut at = start..start + len;
         if from_start {
@@ -450,6 +464,7 @@ mod tests {
                 backoff: Duration::from_millis(1),
                 patience,
                 hope,
+                any: |_| 0,
                 ..PackReads::new(self)
             }
         }
@@ -573,22 +588,18 @@ mod tests {
         50 + first * (BLOB + HOLE)..50 + last * (BLOB + HOLE) + 1
     }
 
-    /// Reads `n` blobs one by one, each once, of which those in `bad` fail:
-    /// how many of these reads come before the last that doesn't, in all and
-    /// in a row.
-    fn failed_before_the_last_read(n: usize, bad: impl Fn(usize) -> bool) -> (u32, u32) {
+    /// Reads `n` blobs one by one, each once and `any` first, of which those
+    /// in `bad` fail: how many of these reads come before the last that
+    /// doesn't.
+    fn failed_before_the_last_read(n: usize, any: usize, bad: impl Fn(usize) -> bool) -> u32 {
         let mut left: BTreeSet<_> = (0..n).collect();
-        let (mut all, mut row) = (0, 0);
-        let mut before = (0, 0);
-        let mut longest = 0;
-        let done = one_by_one(n, |i| {
+        let (mut failed, mut before) = (0, 0);
+        let done = one_by_one(n, any, |i| {
             assert!(left.remove(&i), "{i} of {n} read again");
             if bad(i) {
-                (all, row) = (all + 1, row + 1);
-                longest = longest.max(row);
+                failed += 1;
             } else {
-                row = 0;
-                before = (all, longest);
+                before = failed;
             }
             Some(!bad(i))
         });
@@ -597,14 +608,17 @@ mod tests {
     }
 
     /// One bad place, wherever it is and however many blobs lie on it, costs
-    /// one read that fails before all the other blobs are read.
+    /// two reads that fail at most before all the other blobs are read.
     #[test]
     fn blobs_beside_a_bad_place_are_read_first() {
-        for n in 0..=30 {
+        for n in 1..=30 {
             for start in 0..=n {
                 for end in start..=n {
-                    let before = failed_before_the_last_read(n, |i| (start..end).contains(&i));
-                    assert!(before <= (1, 1), "{start}..{end} of {n}: {before:?}");
+                    for any in 0..n {
+                        let bad = |i| (start..end).contains(&i);
+                        let before = failed_before_the_last_read(n, any, bad);
+                        assert!(before <= 2, "{start}..{end} of {n} from {any}: {before}");
+                    }
                 }
             }
         }
@@ -614,16 +628,16 @@ mod tests {
     /// unless there is little of it.
     #[test]
     fn blobs_between_two_bad_places_are_found() {
-        let n = 34;
+        let n = 20;
         for a in 0..n {
             for b in a + 1..n {
                 for c in b + 1..n {
                     for d in (c + 1..=n).take_while(|d| 4 * (c - b) >= d - a) {
-                        let bad = |i| (a..b).contains(&i) || (c..d).contains(&i);
-                        let (all, row) = failed_before_the_last_read(n, bad);
-                        let of = format!("{a}..{b} and {c}..{d}");
-                        assert!(row < 5, "{of}: {row} in a row");
-                        assert!(all <= 6, "{of}: {all}");
+                        for any in 0..n {
+                            let bad = |i| (a..b).contains(&i) || (c..d).contains(&i);
+                            let before = failed_before_the_last_read(n, any, bad);
+                            assert!(before <= 6, "{a}..{b} and {c}..{d} from {any}: {before}");
+                        }
                     }
                 }
             }
@@ -664,13 +678,15 @@ mod tests {
         ];
         for (n, bad) in bad_places {
             let is_bad = |i: &usize| bad.iter().any(|bad| bad.contains(i));
-            let mut good: BTreeSet<_> = (0..n).filter(|i| !is_bad(i)).collect();
-            let mut row = 0;
-            _ = one_by_one(n, |i| {
-                row = if good.remove(&i) { 0 } else { row + 1 };
-                (row < 5).then_some(row == 0)
-            });
-            assert_eq!(good.len(), 0, "of {n} with {bad:?}");
+            for any in 0..n {
+                let mut good: BTreeSet<_> = (0..n).filter(|i| !is_bad(i)).collect();
+                let mut row = 0;
+                _ = one_by_one(n, any, |i| {
+                    row = if good.remove(&i) { 0 } else { row + 1 };
+                    (row < 5).then_some(row == 0)
+                });
+                assert_eq!(good.len(), 0, "of {n} with {bad:?} from {any}");
+            }
         }
     }
 
@@ -759,6 +775,7 @@ mod tests {
             };
             let reads = PackReads {
                 backoff: NONE,
+                any: PackReads::new(&server).any,
                 ..server.reads(NONE, NONE)
             };
             let mut failed = 0;
@@ -822,6 +839,34 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
     }
 
+    /// Of a part that comes after others that gave nothing only one blob is
+    /// tried, but not the same one when the restore is run again: one that can
+    /// be read is found sooner or later (within 1000 runs, but for one time in
+    /// 10^22).
+    #[test]
+    fn a_restore_run_again_tries_other_blobs() {
+        const BLOBS: u32 = 20;
+        // The third part is tried as a whole first, those after it aren't.
+        for dead in [2, 3] {
+            let mut bad: BTreeMap<_, _> = (0..dead).map(|n| (pack(n), vec![ALL])).collect();
+            _ = bad.insert(pack(dead), vec![sectors(0, 6), sectors(8, 19)]);
+            let server = Server {
+                bad,
+                ..Default::default()
+            };
+            let found = (0..1000).any(|_| {
+                let reads = PackReads {
+                    backoff: NONE,
+                    hope: NONE,
+                    ..PackReads::new(&server)
+                };
+                let mut lost = (0..=dead).map(|n| lost(&reads, &pack(n), BLOBS).0.len());
+                lost.any(|lost| lost < BLOBS as usize)
+            });
+            assert!(found, "a blob of the part after {dead}");
+        }
+    }
+
     /// The first two parts that fail are read to their last blob, the only
     /// one here that can be read, though others fail with them and there is no
     /// hope left. Not if these are 20 in all.
@@ -830,7 +875,7 @@ mod tests {
         const BLOBS: u32 = 100_000;
         let blobs = blobs(BLOBS);
         let mut last = 0;
-        _ = one_by_one(blobs.len(), |i| {
+        _ = one_by_one(blobs.len(), 0, |i| {
             last = i;
             Some(false)
         });

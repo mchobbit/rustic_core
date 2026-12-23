@@ -812,13 +812,13 @@ that either program restores what the other backed up.
   contents can't be read (`commands/restore/pack_reads.rs`, `PackReads`;
   stock rustic panicked: an `unwrap`). A pack's part, many blobs in one
   read, is read up to 3 times, waiting 1 s and 2 s (once, when three parts
-  in a row have failed), and then its blobs one by one: from both ends on
-  to the first that fails, then from the middle of the longest range left.
-  However many fail, each is read: some on a big bad place can be, and any
-  limit misses some of those. So a pack of which nothing can be read takes
-  a read for each blob, over REST half a minute if the server answers 500.
-  Each of them is written, or its files are reported, before the next one
-  is read: until all were tried can be hours.
+  in a row have failed), and then its blobs one by one: one picked at
+  random, then from both ends on to the first that fails, then from the
+  middle of the longest range left. However many fail, each is read: some
+  on a big bad place can be, and any limit misses some of those. So a pack
+  of which nothing can be read takes a read for each blob, over REST half a
+  minute if the server answers 500. Each of them is written, or its files
+  are reported, before the next one is read: to try them all can take hours.
   After each read that fails the restore looks whether the repository
   answers at all (a byte of what was read last, or the config, that of a
   hot/cold repository's cold part too). While it doesn't, nothing is read:
@@ -827,7 +827,8 @@ that either program restores what the other backed up.
   doesn't answer any more`); the same restore run again reads only what is
   missing. When one that answers gave nothing for 15 minutes, and three
   parts in a row failed (its disk may have failed), each part left is
-  tried with one read, of its first blob, until one can be read again. No
+  tried with one read, of a blob picked at random, until one can be read
+  again: the same restore, run again, tries others and may get more. No
   part is left out: those of a damaged directory come in a row, and the
   ones after them can be read. The first two parts of such a row are read
   on, blob by blob, until 20 in a row have failed. 0.14.0+backotter.10
