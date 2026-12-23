@@ -10,9 +10,12 @@
 
 #![cfg_attr(not(target_os = "illumos"), allow(dead_code))]
 
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, path::Path};
 
 use jiff::Timestamp;
+
+use super::{Unsupported, path_error, unsupported};
+use crate::backend::node::generic_attributes::ILLUMOS_SYSTEM_ATTRIBUTES;
 
 /// The attributes `SUNWattr_rw` holds as booleans, one bit each in the mask
 /// BackOtter keeps.
@@ -228,6 +231,24 @@ pub(super) fn crtime_nvlist(t: Timestamp) -> Vec<u8> {
         "crtime",
         Nv::Uint64Array(vec![sec.cast_unsigned(), nsec.into()]),
     )])
+}
+
+/// The error of a restore that couldn't open the view of the file at `path`
+/// to set its system attributes, from the system's, `err`: an
+/// [`Unsupported`] one where the file system has no view (illumos' UFS:
+/// `ENOENT`, `EINVAL`, `ENOTSUP`) and the file is there. One that is gone
+/// gives `ENOENT` too, and stays an error.
+pub(super) fn open_error(path: &Path, err: &io::Error) -> io::Error {
+    let no_view = unsupported(err)
+        || matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+        );
+    let err = path_error("open SUNWattr_rw", path, err);
+    if no_view && path.symlink_metadata().is_ok() {
+        return Unsupported::error(ILLUMOS_SYSTEM_ATTRIBUTES, 0, err);
+    }
+    err
 }
 
 /// A value to encode in an nvlist.
@@ -562,6 +583,39 @@ mod tests {
         let buf = crtime_nvlist(t);
         assert_eq!(buf[44..60], unhex("ffffffff fffffffe 00000000 3b9ac9ff"));
         assert_eq!(View::parse(&buf).unwrap().crtime(), Some(t));
+    }
+
+    /// QA 65: the system attributes of a file on a file system without the
+    /// view (illumos' UFS) are unsupported metadata, all of one kind: one
+    /// warning, and no error. Before, each file gave a warning and an error.
+    /// A file that is gone, and a view that can't be opened otherwise, still
+    /// do.
+    #[test]
+    #[cfg(unix)]
+    fn a_file_system_without_the_view_is_unsupported() {
+        use crate::backend::osattrs::{NotRoot, restore_error_counts};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (file, gone) = (dir.path().join("f"), dir.path().join("gone"));
+        std::fs::write(&file, b"").unwrap();
+        // The kind the restore warns about once, or none, and whether it
+        // counts.
+        let reported = |path: &Path, errno| {
+            let err = open_error(path, &io::Error::from_raw_os_error(errno));
+            let unsupported = err.get_ref().and_then(|e| e.downcast_ref::<Unsupported>());
+            (
+                unsupported.map(Unsupported::kind),
+                restore_error_counts(&err, NotRoot::Counted, true),
+            )
+        };
+        let once = Some("illumos.system_attributes".to_string());
+        for errno in [libc::ENOENT, libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP] {
+            assert_eq!(reported(&file, errno), (once.clone(), false), "{errno}");
+        }
+        assert_eq!(reported(&gone, libc::ENOENT), (None, true));
+        for errno in [libc::EACCES, libc::EIO, libc::EROFS] {
+            assert_eq!(reported(&file, errno), (None, true), "{errno}");
+        }
     }
 
     /// `BackOtter` (`ForkAudit1` F2): a view cut short is refused (it has lost

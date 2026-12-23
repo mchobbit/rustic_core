@@ -606,16 +606,16 @@ pub(super) fn prepare_dir_for_flags(_path: &Path, _flags: u32) -> io::Result<()>
 ///
 /// * If the view couldn't be opened, read or written.
 /// * An [`Unsupported`] error (a warning once per restore, not counted) if
-///   every boolean refused is one the file system doesn't have; else an
-///   error that names the bits not set or cleared.
+///   the file system has no view ([`illumos_sysattr::open_error`]), or every
+///   boolean refused is one it doesn't have; else an error that names the
+///   bits not set or cleared.
 pub(super) fn restore_file_flags(
     path: &Path,
     typ: &NodeType,
     flags: u32,
     _xattrs: &[ExtendedAttribute],
 ) -> io::Result<()> {
-    let f =
-        sysattr_view(path, typ, true).map_err(|err| path_error("open SUNWattr_rw", path, &err))?;
+    let f = sysattr_view(path, typ, true).map_err(|err| illumos_sysattr::open_error(path, &err))?;
     let buf = read_view(&f, path)?;
     let view = parse_view(&buf, path)?;
     set_flags_best_effort(

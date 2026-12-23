@@ -1218,7 +1218,9 @@ that either program restores what the other backed up.
   `Operation not supported`.
 - Metadata the target file system doesn't support (flags, casefolding, FAT
   attributes, XFS options or a project ID it refuses with `ENOTTY`,
-  `EOPNOTSUPP`/`ENOTSUP` or `EINVAL`)
+  `EOPNOTSUPP`/`ENOTSUP` or `EINVAL`; illumos' system attributes on UFS,
+  where opening the view of a file that is there fails with `ENOENT`,
+  `EINVAL` or `ENOTSUP`, up to 0.14.0+backotter.10 an error for each file)
   gets one warning per kind (attribute and refused flags) per restore,
   naming the first file, and the number of files at the end, as do SIDs
   idmap can't map on illumos (per attribute). Any other
