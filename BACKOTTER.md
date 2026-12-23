@@ -332,10 +332,15 @@ that either program restores what the other backed up.
   only said so at debug level). It does the same for a file another program
   holds a lease on (`F_SETLEASE`: Samba with `kernel oplocks`, the NFS
   server), but tries for up to 5 seconds first: with `O_NONBLOCK` the open
-  only asks for the lease, and the contents' open waits for it. Not for a
+  only asks for the lease, and the contents' open waits for it. Once the
+  waits in vain add up to 15 seconds in a run, it no longer waits: a holder
+  that never answers would cost 5 seconds for each of its files. Not for a
   directory that another file system is mounted on since the lstat (an
-  automount point, which the open mounts). A backup path that is a symlink
-  to a file, which the walk follows, is opened through it.
+  automount point, which the open mounts); a btrfs subvolume, which has an
+  `st_dev` of its own as well, isn't taken for one, except before Linux 5.8,
+  whose `statx` doesn't tell a mount's root. A backup path that is a symlink
+  to a file, which the walk follows, is opened through it; nothing else that
+  a symlink in a file's place leads to is opened.
 - A backup stores the mtime as each file's access time by default, as stock
   rustic does (and stock restic without `--with-atime`); `backup --set-atime
   yes` (or `set-atime = "yes"` in the config), which BackOtter passes, keeps

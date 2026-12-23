@@ -11,6 +11,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -228,12 +229,24 @@ fn open_for_flags(path: &Path, typ: &NodeType, listed: Option<&Metadata>) -> io:
 /// ([`open_past_lease`]).
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 
+/// What is left of the time this process waits for leases in vain, all
+/// together: a holder that never answers (paused, hung) would cost a backup
+/// [`LEASE_WAIT`] for each of its files.
+static LEASE_WAITS_LEFT: Mutex<Duration> = Mutex::new(Duration::from_secs(15));
+
 /// [`open_for_flags`] of a file the backup listed as `m`, waiting at most
 /// `limit` for a lease on it to be given up (`F_SETLEASE`: Samba and the NFS
-/// server hold one for a client that caches the file). With `O_NONBLOCK` the
-/// open asks for the lease and fails (`EWOULDBLOCK`), so it is made again;
-/// without, it could wait for ever, for a FIFO in the file's place by then.
-fn open_past_lease(path: &Path, typ: &NodeType, m: &Metadata, limit: Duration) -> io::Result<File> {
+/// server hold one for a client that caches the file), and no longer than
+/// what is `left` for the waits in vain. With `O_NONBLOCK` the open asks for
+/// the lease and fails (`EWOULDBLOCK`), so it is made again; without, it
+/// could wait for ever, for a FIFO in the file's place by then.
+fn open_past_lease(
+    path: &Path,
+    typ: &NodeType,
+    m: &Metadata,
+    limit: Duration,
+    left: &Mutex<Duration>,
+) -> io::Result<File> {
     let start = Instant::now();
     let mut pause = Duration::from_millis(1);
     loop {
@@ -246,12 +259,16 @@ fn open_past_lease(path: &Path, typ: &NodeType, m: &Metadata, limit: Duration) -
         if !leased {
             return result;
         }
-        if start.elapsed() >= limit {
+        let waited = start.elapsed();
+        let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
+        if waited >= limit.min(*left) {
+            *left = left.saturating_sub(waited);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "another program holds a lease on it",
             ));
         }
+        drop(left);
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(50));
     }
@@ -265,17 +282,48 @@ fn for_the_moment(err: &io::Error) -> bool {
         || matches!(errno(err), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM))
 }
 
+/// Whether `now` is of the file the backup listed as `m`.
+fn listed(now: &Metadata, m: &Metadata) -> bool {
+    (now.file_type(), now.dev(), now.ino()) == (m.file_type(), m.dev(), m.ino())
+}
+
+/// Whether the directory at `path` is the root of a mount, by `statx(2)`. A
+/// btrfs subvolume below one isn't, though it has a device number of its own
+/// as well. `None` where the kernel doesn't say (before Linux 5.8).
+fn mount_root(path: &Path) -> Option<bool> {
+    const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+    let path = super::c_path(path).ok()?;
+    // A struct statx (libc has it for glibc and musl only), 256 bytes: its
+    // second u64 is stx_attributes, and its eighth stx_attributes_mask, the
+    // attributes the kernel knows.
+    let mut st = [0_u64; 32];
+    // SAFETY: path is a C string, and statx writes a struct statx to st.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+            0,
+            st.as_mut_ptr(),
+        )
+    };
+    let root = |attributes: u64| attributes & STATX_ATTR_MOUNT_ROOT != 0;
+    (result == 0 && root(st[7])).then(|| root(st[1]))
+}
+
 /// Whether another file has the name `path` by now than the one the backup
 /// listed as `m`. Not if it is gone, nor for a symlink to the listed file (a
-/// backup path, which the walk follows), nor for a directory on another file
-/// system than the listed one: opening an automount point mounts it there.
+/// backup path, which the walk follows), nor for a directory that is the root
+/// of a mount, on another file system than the listed one: opening an
+/// automount point mounts it there. Where the kernel can't tell a mount's
+/// root, any directory on another file system is taken for one.
 fn replaced(path: &Path, m: &Metadata) -> bool {
-    let listed = |now: &Metadata| {
-        (now.file_type(), now.dev(), now.ino()) == (m.file_type(), m.dev(), m.ino())
+    let mounted = |now: &Metadata| {
+        m.is_dir() && now.is_dir() && now.dev() != m.dev() && mount_root(path).unwrap_or(true)
     };
-    let mounted = |now: &Metadata| m.is_dir() && now.is_dir() && now.dev() != m.dev();
-    std::fs::symlink_metadata(path).is_ok_and(|now| !listed(&now) && !mounted(&now))
-        && !std::fs::metadata(path).is_ok_and(|now| listed(&now))
+    std::fs::symlink_metadata(path).is_ok_and(|now| !listed(&now, m) && !mounted(&now))
+        && !std::fs::metadata(path).is_ok_and(|now| listed(&now, m))
 }
 
 /// Opens the regular file or directory at `path`, with metadata `m` (its
@@ -297,13 +345,17 @@ pub(super) fn open_for_attrs(
     if !matches!(typ, NodeType::File | NodeType::Dir) {
         return Ok(None);
     }
-    let result = open_past_lease(path, typ, m, LEASE_WAIT).or_else(|err| {
-        if !matches!(errno(&err), Some(libc::ELOOP | libc::ENOTDIR)) {
-            return Err(err);
-        }
+    let open = |path: &Path| open_past_lease(path, typ, m, LEASE_WAIT, &LEASE_WAITS_LEFT);
+    let result = open(path).or_else(|err| {
         // A symlink (ENOTDIR where a directory was listed) may lead to the
         // listed file: the walk follows a backup path that is one to a file.
-        open_past_lease(&std::fs::canonicalize(path)?, typ, m, LEASE_WAIT)
+        // Nothing else it leads to is opened: that may be a FIFO or a device.
+        let link = matches!(errno(&err), Some(libc::ELOOP | libc::ENOTDIR));
+        if link && std::fs::metadata(path).is_ok_and(|now| listed(&now, m)) {
+            open(&std::fs::canonicalize(path)?)
+        } else {
+            Err(err)
+        }
     });
     match result {
         Ok(f) => Ok(Some(f)),
@@ -3323,7 +3375,9 @@ mod tests {
         let path = dir.path().join("f");
         holed_file(&path);
         let m = std::fs::symlink_metadata(&path).unwrap();
-        let open = |limit| open_past_lease(&path, &NodeType::File, &m, limit);
+        let all = Duration::from_secs(60);
+        let left = Mutex::new(all);
+        let open = |limit| open_past_lease(&path, &NodeType::File, &m, limit, &left);
         _ = open(Duration::ZERO).unwrap();
         let Some(_lease) = lease(&path) else { return };
         let limit = Duration::from_millis(100);
@@ -3332,6 +3386,74 @@ mod tests {
         assert!(start.elapsed() >= limit);
         assert_eq!(err.to_string(), "another program holds a lease on it");
         assert!(for_the_moment(&err));
+        assert!(
+            *left.lock().unwrap() + limit <= all,
+            "not counted: {left:?}"
+        );
+    }
+
+    /// BackOtter: a holder that never answers doesn't keep the backup waiting
+    /// for each of its files in turn: the waits in vain have a limit
+    /// together, and past it none is waited for.
+    #[test]
+    fn open_past_lease_waits_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = Duration::from_secs(10);
+        let left = Mutex::new(Duration::from_millis(300));
+        let start = Instant::now();
+        for name in ["a", "b", "c"] {
+            let path = dir.path().join(name);
+            holed_file(&path);
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            let Some(_lease) = lease(&path) else { return };
+            let err = open_past_lease(&path, &NodeType::File, &m, limit, &left).unwrap_err();
+            assert_eq!(err.to_string(), "another program holds a lease on it");
+        }
+        assert!(start.elapsed() < limit, "waited {:?}", start.elapsed());
+        assert_eq!(*left.lock().unwrap(), Duration::ZERO);
+    }
+
+    /// BackOtter: the wait for a lease that is given up doesn't count toward
+    /// the limit of those in vain, however many there are.
+    #[test]
+    fn open_past_lease_counts_waits_in_vain_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        holed_file(&path);
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        let Some(lease) = lease(&path) else { return };
+        let limit = Duration::from_secs(60);
+        let left = Mutex::new(limit);
+        let result = std::thread::scope(|s| {
+            _ = s.spawn(|| give_up_when_asked(&lease));
+            open_past_lease(&path, &NodeType::File, &m, limit, &left)
+        });
+        _ = result.unwrap();
+        assert_eq!(*left.lock().unwrap(), limit);
+    }
+
+    /// BackOtter: a lease that isn't given up keeps the file's flags, project
+    /// ID and holes from being read, which nothing else says: the contents'
+    /// open waits for it. So it is warned about, and counted.
+    #[test]
+    fn fill_says_a_lease_was_kept() {
+        use crate::commands::restore::test_log;
+
+        test_log::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        holed_file(&path);
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        let Some(_lease) = lease(&path) else { return };
+        let (node, incomplete) = filled_as_listed(&path, &NodeType::File, &m);
+        assert!(node.meta.generic_attributes.is_empty(), "{node:?}");
+        assert!(incomplete, "nothing said");
+        let said = test_log::lines(&format!("attributes of {}: ", path.display()));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].1.ends_with("another program holds a lease on it"),
+            "{said:?}"
+        );
     }
 
     /// BackOtter: a FIFO put in the file's place while the backup waits for
@@ -3400,6 +3522,48 @@ mod tests {
                 "{said:?}"
             );
         }
+    }
+
+    /// BackOtter: a directory with another device number than the listed one
+    /// has replaced it too, as a btrfs subvolume with a number of its own
+    /// does, unless it is the root of a mount.
+    #[test]
+    fn fill_says_a_subvolume_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = std::fs::symlink_metadata(dir.path()).unwrap();
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        let mut numbers = release.split('.').map(|n| n.parse().unwrap_or(0));
+        if (numbers.next(), numbers.next()) < (Some(5), Some(8)) {
+            eprintln!("skipped: Linux {release}");
+            return;
+        }
+        let (mount, other) = (Path::new("/proc"), Path::new("/proc/sys/kernel"));
+        assert_eq!(mount_root(mount), Some(true));
+        assert_eq!(mount_root(other), Some(false));
+        let said = |path: &Path| filled_as_listed(path, &NodeType::Dir, &m).1;
+        assert!(!said(mount));
+        assert!(said(other), "nothing said");
+    }
+
+    /// BackOtter: what a symlink in the listed file's place leads to isn't
+    /// opened, unless it is the listed file: it could be a FIFO or a device.
+    #[test]
+    fn fill_opens_no_other_file_by_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, other) = (dir.path().join("f"), dir.path().join("other"));
+        holed_file(&path);
+        holed_file(&other);
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        let Some(lease) = lease(&other) else { return };
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("other", &path).unwrap();
+        assert!(
+            filled_as_listed(&path, &NodeType::File, &m).1,
+            "nothing said"
+        );
+        // An open would have asked for it.
+        let kept = fcntl(&lease, libc::F_GETLEASE, 0).unwrap();
+        assert_eq!(kept, libc::F_WRLCK, "opened");
     }
 
     /// BackOtter: a backup path that is a symlink to a file is followed by the
@@ -3500,15 +3664,17 @@ mod tests {
     /// error, which is warned about and counted; not those it hasn't got.
     #[test]
     fn file_flags_not_read_are_an_error() {
+        use nix::{
+            fcntl::{OFlag, open},
+            sys::stat::Mode,
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let m = std::fs::symlink_metadata(dir.path()).unwrap();
         let flags = |f: &File| file_flags(dir.path(), &NodeType::Dir, &m, Some(f));
-        // No ioctl goes through an O_PATH descriptor (EBADF).
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH)
-            .open(dir.path())
-            .unwrap();
+        // No ioctl goes through an O_PATH descriptor (EBADF). OpenOptions
+        // would leave O_PATH out on musl, whose O_ACCMODE has it.
+        let f = File::from(open(dir.path(), OFlag::O_PATH, Mode::empty()).unwrap());
         let err = flags(&f).unwrap_err();
         assert_eq!(errno(&err), Some(libc::EBADF), "{err}");
         // procfs has no flags (ENOTTY).
