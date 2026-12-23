@@ -48,6 +48,9 @@ mod integration {
     mod prune;
     mod repair_snapshots;
     mod restore;
+    // BackOtter: a restore over REST from packs that can't be read whole.
+    #[cfg(not(windows))]
+    mod restore_rest;
     mod rewrite;
     mod snapshots;
     mod vfs;

@@ -153,6 +153,8 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// # Errors
     ///
     /// * If the file could not be read.
+    /// * BackOtter: If the file ends before the part does: what there is of it
+    ///   isn't given.
     fn read_partial(
         &self,
         tpe: FileType,

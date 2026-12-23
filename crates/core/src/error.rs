@@ -361,6 +361,13 @@ impl RusticError {
         self.is_code("C002")
     }
 
+    /// BackOtter: checks if what failed would only fail again
+    /// ([`Status::Permanent`])
+    #[must_use]
+    pub fn is_permanent(&self) -> bool {
+        self.status == Some(Status::Permanent)
+    }
+
     /// Creates a new error from a given error.
     pub fn from<T: std::error::Error + Display + Send + Sync + 'static>(
         kind: ErrorKind,

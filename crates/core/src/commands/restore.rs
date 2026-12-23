@@ -31,7 +31,7 @@ use crate::{
     },
     blob::{BlobLocation, BlobLocations, DataId},
     crypto::hasher,
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorKind, RusticError, RusticResult, Status},
     repofile::{SnapshotFile, packfile::PackId},
     repository::{IndexedFull, IndexedTree, Open, Repository},
 };
@@ -1297,7 +1297,10 @@ impl PackInfo {
 /// BackOtter: `length` bytes of the pack `pack_id` at `offset`, read up to
 /// [`constants::PACK_READ_TRIES`] times, with a growing wait between, for a
 /// backend error that outlasts the backend's own retries (a network error, a
-/// disk that hasn't spun up). The last error if no read succeeds.
+/// disk that hasn't spun up). The last error if no read succeeds. A pack cut
+/// short is read once, as it won't get longer; an answer with fewer bytes
+/// than asked for is an error, whatever the backend, as the pack's blobs are
+/// taken from it by their offsets.
 ///
 /// `unread` counts the packs given up on since the last pack read: once
 /// [`constants::PACK_READ_TRIES`] are, the backend is taken for gone and
@@ -1319,12 +1322,13 @@ fn read_pack_part(
     let mut wait = constants::PACK_READ_BACKOFF;
     let mut tried = 1;
     loop {
-        match be.read_partial(FileType::Pack, pack_id, false, offset, length) {
+        let read = be.read_partial(FileType::Pack, pack_id, false, offset, length);
+        match read.and_then(|data| all_of(data, length)) {
             Ok(data) => {
                 unread.store(0, AtomicOrdering::Relaxed);
                 return Ok(data);
             }
-            Err(err) if tried >= tries => {
+            Err(err) if tried >= tries || err.is_permanent() => {
                 _ = unread.fetch_add(1, AtomicOrdering::Relaxed);
                 return Err(err);
             }
@@ -1339,6 +1343,21 @@ fn read_pack_part(
             }
         }
     }
+}
+
+/// BackOtter: `data`, a backend's answer to a read of `length` bytes, if it
+/// has them all.
+fn all_of(data: bytes::Bytes, length: u32) -> RusticResult<bytes::Bytes> {
+    if data.len() < length as usize {
+        return Err(RusticError::new(
+            ErrorKind::Backend,
+            "The backend gave {got} bytes, not the {length} asked for.",
+        )
+        .attach_context("got", data.len().to_string())
+        .attach_context("length", length.to_string())
+        .attach_status(Status::Permanent));
+    }
+    Ok(data)
 }
 
 /// [`restore_contents`] restores all files contents as described by `file_infos`
@@ -1951,6 +1970,21 @@ mod tests {
             unread.load(AtomicOrdering::Relaxed),
             constants::PACK_READ_TRIES + 2
         );
+    }
+
+    /// BackOtter: a part answered with fewer bytes than it has isn't read:
+    /// its blobs would be taken from past its end. It isn't read again.
+    #[test]
+    fn pack_part_answered_short_is_not_read() {
+        let mut be = crate::backend::MockBackend::new();
+        _ = be
+            .expect_read_partial()
+            .times(1)
+            .returning(|_, _, _, _, _| Ok(bytes::Bytes::from_static(b"four")));
+        let unread = AtomicU32::new(0);
+        let err = read_pack_part(&be, &PackId::default(), 0, 5, &unread).unwrap_err();
+        assert!(err.to_string().contains("4 bytes, not the 5"), "{err}");
+        assert_eq!(unread.load(AtomicOrdering::Relaxed), 1);
     }
 
     #[test]

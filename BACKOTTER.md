@@ -788,6 +788,20 @@ that either program restores what the other backed up.
   (0.14.0+backotter.2; before, the metadata pass gave it the node's times;
   stock rustic's panic came before that pass, so its second run repaired
   the file).
+- A part of a file that the file doesn't have (a pack cut short: a bad
+  disk, a truncated upload) is an error from every backend, not what there
+  is of it. A REST server answers a range that ends past the end of the
+  file with the bytes it has (206, RFC 9110 14.1.2), which stock rustic
+  takes for the whole part (restic doesn't): `restore` and `check
+  --read-data` took blobs from past the end of them and panicked, `restore`
+  before any metadata was set, and again at each run. The REST backend, and
+  rclone's through it, checks the length of the answer, the cache that of a
+  tree pack it reads, and `restore` that of each part of a pack; OpenDAL's
+  and the local backend did already. The error is permanent
+  (`RusticError::is_permanent`; OpenDAL's isn't marked so), and the read
+  isn't made again: the file won't get longer. `restore` then reads the
+  part's blobs one by one, and reports only the files whose contents are
+  past the cut (`restore PATH: contents not restored: ...`).
 - An owner, a mode or times that can't be set are warned of as in stock
   rustic, to the letter (`restore PATH: setting UID/GID failed.`,
   `setting User/Group failed.`, `chmod failed.`, `setting file times

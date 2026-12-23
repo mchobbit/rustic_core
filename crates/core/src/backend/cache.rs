@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use crate::{
     backend::{BytesList, FileType, ReadBackend, WriteBackend},
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorKind, RusticError, RusticResult, Status},
     id::Id,
     repofile::configfile::RepositoryId,
 };
@@ -183,7 +183,20 @@ impl ReadBackend for CachedBackend {
                             err.display_log()
                         );
                     }
-                    Ok(Bytes::copy_from_slice(&data.slice(range)))
+                    // BackOtter: a file cut short may not have the part: an
+                    // error, as from the other backends, not a panic.
+                    data.get(range).map(Bytes::copy_from_slice).ok_or_else(|| {
+                        RusticError::new(
+                            ErrorKind::Backend,
+                            "The {tpe} file `{id}` has {got} bytes, too few for the {length} asked for at {offset}.",
+                        )
+                        .attach_context("tpe", tpe.to_string())
+                        .attach_context("id", id.to_string())
+                        .attach_context("got", data.len().to_string())
+                        .attach_context("length", length.to_string())
+                        .attach_context("offset", offset.to_string())
+                        .attach_status(Status::Permanent)
+                    })
                 }
                 error => error,
             }
@@ -656,5 +669,35 @@ impl Cache {
         })?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MockBackend;
+
+    /// BackOtter: a part that ends past the end of the pack (a tree pack cut
+    /// short) is an error, as from any other backend, not a panic: when the
+    /// pack is read for the cache, and when it is there.
+    #[test]
+    fn a_part_the_pack_does_not_have_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(RepositoryId::default(), Some(dir.path().into())).unwrap();
+        let pack: Bytes = (0..1000_u32).map(|i| i.to_le_bytes()[0]).collect();
+        let mut be = MockBackend::new();
+        let full = pack.clone();
+        _ = be
+            .expect_read_full()
+            .returning(move |_, _| Ok(full.clone()));
+        let be = CachedBackend::new_cache(Arc::new(be), cache);
+        let read =
+            |offset, length| be.read_partial(FileType::Pack, &Id::default(), true, offset, length);
+        for _ in 0..2 {
+            assert!(read(200, 1300).is_err());
+            assert!(read(1500, 1).is_err());
+        }
+        assert_eq!(read(200, 800).unwrap(), pack[200..]);
+        assert_eq!(read(200, 500).unwrap(), pack[200..700]);
     }
 }
