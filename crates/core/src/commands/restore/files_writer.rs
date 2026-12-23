@@ -12,11 +12,20 @@
 //! file while it has users, and the idle ones in a bounded cache
 //! (`internal/restorer/fileswriter.go`); so does this, and it closes a
 //! file's handle once its last write is done.
+//!
+//! What was written may still fail when a handle is closed: NFS sends it to
+//! the server then at the latest, and only then says that the server has no
+//! room, or the user no quota, for it. A [`File`] that is dropped ignores
+//! that, and the file came out in its full size, all zeros, as if restored.
+//! So each handle is closed by [`FilesWriter::close`], which reports the
+//! file. Nothing is synced for it, which would slow down a restore of many
+//! small files.
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fmt::Display,
     fs::File,
+    io,
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -62,6 +71,8 @@ pub(super) struct FilesWriter<'a> {
     /// its bucket's `busy`, never both.
     idle: Mutex<VecDeque<(usize, Arc<File>)>>,
     max_idle: usize,
+    /// [`close_file`]; another in the tests.
+    close_file: fn(File) -> io::Result<()>,
     /// The files that couldn't be written, each reported once.
     failed: Mutex<BTreeSet<usize>>,
     /// The files sized, each at its first write.
@@ -92,6 +103,15 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Closes `file`, and gives the error of that (on Windows, none).
+fn close_file(file: File) -> io::Result<()> {
+    #[cfg(windows)]
+    drop(file);
+    #[cfg(not(windows))]
+    nix::unistd::close(file)?;
+    Ok(())
+}
+
 impl<'a> FilesWriter<'a> {
     /// The files `filenames` of `dest`, with their `sizes`, whether each is
     /// restored `sparse`, and the `writes` each gets: as many as the
@@ -120,6 +140,7 @@ impl<'a> FilesWriter<'a> {
             buckets: buckets.into_iter().map(Mutex::new).collect(),
             idle: Mutex::new(VecDeque::new()),
             max_idle,
+            close_file,
             failed: Mutex::new(BTreeSet::new()),
             sized: AtomicUsize::new(0),
             reopened: AtomicUsize::new(0),
@@ -264,21 +285,36 @@ impl<'a> FilesWriter<'a> {
         // here; with none left, no other has its handle.
         let close = match unused {
             Some(file) if left > 0 => self.park(file_idx, file),
-            Some(file) => Some(file),
-            None if left == 0 => self.take_idle(file_idx),
+            Some(file) => Some((file_idx, file)),
+            None if left == 0 => self.take_idle(file_idx).map(|file| (file_idx, file)),
             None => None,
         };
         drop(bucket);
-        drop(close);
+        if let Some((file_idx, file)) = close {
+            self.close(file_idx, file);
+        }
+    }
+
+    /// Closes the handle `file` of the file `file_idx`, which has no other
+    /// user, and reports the file ([`Self::fail`]) if that fails: what was
+    /// written to it isn't all there.
+    fn close(&self, file_idx: usize, file: Arc<File>) {
+        match Arc::into_inner(file).map_or(Ok(()), self.close_file) {
+            Ok(()) => {}
+            // The descriptor is gone all the same: closing it again might
+            // close another file's.
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => self.fail(file_idx, &format!("closing the file failed: {err}")),
+        }
     }
 
     /// Keeps the handle `file` of the file `file_idx` idle, and gives back
-    /// the least recently used one if there are too many.
-    fn park(&self, file_idx: usize, file: Arc<File>) -> Option<Arc<File>> {
+    /// the least recently used one, with its file, if there are too many.
+    fn park(&self, file_idx: usize, file: Arc<File>) -> Option<(usize, Arc<File>)> {
         let mut idle = lock(&self.idle);
         idle.push_back((file_idx, file));
         if idle.len() > self.max_idle {
-            idle.pop_front().map(|(_, file)| file)
+            idle.pop_front()
         } else {
             None
         }
@@ -311,6 +347,10 @@ impl<'a> FilesWriter<'a> {
             self.sized.load(Ordering::Relaxed),
             self.reopened.load(Ordering::Relaxed)
         );
+        let idle = std::mem::take(&mut *lock(&self.idle));
+        for (file_idx, file) in idle {
+            self.close(file_idx, file);
+        }
         self.failed
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
@@ -325,7 +365,7 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use super::*;
+    use super::{super::test_log, *};
     use crate::backend::local_destination::is_zero;
 
     /// A blob: the file, where, what, and whether it is all zeros.
@@ -520,6 +560,87 @@ mod tests {
         for i in [0, 1, 3] {
             assert_eq!(fs::read(dir.path().join(&names[i])).unwrap(), contents[i]);
         }
+    }
+
+    /// The sizes of the files whose handles [`close_full`] fails to close:
+    /// for want of room, and as a signal came.
+    const NO_ROOM: usize = 50_001;
+    const INTERRUPTED: usize = 50_002;
+
+    /// Closes `file` as NFS does on a server with no room for a file of
+    /// [`NO_ROOM`] bytes.
+    fn close_full(file: File) -> io::Result<()> {
+        let size = file.metadata()?.len();
+        close_file(file)?;
+        match usize::try_from(size).unwrap() {
+            NO_ROOM => Err(io::ErrorKind::StorageFull.into()),
+            INTERRUPTED => Err(io::ErrorKind::Interrupted.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// A file that the server turns out to have no room for when a handle of
+    /// it is closed is reported, whichever of them that is: the last, one
+    /// evicted for another file's, or one never written to again. Nothing
+    /// more is written to it, and the others are written.
+    #[test]
+    fn file_that_fails_when_closed_is_reported() {
+        const FULL: usize = 1;
+        test_log::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dest(dir.path());
+        let sizes = [30_000, NO_ROOM, INTERRUPTED, 40_000];
+        let contents: Vec<_> = (0..)
+            .zip(sizes)
+            .map(|(i, size)| noise(i + 1, size))
+            .collect();
+        let mut names = names(sizes.len());
+        names[FULL] = PathBuf::from("d1/no-room-when-closed");
+        let sizes = sizes.map(|size| size as u64);
+        let sparse = [false; 4];
+        let blobs = blobs(&contents, 10_000);
+        let line = "restore d1/no-room-when-closed: contents not restored: \
+                    closing the file failed: no storage space";
+        let logged = || test_log::lines(line).len();
+        let writer = |max_idle| {
+            let count = writes(names.len(), &blobs);
+            FilesWriter {
+                close_file: close_full,
+                ..FilesWriter::new(&dest, &names, &sparse, &sizes, count, max_idle)
+            }
+        };
+
+        // Its only handle, at its last write.
+        let all = writer(max_idle(8));
+        write_all(&all, &blobs, 8);
+        assert_eq!(all.reopened.load(Ordering::Relaxed), 0);
+        assert_eq!(all.finish(), BTreeSet::from([FULL]));
+        assert_eq!(logged(), 1);
+
+        // One evicted when another file's is kept, with writes to come.
+        let evicted = writer(1);
+        let (of_it, others): (Vec<_>, Vec<_>) =
+            blobs.iter().cloned().partition(|blob| blob.0 == FULL);
+        write_all(&evicted, &of_it[..1], 1);
+        assert!(!evicted.is_failed(FULL));
+        write_all(&evicted, &others[..1], 1);
+        assert!(evicted.is_failed(FULL));
+        write_all(&evicted, &of_it[1..], 1);
+        assert_eq!(evicted.reopened.load(Ordering::Relaxed), 0);
+        write_all(&evicted, &others[1..], 1);
+        assert_eq!(evicted.open(), 0, "handles left open");
+        assert_eq!(evicted.finish(), BTreeSet::from([FULL]));
+        assert_eq!(logged(), 2);
+        for i in [0, 2, 3] {
+            assert_eq!(fs::read(dir.path().join(&names[i])).unwrap(), contents[i]);
+        }
+
+        // One left at the end, as a write that was counted never came.
+        let left = writer(1);
+        write_all(&left, &of_it[..1], 1);
+        assert_eq!(left.open(), 1);
+        assert_eq!(left.finish(), BTreeSet::from([FULL]));
+        assert_eq!(logged(), 3);
     }
 
     /// Stress: many files, sparse and full, written at once and in any order

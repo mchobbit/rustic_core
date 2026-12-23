@@ -774,20 +774,21 @@ that either program restores what the other backed up.
   is an error for each file that was to get them, and the restore goes
   on (stock rustic panicked: `unwrap`).
 - A file whose contents can't be written (one the restore can't open for
-  writing) is reported once (`restore PATH: contents not restored: ...`)
-  and left as it is; the restore goes on with every other file and all the
-  metadata, then fails (`The contents of N files could not be restored`,
-  exit 1), as BackOtter's restic exits 1 for it. Stock rustic panicked at
-  the first (an `unwrap` of the open), aborting the restore and leaving
-  every file still pending stale. Such a file, and each other name of it
-  (a hard link), gets its metadata but for its times (the birth time too,
-  which FreeBSD and NetBSD set as an mtime): a restore trusts a size and
-  an mtime that match (unless `--verify-existing`), so with the snapshot's
-  mtime the next restore left the wrong contents and exited 0, a file
-  sized in full before a write failed on a full target as well
-  (0.14.0+backotter.2; before, the metadata pass gave it the node's times;
-  stock rustic's panic came before that pass, so its second run repaired
-  the file).
+  writing, say, or that fails when it is closed, as on a full NFS server:
+  `FilesWriter` below) is reported once (`restore PATH: contents not
+  restored: ...`) and left as it is; the restore goes on with every other
+  file and all the metadata, then fails (`The contents of N files could
+  not be restored`, exit 1), as BackOtter's restic exits 1 for it. Stock
+  rustic panicked at the first (an `unwrap` of the open), aborting the
+  restore and leaving every file still pending stale. Such a file, and
+  each other name of it (a hard link), gets its metadata but for its times
+  (the birth time too, which FreeBSD and NetBSD set as an mtime): a
+  restore trusts a size and an mtime that match (unless
+  `--verify-existing`), so with the snapshot's mtime the next restore left
+  the wrong contents and exited 0, a file sized in full before a write
+  failed on a full target as well (0.14.0+backotter.2; before, the
+  metadata pass gave it the node's times; stock rustic's panic came before
+  that pass, so its second run repaired the file).
 - A part of a file that the file doesn't have (a pack cut short: a bad
   disk, a truncated upload) is an error from every backend, not what there
   is of it. A REST server answers a range that ends past the end of the
@@ -1643,6 +1644,13 @@ that either program restores what the other backed up.
   Eight copies of it written in restic's blob ranges, with a sync every
   3-20 ms: per blob, 43 of 320 files past their size and up to 8 extents;
   through one handle, none, and at most 2.
+  A handle that fails when it is closed fails its file (`closing the file
+  failed: No space left on device ...`; `FilesWriter::close`, but for
+  `EINTR`): NFS sends what was written to the server then at the latest,
+  and only then says that the server has no room, or the user no quota, for
+  it. The drop of a `File` ignores that, so such a file came out in its
+  full size, all zeros, with the snapshot's times and exit 0, and the next
+  restore took it for restored. Nothing is synced (`fsync`) for it.
 - `restore --exact` (`RestoreOptions::exact`) and rustic's `--clone-from`
   (its BACKOTTER.md; `Repository::clone_sources` and
   `commands/restore/exact.rs` here), for bko-holt load's shared btrfs
