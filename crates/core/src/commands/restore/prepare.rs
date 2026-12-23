@@ -226,14 +226,17 @@ impl LinkGroup {
 #[derive(Debug)]
 pub(super) struct FirstName {
     /// The name, in the snapshot.
-    pub(super) path: PathBuf,
+    pub(super) path: Box<Path>,
     /// Its contents ([`content_hash`]).
     content: u64,
+    /// Its size and mtime ([`unwritten`]).
+    unwritten: u64,
     /// When its inode last changed, and was made, where recorded.
     changed: Option<NonZeroI64>,
     born: Option<NonZeroI64>,
-    /// How many names the walk has seen with the numbers, from this one on,
-    /// and the most links one of them had.
+    /// How many names the walk has seen with the numbers, from this one on
+    /// (an entry the destination has under two of them once), and the most
+    /// links one of them had.
     names: u32,
     links: u32,
 }
@@ -242,8 +245,9 @@ impl FirstName {
     /// The name `path` in the snapshot, whose node is `node`.
     pub(super) fn new(path: &Path, node: &Node) -> Self {
         Self {
-            path: path.to_path_buf(),
+            path: path.into(),
             content: content_hash(node),
+            unwritten: unwritten(node, blobs(node) > 1),
             changed: nanos(node.meta.ctime).and_then(NonZeroI64::new),
             born: born(node),
             names: 1,
@@ -261,6 +265,9 @@ impl FirstName {
     /// * they have another change time, which no write while the backup ran
     ///   (since `start`, if known) explains: one after the first name was
     ///   read would have given `node` its time, as change time and mtime.
+    ///   With the first name's size and mtime, nothing wrote to it: its
+    ///   blobs are cut otherwise (`--set-chunk-size` between two backups)
+    ///   and its mode or links changed since, unless each is one blob.
     ///
     /// In doubt they are one file's, as in stock rustic: written to between
     /// the reads of its names (a live log), or its blobs cut otherwise. So
@@ -279,8 +286,16 @@ impl FirstName {
         let start = nanos(start).unwrap_or(i64::MIN);
         let written = nanos(node.meta.mtime).unwrap_or(later);
         let before = |t: i64, read: i64| t < read.saturating_sub(60_000_000_000);
+        let cut_otherwise = self.unwritten == unwritten(node, true)
+            || (blobs(node) > 1 && self.unwritten == unwritten(node, false));
         (later != first && before(later, start))
-            || (later > first && before(written, first.max(start)))
+            || (later > first && before(written, first.max(start)) && !cut_otherwise)
+    }
+
+    /// The numbers are one file's, whatever its names say: two of them,
+    /// read with different contents, are one entry of the destination.
+    const fn take_for_one(&mut self) {
+        (self.changed, self.born, self.links) = (None, None, u32::MAX);
     }
 }
 
@@ -298,6 +313,24 @@ fn born(node: &Node) -> Option<NonZeroI64> {
 /// How many links the file `node` had.
 fn links(node: &Node) -> u32 {
     u32::try_from(node.meta.links).unwrap_or(u32::MAX)
+}
+
+/// How many blobs the contents of the file `node` are.
+fn blobs(node: &Node) -> usize {
+    node.content.as_ref().map_or(0, Vec::len)
+}
+
+/// What the file `node` keeps while nothing writes to it, its size and
+/// mtime, hashed with whether its contents are several blobs (`cut`).
+fn unwritten(node: &Node, cut: bool) -> u64 {
+    hash_of((node.meta.size, node.meta.mtime, cut))
+}
+
+/// A hash of `what`.
+fn hash_of(what: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The contents of the file `node`: a hash of its list of blobs, never 0,
@@ -339,14 +372,50 @@ pub(super) fn linked_file(
 struct WaitingName {
     /// Its file, should it be another than the first with its numbers.
     key: HardlinkKey,
-    /// The name, in the snapshot.
-    path: PathBuf,
     /// Its node.
     node: Node,
     /// The name, in the destination.
     target: PathBuf,
     /// Whether it is there.
     exists: bool,
+}
+
+/// BackOtter: the directories the walk has found names of hard-linked files
+/// in, to know one that the destination has under two paths, as a bind mount
+/// does: each entry in it is there twice, and was read twice by a backup of
+/// such a tree.
+#[derive(Debug, Default)]
+struct LinkDirs {
+    /// The path in the snapshot each was first found at, by [`dir_there`]'s
+    /// hash.
+    paths: BTreeMap<u64, Box<Path>>,
+    /// The last one asked for, by its path, and its first one if that is
+    /// another.
+    last: Option<(PathBuf, Option<PathBuf>)>,
+    /// The names found, each hashed as one in its directory's first path.
+    names: BTreeSet<u64>,
+}
+
+/// BackOtter: the directory `dir` of the destination, or with `--dry-run`,
+/// where it may not be there yet, the nearest one above it that is; and a
+/// hash of what tells `dir` from any other: that one's device and inode, and
+/// the path from there.
+fn dir_there(dir: &Path) -> Option<(&Path, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        dir.ancestors().find_map(|there| {
+            let m = std::fs::symlink_metadata(walkdir::short_path(there)).ok()?;
+            let below = dir.strip_prefix(there).ok()?;
+            m.is_dir()
+                .then(|| (there, hash_of((m.dev(), m.ino(), below))))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        _ = dir;
+        None
+    }
 }
 
 /// BackOtter: the files with other names, by device and inode, a name of
@@ -778,8 +847,12 @@ pub(super) struct Prepare<'a> {
     /// The destination's canonical path, where an entry may be an alias.
     canonical_dest: Option<PathBuf>,
     aliases: Aliases,
-    /// The names of hard-linked files left until the walk has seen them all.
-    waiting: Vec<WaitingName>,
+    /// The names of hard-linked files left until the walk has seen them all,
+    /// by their paths in the snapshot.
+    waiting: BTreeMap<PathBuf, Box<WaitingName>>,
+    /// The directories such names are in, unless the destination was empty,
+    /// with no mount point in it.
+    link_dirs: Option<LinkDirs>,
     /// Under `--exact`, the hard-linked files whose first name is a file
     /// with other names, decided once the walk has seen all their names
     /// ([`LinkGroup`]), by what those have in common ([`HardlinkKey`]).
@@ -807,8 +880,8 @@ impl<'a> Prepare<'a> {
         }
         let how = super::compared(opts);
         let root = osattrs::is_root();
-        let may_alias =
-            !dry_run && std::fs::read_dir(dest_path).is_ok_and(|mut d| d.next().is_some());
+        let held = std::fs::read_dir(dest_path).is_ok_and(|mut d| d.next().is_some());
+        let may_alias = !dry_run && held;
         let canonical_dest = may_alias.then(|| dest_path.canonicalize().ok()).flatten();
         Self {
             opts,
@@ -825,7 +898,8 @@ impl<'a> Prepare<'a> {
             may_alias,
             canonical_dest,
             aliases: Aliases::default(),
-            waiting: Vec::new(),
+            waiting: BTreeMap::new(),
+            link_dirs: held.then(LinkDirs::default),
             groups: Vec::new(),
             group_of: BTreeMap::new(),
             in_the_way: Vec::new(),
@@ -1048,10 +1122,47 @@ impl<'a> Prepare<'a> {
         }
     }
 
+    /// The name under which the walk has come before to the entry of the
+    /// destination that the name `path` of a hard-linked file is, if it has:
+    /// the one in the first path of its directory ([`LinkDirs`]). Asked for
+    /// each such name, in the walk's order.
+    pub(super) fn name_before(&mut self, path: &Path) -> Option<PathBuf> {
+        let dest = self.dest;
+        let LinkDirs { paths, last, names } = self.link_dirs.as_mut()?;
+        let (dir, name) = (path.parent()?, path.file_name()?);
+        if last.as_ref().is_none_or(|(last, _)| last != dir) {
+            let target = dest.path(dir).ok()?;
+            let before = dir_there(&target).and_then(|(there, hash)| match paths.entry(hash) {
+                Entry::Vacant(entry) => {
+                    _ = entry.insert(dir.into());
+                    None
+                }
+                Entry::Occupied(entry) => {
+                    let first = &**entry.get();
+                    let one = first != dir
+                        && dest.path(first).is_ok_and(|first| {
+                            dir_there(&first).is_some_and(|(first, _)| exact::one_dir(first, there))
+                        });
+                    one.then(|| first.to_path_buf())
+                }
+            });
+            *last = Some((dir.to_path_buf(), before));
+        }
+        let before = last.as_ref()?.1.as_ref().map(|first| first.join(name));
+        let new = names.insert(hash_of(before.as_deref().unwrap_or(path)));
+        before.filter(|_| !new)
+    }
+
     /// The walk is at the name `path` of the hard-linked file `node`, which
     /// isn't the first with its numbers (`entry`), or whose contents weren't
     /// backed up; it is there or not (`exists`), at `target`. It is a later
     /// name of that first one's file, or left waiting ([`WaitingName`]).
+    ///
+    /// An entry the walk has come to before, as the name `before`
+    /// ([`Self::name_before`]) or as the first one ([`Self::one_entry`]),
+    /// counts once. It is one file under both names: where they were read
+    /// with different contents, which would both go into it, the numbers
+    /// are one file's, as in stock rustic.
     pub(super) fn later_name(
         &mut self,
         entry: Entry<'_, HardlinkKey, FirstName>,
@@ -1059,28 +1170,51 @@ impl<'a> Prepare<'a> {
         node: &Node,
         target: PathBuf,
         exists: bool,
+        before: Option<&Path>,
     ) {
         let key = *entry.key();
         let content = content_hash(node);
         if let Entry::Occupied(mut entry) = entry {
             let first = entry.get_mut();
-            first.names = first.names.saturating_add(1);
             first.links = first.links.max(links(node));
-            if content == 0 || content == first.content {
+            // 0 for the first one's contents, as where none were backed up.
+            let firsts = first.content;
+            let read = |content| if content == firsts { 0 } else { content };
+            let now = read(content);
+            let before = match before.map(|before| self.waiting.get(before)) {
+                Some(name) => Some(name.map_or(0, |name| read(name.key.other))),
+                None => (now != 0 && self.one_entry(&first.path, &target)).then_some(0),
+            };
+            match before {
+                None => first.names = first.names.saturating_add(1),
+                Some(before) if before == now => {}
+                Some(_) => first.take_for_one(),
+            }
+            if now == 0 {
                 self.later_link_name(key, node, target, exists);
                 return;
             }
         }
-        self.waiting.push(WaitingName {
+        let name = WaitingName {
             key: HardlinkKey {
                 other: content,
                 ..key
             },
-            path: path.to_path_buf(),
             node: node.clone(),
             target,
             exists,
-        });
+        };
+        _ = self.waiting.insert(path.to_path_buf(), Box::new(name));
+    }
+
+    /// Whether `target` is the entry of the destination that the snapshot's
+    /// name `first` is, as in a case-insensitive directory: its file, which
+    /// has no other name.
+    fn one_entry(&self, first: &Path, target: &Path) -> bool {
+        self.dest
+            .path(first)
+            .is_ok_and(|first| exact::one_file(&first, target))
+            && !exact::has_other_names(target)
     }
 
     /// `target` is a later name of the hard-linked file `node` (`key`),
@@ -1179,7 +1313,8 @@ impl<'a> Prepare<'a> {
     /// Whether `target`, a name of the hard-linked file `key`, is in the
     /// destination a name of another file of the snapshot's with the same
     /// numbers: an earlier restore linked them by those alone, as stock
-    /// rustic does.
+    /// rustic does. Not where only the numbers are the same there too, as a
+    /// bcachefs snapshot's and its origin's are ([`exact::one_file`]).
     fn linked_by_numbers(&self, plan: &RestorePlan, key: HardlinkKey, target: &Path) -> bool {
         let files = HardlinkKey { other: 0, ..key }..=HardlinkKey {
             other: u64::MAX,
@@ -1189,8 +1324,7 @@ impl<'a> Prepare<'a> {
             .range(files)
             .filter(|(file, _)| **file != key)
             .filter_map(|(_, first)| self.dest.path(&first.path).ok())
-            .any(|other| exact::same_file(&other, target))
-            && exact::has_other_names(target)
+            .any(|other| exact::one_file(&other, target))
     }
 
     /// Under `--exact`, the existing file `target`, which has other names,
@@ -1438,7 +1572,7 @@ impl<'a> Prepare<'a> {
         let waiting = std::mem::take(&mut self.waiting);
         let first_of = |key| HardlinkKey { other: 0, ..key };
         let several: BTreeSet<_> = waiting
-            .iter()
+            .values()
             .filter(|name| {
                 name.key.other != 0
                     && plan
@@ -1449,20 +1583,19 @@ impl<'a> Prepare<'a> {
             .map(|name| first_of(name.key))
             .collect();
 
-        for WaitingName {
-            mut key,
-            path,
-            node,
-            target,
-            exists,
-        } in waiting
-        {
+        for (path, name) in waiting {
+            let WaitingName {
+                mut key,
+                node,
+                target,
+                exists,
+            } = *name;
             if !several.contains(&first_of(key)) {
                 key.other = 0;
             }
             // One whose first name couldn't be removed stays with it.
             let first = plan.hardlink_candidates.get(&key);
-            let stays = first.is_some_and(|first| self.unbroken.contains(&first.path));
+            let stays = first.is_some_and(|first| self.unbroken.contains(&*first.path));
             let left = exists
                 && !self.dry_run
                 && !stays
@@ -1526,7 +1659,7 @@ impl<'a> Prepare<'a> {
             let Some(FirstName { path, .. }) = plan.hardlink_candidates.get(&key) else {
                 continue;
             };
-            if self.unbroken.contains(path)
+            if self.unbroken.contains(&**path)
                 || self
                     .dest
                     .path(path)
@@ -1632,6 +1765,37 @@ mod tests {
             let first_name = FirstName::new("a".as_ref(), &first_node);
             let found = [at(Some(0)), None].map(|start| first_name.several(&node, start));
             assert_eq!(found, several, "{first:?}, {later:?}, {mtime:?}");
+        }
+    }
+
+    /// QA 32: they aren't where nothing wrote to the file, by its size and
+    /// mtime, and its blobs were only cut otherwise when its mode or links
+    /// had changed after its first name was read; but they are where each
+    /// has one blob, which is cut no other way.
+    #[test]
+    fn files_not_told_apart_by_how_they_are_cut() {
+        let at = |secs: i64| Timestamp::from_second(1_700_000_000 + secs).ok();
+        let node = |blobs: &[u8], size, mtime, ctime| {
+            let mut node = hard_link(blobs);
+            (node.meta.size, node.meta.mtime) = (size, at(mtime));
+            node.meta.ctime = at(ctime);
+            node
+        };
+        for (first, later, size, mtime, several) in [
+            (&[1, 2][..], &[1, 3, 4][..], 9, -9000, false),
+            (&[1, 2], &[3], 9, -9000, false),
+            (&[3], &[1, 2], 9, -9000, false),
+            (&[1], &[2], 9, -9000, true),
+            (&[1, 2], &[1, 3, 4], 8, -9000, true),
+            (&[1, 2], &[1, 3, 4], 9, -9001, true),
+        ] {
+            let mut first_name = FirstName::new("a".as_ref(), &node(first, 9, -9000, -8000));
+            let later = node(later, size, mtime, 5);
+            for start in [at(0), None] {
+                assert_eq!(first_name.several(&later, start), several, "{later:?}");
+            }
+            first_name.names = 3;
+            assert!(first_name.several(&later, at(0)), "{later:?}");
         }
     }
 

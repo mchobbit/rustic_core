@@ -103,7 +103,8 @@ fn test_restore_preserves_hardlinks(
 /// link to the first, and nothing was said. A second restore leaves them as
 /// they are. One over such links gives each a file of its own again, the
 /// first keeps the file there, and `--dry-run` says so. With no more names
-/// than links they are one file, as in stock rustic.
+/// than links they are one file, as in stock rustic, also where most of the
+/// links were made after the first name was read.
 #[rstest]
 #[cfg(not(windows))]
 fn test_restore_files_with_the_same_inode_number(set_up_repo: Result<RepoOpen>) -> Result<()> {
@@ -142,6 +143,9 @@ fn test_restore_files_with_the_same_inode_number(set_up_repo: Result<RepoOpen>) 
             if node.meta.links > 1 {
                 (node.meta.device_id, node.meta.inode) = (1, 42);
                 (node.meta.links, node.meta.ctime) = (links, None);
+                if node.name == "a" {
+                    node.meta.links = 2;
+                }
             }
             node
         })
@@ -274,6 +278,7 @@ fn test_restore_name_of_another_file_not_removed(set_up_repo: Result<RepoOpen>) 
 #[case::written_to_and_its_mode_changed(-9000, 6, 5, 0o600, None)]
 #[case::written_to_once_the_clock_was_set_back(9000, 5, 5, 0o644, None)]
 #[case::blobs_cut_otherwise(-9000, -9000, -9999, 0o644, None)]
+#[case::its_mode_changed_and_blobs_cut_otherwise(-9000, 5, -9999, 0o600, None)]
 #[case::used_again_by_an_older_file(-9000, 5, -9500, 0o644, Some(false))]
 #[case::used_again_by_a_file_from_before(-9000, 5, -500, 0o600, Some(true))]
 #[case::changed_since_the_snapshot_beside_it(-9000, -500, -500, 0o644, Some(true))]
@@ -313,7 +318,8 @@ fn test_restore_names_read_with_other_contents(
             (meta.links, meta.device_id, meta.inode) = (2, 1, 42);
             (meta.ctime, meta.mtime) = (at(b_ctime), at(b_mtime));
             meta.mode = Some(b_mode);
-            if a_ctime == b_ctime {
+            // Nothing wrote to it since `a` was read.
+            if b_mtime == -9999 {
                 (node.content, meta.size) = (Some(pieces.clone()), 6);
             }
         }
@@ -396,6 +402,302 @@ fn test_restore_unread_name_linked_to_a_read_one(set_up_repo: Result<RepoOpen>) 
     Ok(())
 }
 
+/// BackOtter (QA 32): where the destination has the directory `m` as a bind
+/// mount of `d`, their names are the same entries, and are one file however
+/// often the backup read it: with the contents of the first name where it
+/// was written to between the reads, though its names outnumber its links.
+/// Both contents went into the one file. A file that got the inode number of
+/// one before it is one of its own there too, also where only one of the
+/// paths had it when it was read, unless its entry was read with two
+/// contents. Over the tree itself, into its emptied directories, and where
+/// they aren't there yet, with every option.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_through_a_bind_mount(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let at = |secs: i64| jiff::Timestamp::from_second(1_700_000_000 + secs).ok();
+
+    let Some(dir) = in_a_bind_mount("test_restore_through_a_bind_mount")? else {
+        return Ok(());
+    };
+    let t = dir.join("test");
+    let s = t.join("d/s");
+    // Contents, with the change time and mtime a name was read with, in
+    // seconds since the backup began.
+    let old = ("first", -9000, -9000);
+    let written = ("written to since", 5, 5);
+    let again = ("once more", 9, 9);
+    let another = ("another file", 5, -9500);
+    let none = ("", 0, 0);
+    for (data, ..) in [old, written, again, another] {
+        fs::write(t.join(data), data)?;
+    }
+    fs::create_dir(&s)?;
+    fs::write(s.join("a"), "a")?;
+    fs::write(s.join("c"), "c")?;
+    let repo = backed_up(set_up_repo?, &t)?;
+    let backed_up = latest_nodes(&repo)?;
+
+    // What d/s/a, d/s/c, m/s/a and m/s/c were read as (`none`: not there
+    // then), and what a and c get.
+    for (read, a, c) in [
+        ([old, old, written, written], "first", "first"),
+        ([old, written, written, again], "first", "first"),
+        ([old, written, old, written], "first", "first"),
+        ([old, another, old, another], "first", "another file"),
+        ([old, another, old, again], "first", "first"),
+        ([old, none, none, another], "first", "another file"),
+    ] {
+        let mut nodes = backed_up.clone();
+        nodes.retain_mut(|(path, node)| {
+            let names = ["d/s/a", "d/s/c", "m/s/a", "m/s/c"];
+            let Some(i) = names.iter().position(|name| path.ends_with(name)) else {
+                return true;
+            };
+            let (data, ctime, mtime) = read[i];
+            let from = backed_up.iter().find(|(path, _)| path.ends_with(data));
+            let from = from.expect("backed up").1.clone();
+            (node.content, node.meta.size) = (from.content, from.meta.size);
+            (node.meta.ctime, node.meta.mtime) = (at(ctime), at(mtime));
+            (node.meta.links, node.meta.device_id, node.meta.inode) = (2, 1, 42);
+            read[i] != none
+        });
+        for there in ["the tree itself", "emptied", "not there yet"] {
+            let opts = RestoreOptions::default().backup_start(at(0));
+            for opts in [
+                opts,
+                opts.delete(true),
+                opts.verify_existing(true),
+                opts.exact(true),
+            ] {
+                // They would remove it under the path that hadn't got it.
+                if (opts.delete || opts.exact) && read.contains(&none) {
+                    continue;
+                }
+                fs::remove_dir_all(&s)?;
+                if there != "not there yet" {
+                    fs::create_dir(&s)?;
+                }
+                if there == "the tree itself" {
+                    fs::write(s.join("a"), "written to since")?;
+                    fs::hard_link(s.join("a"), s.join("c"))?;
+                }
+                let planned = restore_nodes(&repo, &dir, opts, true, &nodes)?;
+                let restored = restore_nodes(&repo, &dir, opts, false, &nodes)?;
+                let what = format!("{read:?}, {there}, {opts:?}");
+                assert_eq!(restored, planned, "{what}");
+                assert_eq!(restored[3], 0, "{what}");
+                for (name, data) in [("a", a), ("c", c)] {
+                    for dir in ["d", "m"] {
+                        let path = t.join(dir).join("s").join(name);
+                        assert_eq!(fs::read_to_string(path)?, data, "{dir}/s/{name}: {what}");
+                    }
+                }
+                let links = if a == c { 2 } else { 1 };
+                assert_eq!(fs::metadata(s.join("a"))?.nlink(), links, "{what}");
+                // Again, over what that left. With --exact a file gets an
+                // inode of its own, as its names outnumber its links here.
+                if !opts.exact {
+                    let again = restore_nodes(&repo, &dir, opts, false, &nodes)?;
+                    assert_eq!(again, [0; 4], "again: {what}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// BackOtter: in a child process, the directory its parent made for it, in
+/// which `test/m` is a bind mount of `test/d`. In the parent, `None`, after
+/// it ran the test `name` of this module again, alone in a child process
+/// with mounts of its own, and checked that it passed; or, with why, where
+/// it can't have any.
+#[cfg(target_os = "linux")]
+fn in_a_bind_mount(name: &str) -> Result<Option<PathBuf>> {
+    const DIR: &str = "BKO_BIND_TEST_DIR";
+
+    if let Some(dir) = std::env::var_os(DIR) {
+        return Ok(Some(PathBuf::from(dir)));
+    }
+    let dir = tempdir()?;
+    fs::create_dir_all(dir.path().join("test/d"))?;
+    fs::create_dir(dir.path().join("test/m"))?;
+    let root = nix::unistd::geteuid().is_root();
+    let mounted = |program: &std::ffi::OsStr| {
+        let mut cmd = std::process::Command::new("unshare");
+        let mount = "mount --bind \"$BKO_BIND_TEST_DIR/test/d\" \"$BKO_BIND_TEST_DIR/test/m\"";
+        _ = cmd
+            .arg(if root { "-m" } else { "-rm" })
+            .args(["sh", "-c", &format!("{mount} && exec \"$@\""), "sh"])
+            .arg(program)
+            .env(DIR, dir.path());
+        cmd
+    };
+    if !ok(&mut mounted("true".as_ref())) {
+        eprintln!("skipped: no bind mount in a mount namespace of its own");
+        return Ok(None);
+    }
+    let child_test = format!("integration::restore::{name}");
+    let out = mounted(std::env::current_exe()?.as_ref())
+        .args(["--exact", &child_test, "--nocapture", "--test-threads=1"])
+        .output()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("test result: ok. 1 passed"), "{text}");
+    Ok(None)
+}
+
+/// BackOtter (QA 32): two names of the snapshot that a case-insensitive
+/// directory takes for one entry are one file there, the first name's, as
+/// in stock rustic, also where they are two files' with the same inode
+/// number; both were written into it. On macOS, or as root (a loop ext4).
+#[rstest]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn test_restore_two_names_of_one_entry(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let at = |secs: i64| jiff::Timestamp::from_second(1_700_000_000 + secs).ok();
+
+    let source = tempdir()?;
+    fs::write(source.path().join("A"), "first")?;
+    fs::write(source.path().join("b"), "another file")?;
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let mut nodes = latest_nodes(&repo)?;
+    for (path, node) in &mut nodes {
+        if node.is_file() {
+            (node.meta.links, node.meta.device_id, node.meta.inode) = (2, 1, 42);
+            (node.meta.ctime, node.meta.mtime) = (at(-9000), at(-9000));
+        }
+        if path.ends_with("b") {
+            path.set_file_name("a");
+            (node.meta.ctime, node.meta.mtime) = (at(5), at(-9500));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let Some(loop_fs) = loop_ext4_casefold()? else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    let dst = loop_fs.mnt.join("dst");
+    #[cfg(target_os = "macos")]
+    let scratch = tempdir()?;
+    #[cfg(target_os = "macos")]
+    let dst = scratch.path().join("dst");
+    let t = dst.join("test");
+    fs::create_dir_all(&t)?;
+    #[cfg(target_os = "linux")]
+    assert!(chattr("+F", &t), "no casefolding on {}", t.display());
+
+    let opts = RestoreOptions::default().backup_start(at(0));
+    for opts in [opts, opts.delete(true), opts.exact(true)] {
+        fs::write(t.join("A"), "what is there")?;
+        if fs::read(t.join("a")).is_err() {
+            eprintln!("skipped: {} tells A from a", t.display());
+            return Ok(());
+        }
+        let planned = restore_nodes(&repo, &dst, opts, true, &nodes)?;
+        let restored = restore_nodes(&repo, &dst, opts, false, &nodes)?;
+        assert_eq!(planned, [0, 1, "first".len() as u64, 0], "{opts:?}");
+        assert_eq!(restored, planned, "{opts:?}");
+        assert_eq!(fs::read_to_string(t.join("a"))?, "first", "{opts:?}");
+        assert_eq!(fs::read_dir(&t)?.count(), 1);
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): a bcachefs snapshot's files and directories have the
+/// device and inode numbers of its origin's. Restored over both, what is
+/// right is left as it is, and keeps its links, also where one of its names
+/// isn't restored; it was written again as if an earlier restore had linked
+/// it to the origin's. What was written to in the snapshot comes back, and
+/// its origin's file stays. As root, in an empty directory of a bcachefs,
+/// `$BKO_BCACHEFS_TEST_DIR`.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_over_a_bcachefs_snapshot(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::process::Command;
+
+    let Some(base) = std::env::var_os("BKO_BCACHEFS_TEST_DIR") else {
+        return Ok(());
+    };
+    let top = Path::new(&base).join("over");
+    let t = top.join("test");
+    fs::create_dir_all(&t)?;
+    let (live, snap) = (t.join("live"), t.join("z-snap"));
+    assert!(ok(Command::new("bcachefs")
+        .args(["subvolume", "create"])
+        .arg(&live)));
+    fs::create_dir(live.join("d"))?;
+    fs::write(live.join("d/a"), "as it was")?;
+    fs::hard_link(live.join("d/a"), live.join("d/c"))?;
+    assert!(ok(Command::new("bcachefs")
+        .args(["subvolume", "snapshot"])
+        .args([&live, &snap])));
+    fs::write(live.join("d/a"), "written to since")?;
+    let repo = backed_up(set_up_repo?, &t)?;
+    let nodes = latest_nodes(&repo)?;
+    let mut some = nodes.clone();
+    some.retain(|(path, _)| !path.ends_with("z-snap/d/c"));
+    assert_eq!(some.len(), nodes.len() - 1);
+
+    let files = || -> Result<Vec<_>> {
+        let mut files = Vec::new();
+        for name in ["live/d/a", "live/d/c", "z-snap/d/a", "z-snap/d/c"] {
+            let m = fs::metadata(t.join(name))?;
+            files.push((m.ino(), m.nlink(), fs::read_to_string(t.join(name))?));
+        }
+        Ok(files)
+    };
+    let before = files()?;
+    assert_eq!(before[0].0, before[2].0, "other numbers in the snapshot");
+    assert_ne!(before[0].2, before[2].2);
+    let opts = RestoreOptions::default();
+    for opts in [
+        opts,
+        opts.delete(true),
+        opts.verify_existing(true),
+        opts.exact(true),
+    ] {
+        for nodes in [&nodes, &some] {
+            // They would remove the name left out.
+            if (opts.delete || opts.exact) && nodes.len() == some.len() {
+                continue;
+            }
+            for dry_run in [true, false] {
+                let figures = restore_nodes(&repo, &top, opts, dry_run, nodes)?;
+                assert_eq!(figures, [0; 4], "{opts:?}, dry run: {dry_run}");
+            }
+            assert_eq!(files()?, before, "{opts:?}");
+        }
+        fs::write(snap.join("d/a"), "written to in the snapshot")?;
+        let restored = restore_nodes(&repo, &top, opts, false, &nodes)?;
+        assert_eq!(restored, [0, 1, "as it was".len() as u64, 0], "{opts:?}");
+        assert_eq!(files()?, before, "{opts:?}");
+    }
+
+    // Into both without the directory: two files, also in the dry run.
+    for dir in [&live, &snap] {
+        fs::remove_dir_all(dir.join("d"))?;
+    }
+    let written = ("written to since".len() + "as it was".len()) as u64;
+    for dry_run in [true, false] {
+        let figures = restore_nodes(&repo, &top, opts, dry_run, &nodes)?;
+        assert_eq!(figures, [2, 0, written, 0], "dry run: {dry_run}");
+    }
+    for (now, before) in files()?.iter().zip(&before) {
+        assert_eq!((now.1, &now.2), (before.1, &before.2));
+    }
+    for subvolume in [&snap, &live] {
+        assert!(ok(Command::new("bcachefs")
+            .args(["subvolume", "delete"])
+            .arg(subvolume)));
+    }
+    fs::remove_dir_all(&top)?;
+    Ok(())
+}
+
 /// BackOtter: restores what the repository's latest snapshot holds into
 /// `dir`, with `opts` and the snapshot's origin, as rustic's restore does.
 #[cfg(not(windows))]
@@ -445,11 +747,34 @@ fn restore_figures(
     dry_run: bool,
     change: impl Fn(rustic_core::repofile::Node) -> rustic_core::repofile::Node + Copy,
 ) -> Result<[u64; 4]> {
+    let mut nodes = latest_nodes(repo)?;
+    for (_, node) in &mut nodes {
+        *node = change(node.clone());
+    }
+    restore_nodes(repo, dir, opts, dry_run, &nodes)
+}
+
+/// BackOtter: the nodes of the repository's latest snapshot, by their paths.
+#[cfg(not(windows))]
+fn latest_nodes(
+    repo: &rustic_core::Repository<impl rustic_core::IndexedFull>,
+) -> Result<Vec<(PathBuf, rustic_core::repofile::Node)>> {
     let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let nodes: rustic_core::RusticResult<_> = repo.ls(&node, &LsOptions::default())?.collect();
+    Ok(nodes?)
+}
+
+/// BackOtter: [`restore_figures`] for `nodes`, in the order of their paths.
+#[cfg(not(windows))]
+fn restore_nodes(
+    repo: &rustic_core::Repository<impl rustic_core::IndexedFull>,
+    dir: &Path,
+    opts: RestoreOptions,
+    dry_run: bool,
+    nodes: &[(PathBuf, rustic_core::repofile::Node)],
+) -> Result<[u64; 4]> {
     let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
-    let ls = repo
-        .ls(&node, &LsOptions::default())?
-        .map(move |item| item.map(|(p, n)| (p, change(n))));
+    let ls = nodes.iter().cloned().map(Ok);
     let plan = repo.prepare_restore(&opts, ls.clone(), &dest, dry_run)?;
     let (stats, bytes) = (plan.stats, plan.restore_size);
     let failed = if dry_run {

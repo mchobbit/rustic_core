@@ -615,6 +615,8 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
             }
             NodeType::File => {
                 if let Some(key) = hardlink_key(node) {
+                    // BackOtter: this entry's name before this one, if any.
+                    let before = prep.name_before(path);
                     match restore_infos.hardlink_candidates.entry(key) {
                         std::collections::btree_map::Entry::Vacant(entry)
                             if osattrs::unread_size(node).is_none() =>
@@ -626,7 +628,7 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         // BackOtter: or which file's it is is known once the
                         // walk has seen every name (Prepare::plan_waiting).
                         entry => {
-                            prep.later_name(entry, path, node, target, exists);
+                            prep.later_name(entry, path, node, target, exists, before.as_deref());
                             return Ok(());
                         }
                     }
@@ -838,7 +840,7 @@ fn restore_metadata(
                 && (contents_failed.contains(path)
                     || linked_file(hardlink_candidates, node)
                         .and_then(|key| hardlink_candidates.get(&key))
-                        .is_some_and(|first| contents_failed.contains(&first.path)));
+                        .is_some_and(|first| contents_failed.contains(&*first.path)));
             if set_metadata(dest, opts, path, node, create, failed, tally) {
                 LateAttrs {
                     flags: osattrs::file_flags(node),
@@ -884,8 +886,8 @@ fn restore_metadata(
         }
         // Create hardlink directly, if this is one.
         if let Some(key) = linked_file(hardlink_candidates, &node)
-            && let Some(canonical) = hardlink_candidates.get(&key).map(|first| &first.path)
-            && canonical != &path
+            && let Some(canonical) = hardlink_candidates.get(&key).map(|first| &*first.path)
+            && canonical != path
         {
             if unbroken.contains(canonical) {
                 error!(

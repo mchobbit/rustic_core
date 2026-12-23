@@ -1432,13 +1432,27 @@ that either program restores what the other backed up.
   is more names than links, two birth times, or two change times that no
   write while the backup ran explains: the second name's is from before it
   began, or newer than the first's with an mtime from before the backup or
-  before the first's change time (a minute is allowed for clocks). When
-  the backup began is the snapshot's to say, through the caller
-  (`RestoreOptions::for_snapshot`); unknown, it tells nothing. In doubt
-  they are one file, so an inode used again while the backup ran, by a
-  file written then with no more names than links, still comes back as the
-  first file, also with another owner or mode (a `chown` or `chmod`
-  between the reads does that to one file too).
+  before the first's change time (a minute is allowed for clocks). The
+  latter tells nothing where both have one size and mtime, and not one
+  blob each: nothing wrote to that file, but its mode or links changed
+  between the reads, and its blobs were cut otherwise (the first backup
+  after `--set-chunk-size`). When the backup began is the snapshot's to
+  say, through the caller (`RestoreOptions::for_snapshot`); unknown, it
+  tells nothing. Where the destination has a directory of the tree under
+  two paths (a bind mount), each entry in it counts as one name, and one
+  that was read with two contents makes its numbers one file's, as both
+  would be written into it; so do two names that a case-insensitive
+  directory takes for one. In doubt they are one file, so an inode used
+  again while the backup ran, by a file written then with no more names
+  than links, still comes back as the first file, also with another owner
+  or mode (a `chown` or `chmod` between the reads does that to one file
+  too). Two more cases stay as in stock rustic. A bcachefs snapshot's file
+  with the contents of its origin's comes back as a link to it, with the
+  last name's owner, mode and times, which can be the snapshot's. And a
+  file with one link that was written to between the reads of a directory
+  and of a bind mount of it, or any that another had replaced by then,
+  goes by its two paths alone: restored through both into the directory,
+  emptied first, it gets a mix of the two contents.
 - Sockets are skipped, as restic skips them: a backup leaves them out
   (stock rustic stored them), and a restore leaves out the socket nodes
   of older snapshots (stock rustic made them with `mknod`, which works on
@@ -1880,7 +1894,9 @@ that either program restores what the other backed up.
   rustic, and its other names see it (BackOtter's restic writes a new
   file); only a name that an earlier restore linked to another file of the
   snapshot's by their device and inode numbers alone is removed first, and
-  its file restored whole, which `--dry-run` counts too.
+  its file restored whole, which `--dry-run` counts too. It is one where
+  the size, mtime and change time agree there too: on bcachefs a snapshot's
+  file has its origin's numbers, and isn't a link to it.
 
   Known limits found by the review of 0.13.0+backotter.13, not fixed: a
   directory in the way of a snapshot file or special file is removed
