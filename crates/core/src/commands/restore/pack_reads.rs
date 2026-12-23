@@ -209,10 +209,15 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
             return false;
         }
         let start = Instant::now();
-        let Err(err) = self.look() else {
+        let looked = self.look();
+        // One that took long is one the backend made again itself, until it
+        // was answered.
+        if looked.is_err() || start.elapsed() >= constants::PACK_READ_BACKOFF {
+            backend.away += 1;
+        }
+        let Err(err) = looked else {
             return backend.away > away;
         };
-        backend.away += 1;
         warn!(
             "the repository doesn't answer, waiting up to {}s for it: {}",
             self.patience.as_secs(),
@@ -330,8 +335,11 @@ mod tests {
     #[derive(Debug, Default)]
     struct Server {
         bad: BTreeMap<PackId, Range<u32>>,
-        /// The requests, counted from 0, it doesn't answer.
+        /// The requests, counted from 0, it doesn't answer, and one that it
+        /// answers after a second: when it is back, to a backend that asked
+        /// again itself.
         away: Range<u32>,
+        late: Option<u32>,
         requests: AtomicU32,
         /// Reads of more bytes than a blob has, by as many threads, are made
         /// at the same time.
@@ -341,6 +349,9 @@ mod tests {
     impl Server {
         fn answer(&self, bad: bool, bytes: Range<u32>) -> RusticResult<Bytes> {
             let nth = self.requests.fetch_add(1, Ordering::SeqCst);
+            if self.late == Some(nth) {
+                thread::sleep(constants::PACK_READ_BACKOFF);
+            }
             if bad || self.away.contains(&nth) {
                 return Err(RusticError::new(ErrorKind::Backend, "not answered"));
             }
@@ -620,12 +631,18 @@ mod tests {
         let requests = server.requests();
         assert!(requests <= 6 + 24 + 1 + 2 * 23, "{requests} requests");
 
-        // Back in time, nothing is lost but the blob on the bad place.
-        server.away = 6 + 24..6 + 24 + 7;
-        server.requests = AtomicU32::new(0);
-        let reads = server.reads(LONG);
-        assert_eq!(lost(&reads, &pack(1), 1000).0, [90]);
-        assert!(!reads.is_gone());
+        // Back in time, nothing is lost but the blob on the bad place; also
+        // when it is back while it is looked at the first time.
+        for (away, late) in [
+            (6 + 24..6 + 24 + 7, None),
+            (6 + 24..6 + 24 + 1, Some(6 + 25)),
+        ] {
+            (server.away, server.late) = (away, late);
+            server.requests = AtomicU32::new(0);
+            let reads = server.reads(LONG);
+            assert_eq!(lost(&reads, &pack(1), 1000).0, [90], "{late:?}");
+            assert!(!reads.is_gone());
+        }
     }
 
     /// A server that is away for a while costs nothing, whenever that is: a

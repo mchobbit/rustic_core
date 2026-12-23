@@ -1487,8 +1487,10 @@ fn restore_contents<S: Open>(
                             read.and_then(|data| {
                                 be.read_encrypted_from_partial(&data, bl.uncompressed_length)
                                     .map_err(|err| {
-                                        format!("blob {id} from pack {pack_id} not decrypted: {err}")
-                                            .into()
+                                        format!(
+                                            "blob {id} from pack {pack_id} not decrypted: {err}"
+                                        )
+                                        .into()
                                     })
                             })
                         };
