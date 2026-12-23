@@ -110,13 +110,18 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
     /// some blobs on a big bad place can be read, and nothing else shows
     /// which. They are left unread only when there is no hope to read
     /// anything ([`Self::has_hope`]).
+    ///
+    /// `done` gets each once, by its place in `blobs`, with whether it was
+    /// read alone: then it gets it right after that read, before the next
+    /// one, as those that fail can take hours.
     pub(super) fn blobs<T>(
         &self,
         pack: &PackId,
         offset: u32,
         length: u32,
         blobs: &[(BlobLocation, T)],
-    ) -> Vec<BlobRead> {
+        mut done: impl FnMut(usize, BlobRead, bool),
+    ) {
         let not_read = |err: &str| -> Arc<str> { format!("pack {pack} not read: {err}").into() };
         let hope = self.has_hope(constants::PACK_READ_TRIES);
         // If there is none, a blob shows whether that has changed: all of the
@@ -128,11 +133,11 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
         };
         let err = match first.and_then(|_| self.part(pack, offset, length)) {
             Ok(data) => {
-                let slice = |bl: &BlobLocation| {
+                for (i, (bl, _)) in blobs.iter().enumerate() {
                     let start = (bl.offset - offset) as usize;
-                    data.slice(start..start + bl.length as usize)
-                };
-                return blobs.iter().map(|(bl, _)| Ok(slice(bl))).collect();
+                    done(i, Ok(data.slice(start..start + bl.length as usize)), false);
+                }
+                return;
             }
             Err(err) => err.display_log(),
         };
@@ -145,7 +150,7 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
                 constants::PACK_READ_TRIES
             }
         };
-        let mut read = vec![None; blobs.len()];
+        let mut left = vec![true; blobs.len()];
         // One that is all of the part was read alone just now.
         if blobs.iter().any(|(bl, _)| bl.length < length)
             && !self.is_gone()
@@ -158,21 +163,23 @@ impl<'a, B: ReadBackend> PackReads<'a, B> {
                 let bl = &blobs[i].0;
                 match self.read(pack, bl.offset, bl.length) {
                     Ok(data) => {
-                        read[i] = Some(Ok(data));
+                        left[i] = false;
+                        done(i, Ok(data), true);
                         Some(true)
                     }
                     Err(_) if self.is_gone() => None,
                     Err(err) => {
-                        read[i] = Some(Err(not_read(&err.display_log())));
+                        left[i] = false;
+                        done(i, Err(not_read(&err.display_log())), true);
                         self.has_hope(parts).then_some(false)
                     }
                 }
             });
         }
         let why = not_read(if self.is_gone() { GONE } else { &err });
-        read.into_iter()
-            .map(|read| read.unwrap_or_else(|| Err(why.clone())))
-            .collect()
+        for i in (0..blobs.len()).filter(|&i| left[i]) {
+            done(i, Err(Arc::clone(&why)), false);
+        }
     }
 
     /// Whether to go on with the blobs of a part that failed: fewer than
@@ -524,12 +531,26 @@ mod tests {
         (0..n).map(|i| (blob(i), ())).collect()
     }
 
+    /// What the reads of the `blobs` of `pack`, all of [`blobs`], give.
+    fn read<B: ReadBackend>(
+        reads: &PackReads<'_, B>,
+        pack: &PackId,
+        blobs: &[(BlobLocation, ())],
+    ) -> Vec<BlobRead> {
+        let length = u32::try_from(blobs.len()).unwrap() * (BLOB + HOLE) - HOLE;
+        let mut read = vec![None; blobs.len()];
+        reads.blobs(pack, 50, length, blobs, |i, blob, _| {
+            assert!(read[i].replace(blob).is_none(), "blob {i} given again");
+        });
+        let read = read.into_iter().enumerate();
+        read.map(|(i, read)| read.unwrap_or_else(|| panic!("blob {i} not given")))
+            .collect()
+    }
+
     /// Reads the `n` blobs of `pack`: those not read, and why, once each.
     fn lost(reads: &PackReads<'_, Server>, pack: &PackId, n: u32) -> (Vec<u32>, BTreeSet<String>) {
         let blobs = blobs(n);
-        let length = n * (BLOB + HOLE) - HOLE;
-        let read = reads.blobs(pack, 50, length, &blobs);
-        assert_eq!(read.len(), blobs.len());
+        let read = read(reads, pack, &blobs);
         let (mut lost, mut why) = (Vec::new(), BTreeSet::new());
         for ((i, (bl, ())), read) in (0..).zip(&blobs).zip(read) {
             match read {
@@ -651,6 +672,26 @@ mod tests {
             });
             assert_eq!(good.len(), 0, "of {n} with {bad:?}");
         }
+    }
+
+    /// Each blob read alone is given on, read or not, before the next one is
+    /// read: those on a bad place don't hold back the others.
+    #[test]
+    fn a_blob_read_alone_is_given_on_at_once() {
+        let server = Server {
+            bad: BTreeMap::from([(pack(1), vec![sectors(3, 8)])]),
+            ..Default::default()
+        };
+        let reads = server.reads(NONE, LONG);
+        let (blobs, length) = (blobs(12), 12 * (BLOB + HOLE) - HOLE);
+        let mut given = 0;
+        reads.blobs(&pack(1), 50, length, &blobs, |i, read, alone| {
+            given += 1;
+            // After 3 reads of all of them.
+            assert_eq!(server.reads.load(Ordering::SeqCst), 3 + given);
+            assert_eq!((read.is_ok(), alone), (!(3..=8).contains(&i), true));
+        });
+        assert_eq!(given, 12);
     }
 
     /// Packs with a bad place each that fail together, with no other read
@@ -807,8 +848,7 @@ mod tests {
                 for n in 0..parts {
                     let (reads, blobs, found) = (&reads, &blobs, &found);
                     _ = s.spawn(move || {
-                        let read = reads.blobs(&pack(n), 50, BLOBS * (BLOB + HOLE) - HOLE, blobs);
-                        if read[last].is_ok() {
+                        if read(reads, &pack(n), blobs)[last].is_ok() {
                             _ = found.fetch_add(1, Ordering::SeqCst);
                         }
                     });
@@ -860,7 +900,7 @@ mod tests {
                 patience: Duration::from_millis(30),
                 ..PackReads::new(&be)
             };
-            let read = reads.blobs(&pack(1), 50, BLOB, &blobs(1));
+            let read = read(&reads, &pack(1), &blobs(1));
             let why = read[0].as_ref().unwrap_err();
             assert_eq!(
                 (reads.is_gone(), why.ends_with(GONE)),
@@ -982,7 +1022,7 @@ mod tests {
                 Err(err.attach_status(Status::Permanent))
             });
         let reads = PackReads::new(&be);
-        let read = reads.blobs(&pack(1), 50, BLOB, &blobs(1));
+        let read = read(&reads, &pack(1), &blobs(1));
         let why = read[0].as_ref().unwrap_err();
         assert!(why.contains("cut short"), "{why}");
     }

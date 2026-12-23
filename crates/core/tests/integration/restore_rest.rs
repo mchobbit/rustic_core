@@ -46,7 +46,7 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// What is wrong with a server.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Faults {
     /// The bytes of its packs that it can't read (bad sectors): an answer
     /// breaks off before the first of them.
@@ -60,6 +60,9 @@ struct Faults {
     /// How often it was, and when it went away.
     asked: AtomicU32,
     since: OnceLock<Instant>,
+    /// Is told the bytes of which pack it is asked for before it answers.
+    #[allow(clippy::type_complexity)]
+    watch: Option<Box<dyn Fn(PackId, &Range<usize>) + Send + Sync>>,
 }
 
 impl Faults {
@@ -118,6 +121,9 @@ fn answer(repo: &Path, faults: &Faults, stream: TcpStream) -> Result<()> {
             range = first.parse()?..(last.parse::<usize>()? + 1).min(body.len());
             status = "206 Partial Content";
         }
+    }
+    if let (Some(pack), Some(watch)) = (pack, &faults.watch) {
+        watch(pack, &range);
     }
     if range.start > body.len() || status.starts_with("206") && range.is_empty() {
         (status, range) = ("416 Range Not Satisfiable", 0..0);
@@ -479,5 +485,92 @@ fn restore_while_the_server_restarts() -> Result<()> {
     let target = tempdir()?;
     restore(&repo.open_rest(Arc::new(faults))?, target.path())?;
     let lost = BTreeSet::new();
+    check(source.path(), &target.path().join("test"), &names, &lost)
+}
+
+/// The errors logged since a test asked for them, those of the others too.
+static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Errors;
+
+impl log::Log for Errors {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let error = record.args().to_string();
+        ERRORS.lock().expect("no panic").push(error);
+    }
+
+    fn flush(&self) {}
+}
+
+/// Blobs read one by one, each of which may take half a minute to fail: what
+/// was read is in its file, and what wasn't is reported, before the pack's
+/// next one is asked for, though all of the restore's threads are busy with
+/// such packs. It all came at the end, after hours, and a restore that was
+/// stopped before had read it for nothing.
+#[test]
+fn restore_writes_each_blob_as_it_is_read() -> Result<()> {
+    log::set_logger(&Errors).expect("no other test sets one");
+    log::set_max_level(log::LevelFilter::Error);
+    let source = tempdir()?;
+    let names = tree(source.path(), 500, 900)?;
+    let repo = Repo::of(source.path(), Some(5_000))?;
+    let blobs = blobs(&repo.open_rest(Arc::default())?, &names)?;
+    // Of each pack only the first two blobs and the last two can be read.
+    let (mut bad, mut lost, mut alone) = (BTreeMap::new(), BTreeSet::new(), 0);
+    for pack in blobs.chunk_by(|a, b| a.0 == b.0) {
+        if let [_, _, first, .., last, _, _] = pack {
+            _ = bad.insert(first.0, first.1 as usize..last.1 as usize + 1);
+            let dead = &pack[2..pack.len() - 2];
+            lost.extend(dead.iter().map(|blob| blob.3.clone()));
+            alone += pack.len();
+        }
+    }
+    assert!(bad.len() > 20, "{} packs", bad.len());
+
+    let target = tempdir()?;
+    let (from, to) = (source.path().to_path_buf(), target.path().join("test"));
+    let is_done = {
+        let lost = lost.clone();
+        move |pack: PackId, name: &String| {
+            if !lost.contains(name) {
+                return fs::read(to.join(name)).ok() == fs::read(from.join(name)).ok();
+            }
+            let error = format!("restore test/{name}: contents not restored: pack {pack} not read");
+            let errors = ERRORS.lock().expect("no panic");
+            errors.iter().any(|line| line.starts_with(&error))
+        }
+    };
+    // The files of each pack whose blobs were asked for alone, and those among
+    // them that weren't done when the next one was.
+    let asked = Arc::new(Mutex::new((BTreeMap::new(), BTreeSet::new())));
+    let watch = {
+        let asked = Arc::clone(&asked);
+        move |pack: PackId, range: &Range<usize>| {
+            let blob = blobs.iter().find(|blob| {
+                blob.0 == pack && *range == (blob.1 as usize..(blob.1 + blob.2) as usize)
+            });
+            if let Some(blob) = blob {
+                let (names, late) = &mut *asked.lock().expect("no panic");
+                let names: &mut Vec<_> = names.entry(pack).or_default();
+                late.extend(names.iter().filter(|name| !is_done(pack, name)).cloned());
+                names.push(blob.3.clone());
+            }
+        }
+    };
+    let faults = Faults {
+        bad,
+        watch: Some(Box::new(watch)),
+        ..Default::default()
+    };
+    let err = restore(&repo.open_rest(Arc::new(faults))?, target.path());
+    let err = err.expect_err("files not restored").to_string();
+    assert!(err.contains(&format!("`{}` files", lost.len())), "{err}");
+    let (asked, late) = asked.lock().expect("no panic").clone();
+    assert_eq!(asked.values().map(Vec::len).sum::<usize>(), alone);
+    assert_eq!(late, BTreeSet::new(), "held back");
     check(source.path(), &target.path().join("test"), &names, &lost)
 }

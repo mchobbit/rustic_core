@@ -1459,24 +1459,13 @@ fn restore_contents<S: Open>(
                     // BackOtter's restic: not a panic, which the release
                     // build's `panic = "abort"` made an exit 134 with no
                     // owner, mode or symlink set at all.
-                    let read = match &from_file {
-                        Some((file_idx, offset_file, length_file)) => {
-                            // read from existing file. BackOtter: it may be
-                            // gone since the plan.
-                            let name = &filenames[*file_idx];
-                            let read = dest
-                                .read_at(name, *offset_file, (*length_file).into())
-                                .map_err(|err| {
-                                    format!("{} not read: {err}", name.display()).into()
-                                });
-                            vec![read; blobs.len()]
-                        }
-                        // read needed part of the pack
-                        None => reads.blobs(&pack_id, offset, length, &blobs),
-                    };
 
-                    // save into needed files in parallel
-                    for ((bl, (id, name_dests)), read) in blobs.into_iter().zip(read) {
+                    // save into needed files in parallel. BackOtter: a blob
+                    // read alone is saved by this thread before it reads the
+                    // next one: that can take long, and all of the pool's
+                    // other threads may be busy with the same.
+                    let save = |i: usize, read: pack_reads::BlobRead, alone: bool| {
+                        let (bl, (id, name_dests)) = &blobs[i];
                         let size = bl.data_length().into();
                         // BackOtter: a blob that doesn't decrypt (a damaged
                         // pack) is written nowhere, as one with other
@@ -1497,11 +1486,11 @@ fn restore_contents<S: Open>(
                         let data = match data {
                             Ok(data) => data,
                             Err(err) => {
-                                for (file_idx, _) in name_dests {
+                                for &(file_idx, _) in name_dests {
                                     writer.skip(file_idx, &err);
                                     p.inc(size);
                                 }
-                                continue;
+                                return;
                             }
                         };
                         // BackOtter: a blob with other contents than its
@@ -1517,21 +1506,21 @@ fn restore_contents<S: Open>(
                                 ),
                                 None => format!("blob {id} from pack {pack_id} has other contents"),
                             };
-                            for (file_idx, _) in name_dests {
+                            for &(file_idx, _) in name_dests {
                                 writer.skip(file_idx, &err);
                                 p.inc(size);
                             }
-                            continue;
+                            return;
                         }
                         // BackOtter: an all-zero blob (holes give many,
                         // each written at many offsets) is looked at once:
                         // a file restored sparse gets nothing of it.
                         let zeros = name_dests.iter().any(|&(file_idx, _)| sparse[file_idx])
                             && local_destination::is_zero(&data);
-                        for (file_idx, start) in name_dests {
+                        for &(file_idx, start) in name_dests {
                             let data = data.clone();
                             let held = Arc::clone(&held);
-                            s1.spawn(move |_| {
+                            let write = move || {
                                 let _held = held;
                                 // BackOtter: through the file's handle,
                                 // which its first write sizes; a file that
@@ -1539,8 +1528,30 @@ fn restore_contents<S: Open>(
                                 // and left, not a panic.
                                 writer.write(file_idx, start, &data, zeros);
                                 p.inc(size);
-                            });
+                            };
+                            if alone {
+                                write();
+                            } else {
+                                s1.spawn(move |_| write());
+                            }
                         }
+                    };
+                    match &from_file {
+                        Some((file_idx, offset_file, length_file)) => {
+                            // read from existing file. BackOtter: it may be
+                            // gone since the plan.
+                            let name = &filenames[*file_idx];
+                            let read: pack_reads::BlobRead = dest
+                                .read_at(name, *offset_file, (*length_file).into())
+                                .map_err(|err| {
+                                    format!("{} not read: {err}", name.display()).into()
+                                });
+                            for i in 0..blobs.len() {
+                                save(i, read.clone(), false);
+                            }
+                        }
+                        // read needed part of the pack
+                        None => reads.blobs(&pack_id, offset, length, &blobs, save),
                     }
                 });
             }

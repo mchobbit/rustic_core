@@ -817,6 +817,8 @@ that either program restores what the other backed up.
   However many fail, each is read: some on a big bad place can be, and any
   limit misses some of those. So a pack of which nothing can be read takes
   a read for each blob, over REST half a minute if the server answers 500.
+  Each of them is written, or its files are reported, before the next one
+  is read: until all were tried can be hours.
   After each read that fails the restore looks whether the repository
   answers at all (a byte of what was read last, or the config, that of a
   hot/cold repository's cold part too). While it doesn't, nothing is read:
