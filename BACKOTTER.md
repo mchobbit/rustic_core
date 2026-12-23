@@ -324,7 +324,18 @@ that either program restores what the other backed up.
   project ID and holes with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY|O_CLOEXEC`
   (and `O_DIRECTORY`), and the opened file checked: one of another type, or
   at backup another file than the lstat saw, is skipped. Symlinks, FIFOs,
-  sockets and devices have no flags or project IDs either way.
+  sockets and devices have no flags or project IDs either way. A file
+  replaced since the lstat is saved with the metadata listed and the new
+  contents, as before, and with none of the new file's flags, project ID
+  or holes; the backup warns about it and counts it (`ignoring attributes
+  of PATH: file flags, project ID and holes not read: ...`; before, it
+  only said so at debug level). It does the same for a file another program
+  holds a lease on (`F_SETLEASE`: Samba with `kernel oplocks`, the NFS
+  server), but tries for up to 5 seconds first: with `O_NONBLOCK` the open
+  only asks for the lease, and the contents' open waits for it. Not for a
+  directory that another file system is mounted on since the lstat (an
+  automount point, which the open mounts). A backup path that is a symlink
+  to a file, which the walk follows, is opened through it.
 - A backup stores the mtime as each file's access time by default, as stock
   rustic does (and stock restic without `--with-atime`); `backup --set-atime
   yes` (or `set-atime = "yes"` in the config), which BackOtter passes, keeps
@@ -1646,7 +1657,10 @@ that either program restores what the other backed up.
   file ...; re-reading file`, as restic's `parts of ... not found in the
   repository index; storing the file again`), file flags or attributes
   (ACLs, project IDs, DOS, FAT and XFS attributes, system attributes) that
-  couldn't be read, extended attributes that couldn't be listed or read
+  couldn't be read (on Linux also where the file couldn't be opened for
+  them but its contents may be: a lease not given up, another file in its
+  place, too many open files or too little memory),
+  extended attributes that couldn't be listed or read
   (but not, for a directory above the backed-up paths, a permission
   refused, which restic ignores there), and a directory above the
   backed-up paths saved without its own metadata (restic fails such a
@@ -1664,8 +1678,11 @@ that either program restores what the other backed up.
   kept`, `av_quarantined: contents not
   backed up`, errors of the size
   scan, `--exclude-if-xattr` errors (the entry is still backed up), sockets
-  and doors skipped, and the errors of opening a file for its flags, which
-  are only logged at debug level. On restore,
+  and doors skipped, and the other errors of opening a file for its flags
+  (no permission, gone, an I/O error), which are only logged at debug
+  level: opening its contents, or listing it, meets them too, and that is
+  reported (except for a file unchanged since the parent, whose contents
+  aren't opened). On restore,
   `RestoreStats::errors` counts the failures of preparing (walking the
   destination for `--delete`, removing what is in the way, flags before
   entries or contents) and `Repository::restore` returns a

@@ -173,6 +173,17 @@ pub(crate) fn fill(path: &Path, node: &mut Node, m: &std::fs::Metadata, xattrs: 
     // On Linux, the one open of the file for its flags, project ID and holes;
     // on illumos, of its system attribute view.
     let f = os::open_for_attrs(sys, &node.node_type, m);
+    // On Linux it says what keeps it from opening a file whose contents may
+    // be read all the same.
+    #[cfg(target_os = "linux")]
+    let f = f.unwrap_or_else(|err| {
+        warn!(
+            "ignoring attributes of {}: file flags, project ID and holes not read: {err}",
+            path.display()
+        );
+        incomplete = true;
+        None
+    });
     if let Some(name) = os::FILE_FLAGS {
         // The system's module says when there are none worth an attribute:
         // a 0 can say something (a cleared archive flag on ZFS).

@@ -11,13 +11,14 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    time::{Duration, Instant},
 };
 
 use jiff::Timestamp;
 use log::{debug, warn};
 
 use super::{
-    HeldFlags, RestoreErrors, Unsupported, XattrErrors, path_error, set_flags_best_effort,
+    HeldFlags, RestoreErrors, Unsupported, XattrErrors, errno, path_error, set_flags_best_effort,
     sparse::{
         BCACHEFS_SUPER_MAGIC, FS_NOCOW_FL, ZFS_SUPER_MAGIC, get_flags, statfs_type,
         statfs_type_path,
@@ -223,19 +224,98 @@ fn open_for_flags(path: &Path, typ: &NodeType, listed: Option<&Metadata>) -> io:
     Ok(f)
 }
 
+/// How long a backup waits for a lease on a file to be given up
+/// ([`open_past_lease`]).
+const LEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// [`open_for_flags`] of a file the backup listed as `m`, waiting at most
+/// `limit` for a lease on it to be given up (`F_SETLEASE`: Samba and the NFS
+/// server hold one for a client that caches the file). With `O_NONBLOCK` the
+/// open asks for the lease and fails (`EWOULDBLOCK`), so it is made again;
+/// without, it could wait for ever, for a FIFO in the file's place by then.
+fn open_past_lease(path: &Path, typ: &NodeType, m: &Metadata, limit: Duration) -> io::Result<File> {
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let result = open_for_flags(path, typ, Some(m));
+        // Only a regular file has leases.
+        let leased = m.is_file()
+            && result
+                .as_ref()
+                .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock);
+        if !leased {
+            return result;
+        }
+        if start.elapsed() >= limit {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another program holds a lease on it",
+            ));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+/// Whether `err`, of [`open_past_lease`], may be over when the contents are
+/// opened: a lease, which that open waits for, or too many open files or too
+/// little memory.
+fn for_the_moment(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::WouldBlock
+        || matches!(errno(err), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM))
+}
+
+/// Whether another file has the name `path` by now than the one the backup
+/// listed as `m`. Not if it is gone, nor for a symlink to the listed file (a
+/// backup path, which the walk follows), nor for a directory on another file
+/// system than the listed one: opening an automount point mounts it there.
+fn replaced(path: &Path, m: &Metadata) -> bool {
+    let listed = |now: &Metadata| {
+        (now.file_type(), now.dev(), now.ino()) == (m.file_type(), m.dev(), m.ino())
+    };
+    let mounted = |now: &Metadata| m.is_dir() && now.is_dir() && now.dev() != m.dev();
+    std::fs::symlink_metadata(path).is_ok_and(|now| !listed(&now) && !mounted(&now))
+        && !std::fs::metadata(path).is_ok_and(|now| listed(&now))
+}
+
 /// Opens the regular file or directory at `path`, with metadata `m` (its
 /// lstat), once for its flags, project ID and holes. `None` for other types
-/// of file, and where it can't be opened (not readable, gone, replaced):
-/// then it has none of those.
-pub(super) fn open_for_attrs(path: &Path, typ: &NodeType, m: &Metadata) -> Option<File> {
+/// of file, and where opening its contents (listing a directory) fails too,
+/// which the backup reports (not readable, gone): then it has none of those.
+///
+/// # Errors
+///
+/// * If the contents may be read all the same, so that nothing else says
+///   that the file is saved without those: a lease on it isn't given up
+///   ([`open_past_lease`]), another file has its name by now, or there are
+///   too many open files, or too little memory, for the moment.
+pub(super) fn open_for_attrs(
+    path: &Path,
+    typ: &NodeType,
+    m: &Metadata,
+) -> io::Result<Option<File>> {
     if !matches!(typ, NodeType::File | NodeType::Dir) {
-        return None;
+        return Ok(None);
     }
-    // Not readable (not root) or gone: the backup reports that for the
-    // contents, if it matters.
-    open_for_flags(path, typ, Some(m))
-        .inspect_err(|err| debug!("no file flags, project ID or holes: {err}"))
-        .ok()
+    let result = open_past_lease(path, typ, m, LEASE_WAIT).or_else(|err| {
+        if !matches!(errno(&err), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return Err(err);
+        }
+        // A symlink (ENOTDIR where a directory was listed) may lead to the
+        // listed file: the walk follows a backup path that is one to a file.
+        open_past_lease(&std::fs::canonicalize(path)?, typ, m, LEASE_WAIT)
+    });
+    match result {
+        Ok(f) => Ok(Some(f)),
+        Err(err) if for_the_moment(&err) => Err(err),
+        Err(_) if replaced(path, m) => Err(io::Error::other("it was replaced since it was listed")),
+        // Not readable (not root) or gone: the backup reports that for the
+        // contents, if it matters.
+        Err(err) => {
+            debug!("no file flags, project ID or holes: {err}");
+            Ok(None)
+        }
+    }
 }
 
 fn set_flags(f: &File, flags: u32) -> io::Result<()> {
@@ -343,10 +423,13 @@ const fn wanted_flags(current: u32, flags: u32) -> u32 {
     (current & !KEPT_LATE) | (flags & KEPT_LATE)
 }
 
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "the signature every system's module has"
-)]
+/// Whether `err`, of an ioctl that reads attributes, says that the file
+/// system hasn't got them ([`unsupported`]). With `ENOSYS` too: Linux before
+/// 6.0 passes that on from a FUSE file system without ioctls.
+fn no_such_ioctl(err: &io::Error) -> bool {
+    unsupported(err) || errno(err) == Some(libc::ENOSYS)
+}
+
 pub(super) fn file_flags(
     path: &Path,
     _typ: &NodeType,
@@ -356,15 +439,15 @@ pub(super) fn file_flags(
     let Some(f) = f else {
         return Ok(None);
     };
-    // A file system without inode flags (ENOTTY, EOPNOTSUPP, ...).
-    let flags = get_flags(f);
-    Ok(Some(
-        flags
-            .inspect_err(|err| debug!("no file flags for {}: {err}", path.display()))
-            .unwrap_or_default()
-            & INODE_FLAGS,
-    )
-    .filter(|&flags| flags != 0))
+    match get_flags(f) {
+        Ok(flags) => Ok(Some(flags & INODE_FLAGS).filter(|&flags| flags != 0)),
+        // A file system without inode flags (ENOTTY, EOPNOTSUPP, ...).
+        Err(err) if no_such_ioctl(&err) => {
+            debug!("no file flags for {}: {err}", path.display());
+            Ok(None)
+        }
+        Err(err) => Err(path_error("FS_IOC_GETFLAGS", path, &err)),
+    }
 }
 
 /// Records the project ID of a regular file or directory, unless it is 0,
@@ -375,7 +458,7 @@ pub(super) fn fill_attributes(path: &Path, node: &mut Node, f: Option<&File>) ->
         return Ok(());
     };
     let dos_flags = fill_dos_flags(path, node, f);
-    fill_fat_attrs(path, node, f);
+    let fat_attrs = fill_fat_attrs(path, node, f);
     match get_fsxattr(f) {
         Ok(attr) => {
             node.meta
@@ -390,17 +473,17 @@ pub(super) fn fill_attributes(path: &Path, node: &mut Node, f: Option<&File>) ->
                     .map_err(io::Error::other)?;
             }
         }
-        Err(err) if unsupported(&err) => {}
+        Err(err) if no_such_ioctl(&err) => {}
         Err(err) => return Err(path_error("FS_IOC_FSGETXATTR", path, &err)),
     }
-    dos_flags
+    dos_flags.and(fat_attrs)
 }
 
 /// Records the FAT attributes of the file `f` at `path`, if it is on FAT and
-/// they are worth an attribute. An error only goes to the debug log.
-fn fill_fat_attrs(path: &Path, node: &mut Node, f: &File) {
+/// they are worth an attribute.
+fn fill_fat_attrs(path: &Path, node: &mut Node, f: &File) -> io::Result<()> {
     if !is_on(f, MSDOS_SUPER_MAGIC).unwrap_or(false) {
-        return;
+        return Ok(());
     }
     match get_u32(f, FAT_IOCTL_GET_ATTRIBUTES) {
         Ok(attrs) => {
@@ -410,8 +493,12 @@ fn fill_fat_attrs(path: &Path, node: &mut Node, f: &File) {
                     .set_u64(LINUX_FAT_ATTRS, kept.into());
             }
         }
-        Err(err) => debug!("no FAT attributes for {}: {err}", path.display()),
+        Err(err) if unsupported(&err) => {
+            debug!("no FAT attributes for {}: {err}", path.display());
+        }
+        Err(err) => return Err(path_error("FAT_IOCTL_GET_ATTRIBUTES", path, &err)),
     }
+    Ok(())
 }
 
 /// What `linux.fat_attrs` records for a regular file or (`dir`) directory
@@ -1763,7 +1850,7 @@ mod tests {
         let path = dir.path().join("f");
         std::fs::write(&path, b"x").unwrap();
         let m = std::fs::symlink_metadata(&path).unwrap();
-        let f = open_for_attrs(&path, &NodeType::File, &m).unwrap();
+        let f = open_for_attrs(&path, &NodeType::File, &m).unwrap().unwrap();
         if !is_zfs(&f).unwrap() {
             // Not ZFS: no attribute, and a restore says so.
             let mut node = Node::default();
@@ -1779,7 +1866,7 @@ mod tests {
         let attribute = |path: &Path, typ: &NodeType| {
             let m = std::fs::symlink_metadata(path).unwrap();
             let mut node = Node::default();
-            let f = open_for_attrs(path, typ, &m);
+            let f = open_for_attrs(path, typ, &m).unwrap();
             fill_attributes(path, &mut node, f.as_ref()).unwrap();
             node.meta.generic_attributes.number_u64(LINUX_ZFS_DOS_FLAGS)
         };
@@ -2047,7 +2134,7 @@ mod tests {
     fn filled(path: &Path, typ: &NodeType) -> Node {
         let m = std::fs::symlink_metadata(path).unwrap();
         let mut node = Node::new_node(OsStr::new("x"), typ.clone(), NodeMetadata::default());
-        let f = open_for_attrs(path, typ, &m);
+        let f = open_for_attrs(path, typ, &m).unwrap();
         fill_attributes(path, &mut node, f.as_ref()).unwrap();
         node
     }
@@ -2276,7 +2363,7 @@ mod tests {
         // A file where the node is a directory: O_DIRECTORY refuses it.
         let err = open_for_flags(&a, &NodeType::Dir, None).unwrap_err();
         assert_eq!(
-            err.raw_os_error().or_else(|| super::super::errno(&err)),
+            err.raw_os_error().or_else(|| errno(&err)),
             Some(libc::ENOTDIR)
         );
         // Another file than the backup listed under that name.
@@ -2607,7 +2694,7 @@ mod tests {
         // tests run in has a project ID of its own, which files inherit.
         let dir = tempfile::tempdir().unwrap();
         let m = std::fs::symlink_metadata(dir.path()).unwrap();
-        let f = open_for_attrs(dir.path(), &NodeType::Dir, &m);
+        let f = open_for_attrs(dir.path(), &NodeType::Dir, &m).unwrap();
         if f.as_ref()
             .and_then(|f| get_fsxattr(f).ok())
             .is_some_and(|attr| attr.projid != 0)
@@ -2618,7 +2705,7 @@ mod tests {
         std::fs::write(&path, b"x").unwrap();
         let m = std::fs::symlink_metadata(&path).unwrap();
         let mut node = Node::default();
-        let f = open_for_attrs(&path, &NodeType::File, &m);
+        let f = open_for_attrs(&path, &NodeType::File, &m).unwrap();
         assert!(f.is_some());
         fill_attributes(&path, &mut node, f.as_ref()).unwrap();
         assert_eq!(node.meta.generic_attributes.number(LINUX_PROJECT_ID), None);
@@ -2651,7 +2738,7 @@ mod tests {
     /// The change time of the file at `path`, a moment later, so that a
     /// write after this moves it.
     fn ctime_of(path: &Path) -> (i64, i64) {
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(30));
         let m = std::fs::symlink_metadata(path).unwrap();
         (m.ctime(), m.ctime_nsec())
     }
@@ -3111,21 +3198,322 @@ mod tests {
         let path = dir.path().join("f");
         std::fs::write(&path, b"x").unwrap();
         let m = std::fs::symlink_metadata(&path).unwrap();
-        assert!(open_for_attrs(&path, &NodeType::File, &m).is_some());
+        let open = |path: &Path, m: &Metadata| open_for_attrs(path, &NodeType::File, m);
+        assert!(open(&path, &m).unwrap().is_some());
         // A directory where the backup listed a file.
-        assert!(open_for_attrs(dir.path(), &NodeType::File, &m).is_none());
+        assert!(open(dir.path(), &m).is_err());
         // Replaced by another file.
         std::fs::remove_file(&path).unwrap();
         std::fs::write(dir.path().join("g"), b"x").unwrap();
         std::fs::write(&path, b"x").unwrap();
         let again = std::fs::symlink_metadata(&path).unwrap();
         if again.ino() != m.ino() {
-            assert!(open_for_attrs(&path, &NodeType::File, &m).is_none());
+            assert!(open(&path, &m).is_err());
         }
         // A symlink isn't followed.
         std::os::unix::fs::symlink(&path, dir.path().join("l")).unwrap();
         let lm = std::fs::symlink_metadata(dir.path().join("l")).unwrap();
-        assert!(open_for_attrs(&dir.path().join("l"), &NodeType::File, &lm).is_none());
+        assert!(open(&dir.path().join("l"), &lm).unwrap().is_none());
+    }
+
+    /// `fcntl(2)` of `f` with a command that takes an int, or nothing.
+    fn fcntl(f: &File, cmd: libc::c_int, arg: libc::c_int) -> io::Result<libc::c_int> {
+        // SAFETY: f is an open file, and cmd takes no pointer.
+        let result = unsafe { libc::fcntl(f.as_raw_fd(), cmd, arg) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(result)
+    }
+
+    /// A write lease on the file at `path`, as Samba takes for a client that
+    /// caches it: any open waits until it is given up. `None` where the file
+    /// system has no leases.
+    fn lease(path: &Path) -> Option<File> {
+        // From <fcntl.h>: the signal that says an open waits for the lease,
+        // until that is given up. By default SIGIO, which would end the
+        // tests; SIGURG is ignored.
+        const F_SETSIG: libc::c_int = 10;
+        let f = File::open(path).unwrap();
+        _ = fcntl(&f, F_SETSIG, libc::SIGURG).unwrap();
+        for _ in 0..500 {
+            match fcntl(&f, libc::F_SETLEASE, libc::F_WRLCK) {
+                Ok(_) => return Some(f),
+                // The file is still open elsewhere: in a child process
+                // another test has just forked.
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    eprintln!("no leases on {}: {err}", path.display());
+                    return None;
+                }
+            }
+        }
+        panic!("{} is open elsewhere", path.display());
+    }
+
+    /// Gives `lease` up a moment after an open asks for it, as Samba does
+    /// once its client has written back what it cached.
+    fn give_up_when_asked(lease: &File) {
+        wait_until_asked(lease);
+        std::thread::sleep(Duration::from_millis(200));
+        _ = fcntl(lease, libc::F_SETLEASE, libc::F_UNLCK).unwrap();
+    }
+
+    /// Waits until an open asks for `lease`: `F_GETLEASE` then says what it
+    /// is to become.
+    fn wait_until_asked(lease: &File) {
+        let start = Instant::now();
+        while fcntl(lease, libc::F_GETLEASE, 0).unwrap() == libc::F_WRLCK {
+            assert!(start.elapsed().as_secs() < 30, "not asked for");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A file that is all a hole at `path`, nodump where it can be.
+    fn holed_file(path: &Path) {
+        File::create(path).unwrap().set_len(1 << 20).unwrap();
+        make_nodump(path);
+    }
+
+    /// Gives the file or directory at `path` nodump, if it can have it.
+    fn make_nodump(path: &Path) {
+        let f = File::open(path).unwrap();
+        _ = get_flags(&f).and_then(|flags| set_flags(&f, flags | NODUMP));
+    }
+
+    /// The node of the file at `path`, which the backup listed as `m`, and
+    /// whether it counts as incomplete.
+    fn filled_as_listed(path: &Path, typ: &NodeType, m: &Metadata) -> (Node, bool) {
+        let mut node = Node::new_node(OsStr::new("x"), typ.clone(), NodeMetadata::default());
+        let incomplete = super::super::fill(path, &mut node, m, false);
+        (node, incomplete)
+    }
+
+    /// BackOtter: a file another program holds a lease on keeps its flags,
+    /// project ID and holes: the backup's open asks for the lease, and waits
+    /// for it.
+    #[test]
+    fn fill_waits_for_a_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        holed_file(&path);
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        let (want, incomplete) = filled_as_listed(&path, &NodeType::File, &m);
+        assert!(!incomplete);
+        if want.meta.generic_attributes.is_empty() {
+            eprintln!("no file flags or holes in {}", dir.path().display());
+            return;
+        }
+        let Some(lease) = lease(&path) else { return };
+        let (node, incomplete) = std::thread::scope(|s| {
+            _ = s.spawn(|| give_up_when_asked(&lease));
+            filled_as_listed(&path, &NodeType::File, &m)
+        });
+        assert_eq!(node, want);
+        assert!(!incomplete);
+    }
+
+    /// BackOtter: a lease that isn't given up is an error once the limit is
+    /// over, and doesn't keep the backup waiting.
+    #[test]
+    fn open_past_lease_gives_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        holed_file(&path);
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        let open = |limit| open_past_lease(&path, &NodeType::File, &m, limit);
+        _ = open(Duration::ZERO).unwrap();
+        let Some(_lease) = lease(&path) else { return };
+        let limit = Duration::from_millis(100);
+        let start = Instant::now();
+        let err = open(limit).unwrap_err();
+        assert!(start.elapsed() >= limit);
+        assert_eq!(err.to_string(), "another program holds a lease on it");
+        assert!(for_the_moment(&err));
+    }
+
+    /// BackOtter: a FIFO put in the file's place while the backup waits for
+    /// the lease doesn't hold it up, as it would an open without
+    /// `O_NONBLOCK`.
+    #[test]
+    fn fill_waits_for_no_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, fifo) = (dir.path().join("f"), dir.path().join("fifo"));
+        holed_file(&path);
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        let Some(lease) = lease(&path) else { return };
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let (node, incomplete) = std::thread::scope(|s| {
+            _ = s.spawn(|| {
+                wait_until_asked(&lease);
+                std::fs::rename(&fifo, &path).unwrap();
+            });
+            filled_as_listed(&path, &NodeType::File, &m)
+        });
+        assert!(node.meta.generic_attributes.is_empty(), "{node:?}");
+        assert!(incomplete, "nothing said");
+    }
+
+    /// BackOtter: a file or directory replaced since the backup listed it is
+    /// said to be saved without its flags, project ID and holes: the contents
+    /// are read from the new one, so that nothing else says so. It doesn't
+    /// get the new one's.
+    #[test]
+    fn fill_says_what_was_replaced() {
+        use crate::commands::restore::test_log;
+
+        test_log::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let make = |path: &Path, what: &str| match what {
+            "file" => holed_file(path),
+            "dir" => std::fs::create_dir(path).unwrap(),
+            _ => std::os::unix::fs::symlink(dir.path(), path).unwrap(),
+        };
+        for (listed, new) in [
+            ("file", "file"),
+            ("file", "dir"),
+            ("file", "link"),
+            ("dir", "dir"),
+            ("dir", "file"),
+            ("dir", "link"),
+        ] {
+            let typ = if listed == "dir" {
+                NodeType::Dir
+            } else {
+                NodeType::File
+            };
+            let path = dir.path().join(format!("{listed}-by-{new}"));
+            make(&path, listed);
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            // Kept under another name: the new one gets another inode.
+            std::fs::rename(&path, path.with_extension("old")).unwrap();
+            make(&path, new);
+            let (node, incomplete) = filled_as_listed(&path, &typ, &m);
+            assert!(node.meta.generic_attributes.is_empty(), "{node:?}");
+            assert!(incomplete, "{listed} by {new}: nothing said");
+            let said = test_log::lines(&format!("attributes of {}: ", path.display()));
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].1.ends_with("was replaced since it was listed"),
+                "{said:?}"
+            );
+        }
+    }
+
+    /// BackOtter: a backup path that is a symlink to a file is followed by the
+    /// walk, which gives the file's own metadata with it: its flags, project
+    /// ID and holes are read there too. So are those of a directory moved
+    /// since it was listed, with a symlink to it in its place.
+    #[test]
+    fn fill_follows_a_symlink_to_the_listed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, link) = (dir.path().join("f"), dir.path().join("link"));
+        holed_file(&path);
+        std::os::unix::fs::symlink("f", &link).unwrap();
+        let m = std::fs::metadata(&link).unwrap();
+        let want = filled_as_listed(&path, &NodeType::File, &m);
+        assert_eq!(filled_as_listed(&link, &NodeType::File, &m), want);
+        assert!(!want.1);
+
+        let (sub, moved) = (dir.path().join("sub"), dir.path().join("moved"));
+        std::fs::create_dir(&sub).unwrap();
+        make_nodump(&sub);
+        let m = std::fs::symlink_metadata(&sub).unwrap();
+        let want = filled_as_listed(&sub, &NodeType::Dir, &m);
+        std::fs::rename(&sub, &moved).unwrap();
+        std::os::unix::fs::symlink("moved", &sub).unwrap();
+        assert_eq!(filled_as_listed(&sub, &NodeType::Dir, &m), want);
+        assert!(!want.1);
+    }
+
+    /// BackOtter: nothing is said of a file that can't be opened at all, or
+    /// is gone, which the backup reports for its contents, nor of what wasn't
+    /// replaced: an automount point, on the file system mounted there since
+    /// it was listed, or a device saved as a file (`--set-blockdev`).
+    #[test]
+    fn fill_leaves_the_rest_to_the_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_m = std::fs::symlink_metadata(dir.path()).unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"x").unwrap();
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        let null = Path::new("/dev/null");
+        let null_m = std::fs::symlink_metadata(null).unwrap();
+        let said = |path: &Path, typ: NodeType, m: &Metadata| filled_as_listed(path, &typ, m).1;
+        assert!(!said(&path, NodeType::File, &m));
+        assert!(!said(dir.path(), NodeType::Dir, &dir_m));
+        assert!(!said(Path::new("/proc"), NodeType::Dir, &dir_m));
+        assert!(!said(null, NodeType::File, &null_m));
+        // A backup path that is a symlink to the file, too.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("f", &link).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!said(&path, NodeType::File, &m));
+        assert!(!said(&link, NodeType::File, &m));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!said(&path, NodeType::File, &m));
+    }
+
+    /// BackOtter: which errors of opening a file for its flags its contents
+    /// may not meet, whatever is there by then.
+    #[test]
+    fn errors_for_the_moment() {
+        for (code, want) in [
+            (libc::EWOULDBLOCK, true),
+            (libc::EMFILE, true),
+            (libc::ENFILE, true),
+            (libc::ENOMEM, true),
+            (libc::ENOENT, false),
+            (libc::EACCES, false),
+            (libc::EPERM, false),
+            (libc::EIO, false),
+            (libc::ESTALE, false),
+            (libc::ELOOP, false),
+        ] {
+            let err = io::Error::from_raw_os_error(code);
+            let wrapped = path_error("open", Path::new("f"), &err);
+            assert_eq!(for_the_moment(&wrapped), want, "{err}");
+        }
+    }
+
+    /// BackOtter: the answers of file systems without inode flags or project
+    /// IDs, FUSE's before Linux 6.0 included.
+    #[test]
+    fn no_such_ioctl_by_errno() {
+        for (code, want) in [
+            (libc::ENOTTY, true),
+            (libc::EOPNOTSUPP, true),
+            (libc::EINVAL, true),
+            (libc::ENOSYS, true),
+            (libc::EIO, false),
+            (libc::EACCES, false),
+            (libc::EPERM, false),
+        ] {
+            let err = io::Error::from_raw_os_error(code);
+            assert_eq!(no_such_ioctl(&err), want, "{err}");
+        }
+    }
+
+    /// BackOtter: file flags the file system has but doesn't give are an
+    /// error, which is warned about and counted; not those it hasn't got.
+    #[test]
+    fn file_flags_not_read_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = std::fs::symlink_metadata(dir.path()).unwrap();
+        let flags = |f: &File| file_flags(dir.path(), &NodeType::Dir, &m, Some(f));
+        // No ioctl goes through an O_PATH descriptor (EBADF).
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(dir.path())
+            .unwrap();
+        let err = flags(&f).unwrap_err();
+        assert_eq!(errno(&err), Some(libc::EBADF), "{err}");
+        // procfs has no flags (ENOTTY).
+        let f = File::open("/proc/self/status").unwrap();
+        assert_eq!(flags(&f).unwrap(), None);
     }
 
     #[test]
