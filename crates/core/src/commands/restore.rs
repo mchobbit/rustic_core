@@ -11,10 +11,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering as AtomicOrdering},
-    },
+    sync::Arc,
 };
 
 use itertools::Itertools;
@@ -23,7 +20,6 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::{
     backend::{
-        FileType, ReadBackend,
         decrypt::DecryptReadBackend,
         local_destination::{self, LocalDestination},
         node::{ExtendedAttribute, Node, NodeType, generic_attributes::XfsOptions},
@@ -31,7 +27,7 @@ use crate::{
     },
     blob::{BlobLocation, BlobLocations, DataId},
     crypto::hasher,
-    error::{ErrorKind, RusticError, RusticResult, Status},
+    error::{ErrorKind, RusticError, RusticResult},
     repofile::{SnapshotFile, packfile::PackId},
     repository::{IndexedFull, IndexedTree, Open, Repository},
 };
@@ -41,10 +37,11 @@ pub use exact::CloneSources;
 // BackOtter: one handle per file while it has blobs to come.
 mod files_writer;
 // BackOtter: our own parts of the restore, in files of ours: whether the
-// destination is fresh, the bytes held at once, and what the plan keeps of
-// the destination and removes from it.
+// destination is fresh, the bytes held at once, the reads of packs that
+// fail, and what the plan keeps of the destination and removes from it.
 mod budget;
 mod fresh;
+mod pack_reads;
 mod prepare;
 pub use fresh::restore_target_is_fresh;
 pub(crate) use prepare::making_entries;
@@ -66,13 +63,23 @@ pub(crate) mod constants {
     /// ~1.7 GB and was killed in the OpenBSD rescue image, which has 3 GiB
     /// and no swap.
     pub(crate) const MAX_RESTORE_BYTES_IN_FLIGHT: u64 = 256 * 1024 * 1024;
-    /// BackOtter: how often a pack's part is read before the files that
-    /// were to get its blobs are left without their contents (a backend
-    /// error that outlasts the backend's own retries, a bad sector).
+    /// BackOtter: how often a pack's part is read before each of its blobs is
+    /// read alone (a backend error that outlasts the backend's own retries, a
+    /// bad sector).
     pub(crate) const PACK_READ_TRIES: u32 = 3;
     /// BackOtter: the wait before the second read of a pack's part; it
     /// doubles before each further one.
     pub(crate) const PACK_READ_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+    /// BackOtter: how many blobs of such a part in a row may fail before the
+    /// others are left unread, if that took [`READ_PATIENCE`]. Five are the
+    /// first of one bad place, the last of another, and the middle and the
+    /// quarters of what is between: good blobs there are found if they are a
+    /// quarter of it.
+    pub(crate) const BLOB_READ_TRIES: u32 = 5;
+    /// BackOtter: how long the restore goes on without anything read: with
+    /// the blobs of a damaged part, and waiting for a backend that doesn't
+    /// answer (a server that restarts, a network that is down).
+    pub(crate) const READ_PATIENCE: std::time::Duration = std::time::Duration::from_mins(5);
 }
 
 type Filenames = Vec<PathBuf>;
@@ -1294,72 +1301,6 @@ impl PackInfo {
     }
 }
 
-/// BackOtter: `length` bytes of the pack `pack_id` at `offset`, read up to
-/// [`constants::PACK_READ_TRIES`] times, with a growing wait between, for a
-/// backend error that outlasts the backend's own retries (a network error, a
-/// disk that hasn't spun up). The last error if no read succeeds. A pack cut
-/// short is read once, as it won't get longer; an answer with fewer bytes
-/// than asked for is an error, whatever the backend, as the pack's blobs are
-/// taken from it by their offsets.
-///
-/// `unread` counts the packs given up on since the last pack read: once
-/// [`constants::PACK_READ_TRIES`] are, the backend is taken for gone and
-/// each pack is tried once, without a wait, until one is read again, so that
-/// a repository that can't be reached at all doesn't hold the restore for
-/// seconds per pack.
-fn read_pack_part(
-    be: &impl ReadBackend,
-    pack_id: &PackId,
-    offset: u32,
-    length: u32,
-    unread: &AtomicU32,
-) -> RusticResult<bytes::Bytes> {
-    let tries = if unread.load(AtomicOrdering::Relaxed) >= constants::PACK_READ_TRIES {
-        1
-    } else {
-        constants::PACK_READ_TRIES
-    };
-    let mut wait = constants::PACK_READ_BACKOFF;
-    let mut tried = 1;
-    loop {
-        let read = be.read_partial(FileType::Pack, pack_id, false, offset, length);
-        match read.and_then(|data| all_of(data, length)) {
-            Ok(data) => {
-                unread.store(0, AtomicOrdering::Relaxed);
-                return Ok(data);
-            }
-            Err(err) if tried >= tries || err.is_permanent() => {
-                _ = unread.fetch_add(1, AtomicOrdering::Relaxed);
-                return Err(err);
-            }
-            Err(err) => {
-                warn!(
-                    "pack {pack_id} not read (try {tried} of {tries}), again in {}s: {err}",
-                    wait.as_secs()
-                );
-                std::thread::sleep(wait);
-                wait *= 2;
-                tried += 1;
-            }
-        }
-    }
-}
-
-/// BackOtter: `data`, a backend's answer to a read of `length` bytes, if it
-/// has them all.
-fn all_of(data: bytes::Bytes, length: u32) -> RusticResult<bytes::Bytes> {
-    if data.len() < length as usize {
-        return Err(RusticError::new(
-            ErrorKind::Backend,
-            "The backend gave {got} bytes, not the {length} asked for.",
-        )
-        .attach_context("got", data.len().to_string())
-        .attach_context("length", length.to_string())
-        .attach_status(Status::Permanent));
-    }
-    Ok(data)
-}
-
 /// [`restore_contents`] restores all files contents as described by `file_infos`
 /// using the [`DecryptReadBackend`] `be` and writing them into the [`LocalDestination`] `dest`.
 ///
@@ -1477,8 +1418,7 @@ fn restore_contents<S: Open>(
         })?;
 
     let budget = &budget::ByteBudget::new(constants::MAX_RESTORE_BYTES_IN_FLIGHT);
-    // BackOtter: the packs given up on since the last one read (read_pack_part).
-    let unread = &AtomicU32::new(0);
+    let reads = &pack_reads::PackReads::new(be);
 
     pool.in_place_scope(|s| {
         for PackInfo {
@@ -1488,13 +1428,16 @@ fn restore_contents<S: Open>(
                 BlobLocations {
                     offset,
                     length,
-                    blobs,
+                    mut blobs,
                 },
         } in packs
         {
             let p = &p;
             let writer = &writer;
 
+            // BackOtter: those that every file of theirs has already, which
+            // may lie between others in a pack's part, aren't needed.
+            blobs.retain(|(_, (_, name_dests))| !name_dests.is_empty());
             if !blobs.is_empty() {
                 // BackOtter: a pack's bytes are taken from the budget here,
                 // on the thread that runs this closure (not the pool's,
@@ -1510,137 +1453,61 @@ fn restore_contents<S: Open>(
                 let held = Arc::new(budget.acquire(cost));
                 // TODO: error handling!
                 s.spawn(move |s1| {
-                    let mut one_by_one = false;
-                    let read_data = match &from_file {
+                    // BackOtter: what can't be read leaves the files that
+                    // were to get it without their contents, each reported,
+                    // and the restore goes on (its metadata pass too), as in
+                    // BackOtter's restic: not a panic, which the release
+                    // build's `panic = "abort"` made an exit 134 with no
+                    // owner, mode or symlink set at all.
+                    let read = match &from_file {
                         Some((file_idx, offset_file, length_file)) => {
-                            // read from existing file. BackOtter: one that
-                            // can't be read (gone since the plan) leaves the
-                            // files that were to get its part without their
-                            // contents, each reported, not a panic.
+                            // read from existing file. BackOtter: it may be
+                            // gone since the plan.
                             let name = &filenames[*file_idx];
-                            match dest.read_at(name, *offset_file, (*length_file).into()) {
-                                Ok(data) => data,
-                                Err(err) => {
-                                    let err = format!("{} not read: {err}", name.display());
-                                    for (bl, (_, name_dests)) in blobs {
-                                        for (file_idx, _) in name_dests {
-                                            writer.skip(file_idx, &err);
-                                            p.inc(bl.data_length().into());
-                                        }
-                                    }
-                                    return;
-                                }
-                            }
+                            let read = dest
+                                .read_at(name, *offset_file, (*length_file).into())
+                                .map_err(|err| {
+                                    format!("{} not read: {err}", name.display()).into()
+                                });
+                            vec![read; blobs.len()]
                         }
-                        None => {
-                            // read needed part of the pack. BackOtter: one
-                            // that can't be read, after a few tries, leaves
-                            // the files that were to get its blobs without
-                            // their contents, each reported, and the restore
-                            // goes on (its metadata pass too), as in
-                            // BackOtter's restic: not a panic, which the
-                            // release build's `panic = "abort"` made an exit
-                            // 134 with no owner, mode or symlink set at all.
-                            // One read of several blobs that fails is
-                            // followed by a read of each blob, so that a bad
-                            // sector costs only the files of the blobs in
-                            // it (`read_data` empty, `one_by_one`); not
-                            // while the backend looks gone (read_pack_part).
-                            match read_pack_part(be, &pack_id, offset, length, unread) {
-                                Ok(data) => data,
-                                Err(err)
-                                    if blobs.len() > 1
-                                        && unread.load(AtomicOrdering::Relaxed)
-                                            < constants::PACK_READ_TRIES =>
-                                {
-                                    warn!(
-                                        "pack {pack_id} not read from {offset} ({length} bytes), each blob read alone: {err}"
-                                    );
-                                    one_by_one = true;
-                                    bytes::Bytes::new()
-                                }
-                                Err(err) => {
-                                    let err = format!("pack {pack_id} not read: {err}");
-                                    for (bl, (_, name_dests)) in blobs {
-                                        for (file_idx, _) in name_dests {
-                                            writer.skip(file_idx, &err);
-                                            p.inc(bl.data_length().into());
-                                        }
-                                    }
-                                    return;
-                                }
-                            }
-                        }
+                        // read needed part of the pack
+                        None => reads.blobs(&pack_id, offset, length, &blobs),
                     };
 
                     // save into needed files in parallel
-                    for (bl, (id, name_dests)) in blobs {
+                    for ((bl, (id, name_dests)), read) in blobs.into_iter().zip(read) {
                         let size = bl.data_length().into();
+                        // BackOtter: a blob that doesn't decrypt (a damaged
+                        // pack) is written nowhere, as one with other
+                        // contents below.
                         let data = if from_file.is_some() {
-                            read_data.clone()
+                            read
                         } else {
-                            let start = usize::try_from(bl.offset - offset)
-                                .expect("convert from u32 to usize should not fail!");
-                            let end = usize::try_from(bl.offset + bl.length - offset)
-                                .expect("convert from u32 to usize should not fail!");
-                            // BackOtter: after a failed read of several
-                            // blobs, this one's own read, once: one that
-                            // fails leaves its files without their contents.
-                            let alone;
-                            let encrypted = if one_by_one {
-                                if name_dests.is_empty() {
-                                    continue;
+                            read.and_then(|data| {
+                                be.read_encrypted_from_partial(&data, bl.uncompressed_length)
+                                    .map_err(|err| {
+                                        format!("blob {id} from pack {pack_id} not decrypted: {err}")
+                                            .into()
+                                    })
+                            })
+                        };
+                        let data = match data {
+                            Ok(data) => data,
+                            Err(err) => {
+                                for (file_idx, _) in name_dests {
+                                    writer.skip(file_idx, &err);
+                                    p.inc(size);
                                 }
-                                match be.read_partial(
-                                    FileType::Pack,
-                                    &pack_id,
-                                    false,
-                                    bl.offset,
-                                    bl.length,
-                                ) {
-                                    Ok(data) => {
-                                        unread.store(0, AtomicOrdering::Relaxed);
-                                        alone = data;
-                                        &alone[..]
-                                    }
-                                    Err(err) => {
-                                        let err = format!("pack {pack_id} not read: {err}");
-                                        for (file_idx, _) in name_dests {
-                                            writer.skip(file_idx, &err);
-                                            p.inc(size);
-                                        }
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                &read_data[start..end]
-                            };
-                            // BackOtter: a blob that doesn't decrypt (a
-                            // damaged pack) is written nowhere, as one with
-                            // other contents below.
-                            match be.read_encrypted_from_partial(
-                                encrypted,
-                                bl.uncompressed_length,
-                            ) {
-                                Ok(data) => data,
-                                Err(err) => {
-                                    let err = format!(
-                                        "blob {id} from pack {pack_id} not decrypted: {err}"
-                                    );
-                                    for (file_idx, _) in name_dests {
-                                        writer.skip(file_idx, &err);
-                                        p.inc(size);
-                                    }
-                                    continue;
-                                }
+                                continue;
                             }
                         };
                         // BackOtter: a blob with other contents than its
                         // id's is written nowhere: the pack has others there
                         // (what it holds is authenticated, but not as that
                         // blob), or the existing file has changed since it
-                        // was matched. One that goes to no file isn't hashed.
-                        if !name_dests.is_empty() && hasher::hash(&data) != id.into_inner() {
+                        // was matched.
+                        if hasher::hash(&data) != id.into_inner() {
                             let err = match &from_file {
                                 Some((i, at, _)) => format!(
                                     "blob {id} not as matched in {} at {at}",
@@ -1926,66 +1793,6 @@ impl RestorePlan {
 mod tests {
     use super::*;
     use crate::backend::node::generic_attributes::UNIX_SPARSE;
-
-    /// BackOtter (B1): a pack part is read again after a failed read, and
-    /// once [`constants::PACK_READ_TRIES`] packs in a row were given up on,
-    /// tried once only, with no wait; a read resets that.
-    #[test]
-    fn pack_read_retried_then_once_while_the_backend_is_gone() {
-        use crate::backend::MockBackend;
-        use std::time::Instant;
-
-        let fail = || Err(RusticError::new(ErrorKind::Backend, "gone"));
-        let pack = PackId::default();
-        let mut be = MockBackend::new();
-        let mut seq = mockall::Sequence::new();
-        // First pack: one failure, then read (after one wait).
-        _ = be
-            .expect_read_partial()
-            .times(1)
-            .in_sequence(&mut seq)
-            .returning(move |_, _, _, _, _| fail());
-        _ = be
-            .expect_read_partial()
-            .times(1)
-            .in_sequence(&mut seq)
-            .returning(|_, _, _, _, _| Ok(bytes::Bytes::from_static(b"x")));
-        // Then a backend that is gone: each pack once.
-        _ = be
-            .expect_read_partial()
-            .times(2)
-            .in_sequence(&mut seq)
-            .returning(move |_, _, _, _, _| fail());
-        let unread = AtomicU32::new(0);
-        let t = Instant::now();
-        assert!(read_pack_part(&be, &pack, 0, 1, &unread).is_ok());
-        assert!(t.elapsed() >= constants::PACK_READ_BACKOFF);
-        assert_eq!(unread.load(AtomicOrdering::Relaxed), 0);
-        unread.store(constants::PACK_READ_TRIES, AtomicOrdering::Relaxed);
-        let t = Instant::now();
-        assert!(read_pack_part(&be, &pack, 0, 1, &unread).is_err());
-        assert!(read_pack_part(&be, &pack, 0, 1, &unread).is_err());
-        assert!(t.elapsed() < constants::PACK_READ_BACKOFF);
-        assert_eq!(
-            unread.load(AtomicOrdering::Relaxed),
-            constants::PACK_READ_TRIES + 2
-        );
-    }
-
-    /// BackOtter: a part answered with fewer bytes than it has isn't read:
-    /// its blobs would be taken from past its end. It isn't read again.
-    #[test]
-    fn pack_part_answered_short_is_not_read() {
-        let mut be = crate::backend::MockBackend::new();
-        _ = be
-            .expect_read_partial()
-            .times(1)
-            .returning(|_, _, _, _, _| Ok(bytes::Bytes::from_static(b"four")));
-        let unread = AtomicU32::new(0);
-        let err = read_pack_part(&be, &PackId::default(), 0, 5, &unread).unwrap_err();
-        assert!(err.to_string().contains("4 bytes, not the 5"), "{err}");
-        assert_eq!(unread.load(AtomicOrdering::Relaxed), 1);
-    }
 
     #[test]
     fn write_sparse_when_marked_or_asked() {

@@ -3,23 +3,29 @@
 //! everything else is restored.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
+    ops::Range,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
+use bytesize::ByteSize;
 use tempfile::{TempDir, tempdir};
 use walkdir::WalkDir;
 
 use rustic_backend::{LocalBackend, RestBackend};
 use rustic_core::{
-    BackupOptions, CheckOptions, ConfigOptions, Credentials, IndexedFull, KeyOptions,
+    BackupOptions, CheckOptions, ConfigOptions, Credentials, Id, IndexedFull, KeyOptions,
     LocalDestination, LsOptions, PathList, Repository, RepositoryBackends, RepositoryOptions,
     RestoreOptions, WriteBackend,
     repofile::{MasterKey, PackId, SnapshotFile},
@@ -38,16 +44,49 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// What is wrong with a server.
+#[derive(Debug, Default)]
+struct Faults {
+    /// The bytes of its packs that it can't read (bad sectors): an answer
+    /// breaks off before the first of them.
+    bad: BTreeMap<PackId, Range<usize>>,
+    /// It goes away, and answers nothing for that long, when it is asked for
+    /// (a part of) a pack for the nth time.
+    away: Option<(u32, Duration)>,
+    /// How often it was, and when it went away.
+    asked: AtomicU32,
+    since: OnceLock<Instant>,
+}
+
+impl Faults {
+    /// Whether a request, for (a part of) a pack or for anything else, is
+    /// answered.
+    fn answers(&self, pack: bool) -> bool {
+        let Some((nth, time)) = self.away else {
+            return true;
+        };
+        if pack && self.asked.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+            self.since.set(Instant::now()).expect("it goes away once");
+        }
+        self.since.get().is_none_or(|since| since.elapsed() > time)
+    }
+}
+
 /// Answers a request for a list of the files of the repository in `repo`, or
 /// for one of them, as a REST server does: a range with the bytes of it that
 /// the file has (RFC 9110 14.1.2), or with 416 if it has none.
-fn answer(repo: &Path, stream: TcpStream) -> Result<()> {
+fn answer(repo: &Path, faults: &Faults, stream: TcpStream) -> Result<()> {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     _ = stream.read_line(&mut line)?;
     let head = line.starts_with("HEAD ");
     let path = line.split(' ').nth(1).unwrap_or_default();
     let path = path.trim_start_matches('/').to_string();
+    let pack = path.strip_prefix("data/");
+    let pack = pack.and_then(|id| Some(PackId::from(id.parse::<Id>().ok()?)));
+    if !faults.answers(pack.is_some()) {
+        return Ok(());
+    }
     let body = if path.ends_with('/') {
         let mut list = Vec::new();
         for entry in WalkDir::new(repo.join(path)) {
@@ -86,7 +125,11 @@ fn answer(repo: &Path, stream: TcpStream) -> Result<()> {
         "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
     )?;
     if !head {
-        stream.write_all(&body[range])?;
+        // As far as the bad sector, if there is one.
+        let bad = pack.and_then(|pack| faults.bad.get(&pack));
+        let bad = bad.filter(|bad| bad.start < range.end && bad.end > range.start);
+        let end = bad.map_or(range.end, |bad| bad.start.max(range.start));
+        stream.write_all(&body[range.start..end])?;
     }
     Ok(())
 }
@@ -98,19 +141,23 @@ struct Repo {
 }
 
 impl Repo {
-    fn of(source: &Path) -> Result<Self> {
+    /// Its packs are of 32 MiB or so, or of `pack_size`.
+    fn of(source: &Path, pack_size: Option<u64>) -> Result<Self> {
         let repo = Self {
             dir: tempdir()?,
             key: MasterKey::new(),
         };
         let be = LocalBackend::new(repo.dir.path().to_str().expect("utf-8"), None)?;
-        let opened = Repository::new(&options(), &RepositoryBackends::new(Arc::new(be), None))?
-            .init(
-                &repo.credentials(),
-                &KeyOptions::default(),
-                &ConfigOptions::default(),
-            )?
-            .to_indexed_ids()?;
+        let opened = Repository::new(
+            &repo.options(),
+            &RepositoryBackends::new(Arc::new(be), None),
+        )?
+        .init(
+            &repo.credentials(),
+            &KeyOptions::default(),
+            &ConfigOptions::default().set_datapack_size(pack_size.map(ByteSize)),
+        )?
+        .to_indexed_ids()?;
         let opts = BackupOptions::default().as_path(PathBuf::from("test"));
         let paths = PathList::from_iter(Some(source.to_path_buf()));
         _ = opened.backup(&opts, &paths, SnapshotFile::default())?;
@@ -121,23 +168,28 @@ impl Repo {
         Credentials::Masterkey(self.key.clone())
     }
 
+    /// With a cache, which has the trees since the backup.
+    fn options(&self) -> RepositoryOptions {
+        RepositoryOptions::default().cache_dir(self.dir.path().join("cache"))
+    }
+
     /// Opens it through `be`.
     fn open(&self, be: impl WriteBackend) -> Result<Repository<impl IndexedFull>> {
         let backends = RepositoryBackends::new(Arc::new(be), None);
-        let repo = Repository::new(&options(), &backends)?.open(&self.credentials())?;
+        let repo = Repository::new(&self.options(), &backends)?.open(&self.credentials())?;
         Ok(repo.to_indexed()?)
     }
 
-    /// Opens it through a REST server on this machine, whose failed requests
-    /// aren't made again.
-    fn open_rest(&self) -> Result<Repository<impl IndexedFull>> {
+    /// Opens it through a REST server on this machine with these `faults`,
+    /// whose failed requests the backend doesn't make again.
+    fn open_rest(&self, faults: Arc<Faults>) -> Result<Repository<impl IndexedFull>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}/", listener.local_addr()?);
         let dir = self.dir.path().to_path_buf();
         _ = thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let dir = dir.clone();
-                _ = thread::spawn(move || answer(&dir, stream));
+                let (dir, faults) = (dir.clone(), Arc::clone(&faults));
+                _ = thread::spawn(move || answer(&dir, &faults, stream));
             }
         });
         let retry = [("retry".to_string(), "off".to_string())];
@@ -148,10 +200,6 @@ impl Repo {
         let hex = pack.to_hex();
         self.dir.path().join("data").join(&hex[..2]).join(&*hex)
     }
-}
-
-fn options() -> RepositoryOptions {
-    RepositoryOptions::default().no_cache(true)
 }
 
 /// Where the contents of the snapshot's files `names`, a blob each, are: the
@@ -229,8 +277,8 @@ fn check(source: &Path, restored: &Path, names: &[String], lost: &BTreeSet<Strin
 fn cut_short() -> Result<(TempDir, Vec<String>, Repo, BTreeSet<String>)> {
     let source = tempdir()?;
     let names = tree(source.path(), 12, 20_000)?;
-    let repo = Repo::of(source.path())?;
-    let blobs = blobs(&repo.open_rest()?, &names)?;
+    let repo = Repo::of(source.path(), None)?;
+    let blobs = blobs(&repo.open_rest(Arc::default())?, &names)?;
     assert!(blobs.iter().all(|blob| blob.0 == blobs[0].0), "one pack");
     let (pack, offset, length, _) = &blobs[5];
     let file = repo.pack_path(pack);
@@ -248,7 +296,8 @@ fn cut_short() -> Result<(TempDir, Vec<String>, Repo, BTreeSet<String>)> {
 fn restore_of_a_pack_cut_short() -> Result<()> {
     let (source, names, repo, lost) = cut_short()?;
     let target = tempdir()?;
-    let err = restore(&repo.open_rest()?, target.path()).expect_err("seven files not restored");
+    let err = restore(&repo.open_rest(Arc::default())?, target.path())
+        .expect_err("seven files not restored");
     assert!(err.to_string().contains("`7` files"), "{err}");
     check(source.path(), &target.path().join("test"), &names, &lost)
 }
@@ -258,7 +307,7 @@ fn restore_of_a_pack_cut_short() -> Result<()> {
 #[test]
 fn check_and_dump_of_a_pack_cut_short() -> Result<()> {
     let (source, names, repo, lost) = cut_short()?;
-    let repo = repo.open_rest()?;
+    let repo = repo.open_rest(Arc::default())?;
     let checked = repo.check(CheckOptions::default().read_data(true))?;
     assert!(checked.is_ok().is_err());
     for name in &names {
@@ -271,4 +320,65 @@ fn check_and_dump_of_a_pack_cut_short() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A repository of 400 small files, a blob each, in packs of 40 kB or so: the
+/// tree backed up, the files' names, the repository, and their blobs.
+#[allow(clippy::type_complexity)]
+fn many_packs() -> Result<(TempDir, Vec<String>, Repo, Vec<(PackId, u32, u32, String)>)> {
+    let source = tempdir()?;
+    let names = tree(source.path(), 400, 900)?;
+    let repo = Repo::of(source.path(), Some(40_000))?;
+    let blobs = blobs(&repo.open_rest(Arc::default())?, &names)?;
+    Ok((source, names, repo, blobs))
+}
+
+/// Packs with a bad sector each, all of them read at the same time, as when a
+/// restore that failed is run again and they are all that is left to read:
+/// each loses the files on its bad sector, and no other.
+#[test]
+fn restore_of_packs_with_a_bad_sector_each() -> Result<()> {
+    const SECTOR: usize = 4096;
+    let (source, names, repo, blobs) = many_packs()?;
+    let packs: BTreeSet<_> = blobs.iter().map(|blob| blob.0).collect();
+    assert!(packs.len() > 8, "{} packs", packs.len());
+    // In another place in each: at its start, in it, and at its end.
+    let bad: BTreeMap<_, _> = (0..)
+        .zip(packs)
+        .map(|(n, pack)| (pack, n % 10 * SECTOR..(n % 10 + 1) * SECTOR))
+        .collect();
+    let mut lost = BTreeSet::new();
+    for (pack, offset, length, name) in &blobs {
+        let (start, bad) = (*offset as usize, &bad[pack]);
+        if start < bad.end && start + *length as usize > bad.start {
+            _ = lost.insert(name.clone());
+        }
+    }
+    assert!(lost.len() > 2 * bad.len(), "{} files on them", lost.len());
+
+    let faults = Faults {
+        bad,
+        ..Default::default()
+    };
+    let target = tempdir()?;
+    let err = restore(&repo.open_rest(Arc::new(faults))?, target.path());
+    let err = err.expect_err("files not restored");
+    let text = format!("`{}` files", lost.len());
+    assert!(err.to_string().contains(&text), "{text}: {err}");
+    check(source.path(), &target.path().join("test"), &names, &lost)
+}
+
+/// A server that restarts during the restore, and is away for longer than a
+/// read that failed was tried again for: nothing is lost.
+#[test]
+fn restore_while_the_server_restarts() -> Result<()> {
+    let (source, names, repo, _) = many_packs()?;
+    let faults = Faults {
+        away: Some((3, Duration::from_secs(5))),
+        ..Default::default()
+    };
+    let target = tempdir()?;
+    restore(&repo.open_rest(Arc::new(faults))?, target.path())?;
+    let lost = BTreeSet::new();
+    check(source.path(), &target.path().join("test"), &names, &lost)
 }

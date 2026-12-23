@@ -88,7 +88,7 @@ struct Bucket {
 
 /// Locks `mutex`, poisoned or not: a panic in a write leaves the counts
 /// as they are, and the restore's scope passes the panic on.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

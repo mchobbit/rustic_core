@@ -802,6 +802,24 @@ that either program restores what the other backed up.
   isn't made again: the file won't get longer. `restore` then reads the
   part's blobs one by one, and reports only the files whose contents are
   past the cut (`restore PATH: contents not restored: ...`).
+- A read of a pack that fails costs `restore` only the files whose
+  contents can't be read (`commands/restore/pack_reads.rs`, `PackReads`;
+  stock rustic panicked: an `unwrap`). A pack's part, many blobs in one
+  read, is read up to 3 times, waiting 1 s and 2 s, and then its blobs one
+  by one: from both ends on to the first that fails, then what may be good
+  between those two. That stops after 5 blobs in a row that failed if they
+  took 5 minutes, or, when the last three parts gave nothing at all (the
+  whole part is then read once), as soon as 5 have failed. After each read
+  that fails the restore looks whether the repository answers at all (a
+  byte of what was read last, or the config). While it doesn't, nothing is
+  read: one that is back within 5 minutes cost nothing, any other is given
+  up on once, with all that isn't read yet (`pack ID not read: the
+  repository doesn't answer any more`). 0.14.0+backotter.10 took three
+  parts in a row that failed for a repository that is gone. Packs with a
+  bad sector each that were read at the same time, as in a second run
+  after one that failed, were so given up on whole; and a server that did
+  go away was still asked for each blob of the packs under way, half a
+  minute each, for hours.
 - An owner, a mode or times that can't be set are warned of as in stock
   rustic, to the letter (`restore PATH: setting UID/GID failed.`,
   `setting User/Group failed.`, `chmod failed.`, `setting file times
@@ -2224,11 +2242,11 @@ above has it as history):
   keeps upstream's loop and closures, and what the fork does there is in
   `commands/restore/prepare.rs` (`Prepare`, whose methods the loop and
   closures call), with the fork's other parts of the restore in
-  `restore/{exact,files_writer,fresh,budget}.rs`. Where upstream changed
-  the function, take its lines and keep the calls into `Prepare`
-  (`target_of`, `found_under_another_name`, `existing_dir`, `created_dir`,
-  `later_link_name`, `plan_node_file` in place of the match on
-  `add_file`, `replace_existing`, `finish`, `into_plan`).
+  `restore/{exact,files_writer,fresh,budget,pack_reads}.rs`. Where
+  upstream changed the function, take its lines and keep the calls into
+  `Prepare` (`target_of`, `found_under_another_name`, `existing_dir`,
+  `created_dir`, `later_link_name`, `plan_node_file` in place of the match
+  on `add_file`, `replace_existing`, `finish`, `into_plan`).
 - Drop each cherry-pick the release has (`git cherry-pick -x` names
   upstream's commit in the message), and each BackOtter patch that
   upstream now does itself, keeping its test where that checks upstream's
