@@ -287,6 +287,27 @@ pub(super) fn record(
     node.meta.generic_attributes.set(ILLUMOS_ACL, &acl)
 }
 
+/// The ACL a restore gives a file (a directory, if `dir`) that has `acl`, and
+/// had none in the snapshot, before `chmod(2)` gives it the permission bits
+/// `mode`. None if `acl` is one that a mode gives, this or another: that one
+/// `chmod(2)` replaces whole, whatever ZFS's `aclmode` is.
+///
+/// Any other can't be left to it. Under `passthrough` and `groupmask` it
+/// keeps the entries that name a user or group, or are inheritable. Under
+/// `restricted` it fails for a file with those, and for one whose owner@ is
+/// denied a right of [`OWNER_ONLY_ALLOWED`] or isn't given it, which
+/// [`is_trivial`] doesn't look at.
+///
+/// It is the ACL `mode` gives, with the owner's read and write (a directory's
+/// search, too) added until then: the restore may still need them.
+pub(super) fn before_chmod(acl: &[AceEntry], mode: u32, dir: bool) -> Option<Vec<AceEntry>> {
+    // One that a mode gives is that of the mode it says, no other.
+    if acl.is_empty() || given_by_mode(acl, mode_of(acl), dir) {
+        return None;
+    }
+    Some(trivial(mode | if dir { 0o700 } else { 0o600 }, dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +652,66 @@ mod tests {
                 assert_eq!(got, want, "{}", e.what);
             }
         }
+    }
+
+    /// QA 33: what a file with each of [`ACLS`] gets before `chmod(2)`, where
+    /// the snapshot's had none: the ACL its new mode gives, unless it has some
+    /// mode's own, which `chmod(2)` replaces whole. Before, one whose owner@
+    /// is denied `write_acl`, or isn't given `write_owner`, was left to
+    /// `chmod(2)`, as `is_trivial` doesn't look at that: under
+    /// `aclmode=restricted` it failed, and the ACL stayed, on every restore.
+    #[test]
+    fn acls_off_before_chmod() {
+        #[derive(Deserialize)]
+        struct Example {
+            what: String,
+            #[serde(default)]
+            dir: bool,
+            #[serde(default)]
+            kept: bool,
+            acl: Vec<AceEntry>,
+        }
+        let examples: Vec<Example> = serde_json::from_str(ACLS).unwrap();
+        // All of illumos' `ace_trivial_common()`: `chmod(2)` under `restricted`
+        // works on a file whose ACL passes.
+        let chmod_works = |acl: &[AceEntry]| {
+            let owners = |ace_type| {
+                acl.iter()
+                    .filter(|e| e.flags & OWNER != 0 && e.ace_type == ace_type)
+                    .fold(0, |mask, e| mask | e.mask)
+                    & OWNER_ONLY_ALLOWED
+            };
+            is_trivial(acl)
+                && owners(ACCESS_DENIED) == 0
+                && owners(ACCESS_ALLOWED) == OWNER_ONLY_ALLOWED
+        };
+        let refused: Vec<_> = examples
+            .iter()
+            .filter(|e| {
+                let acl = before_chmod(&e.acl, 0o644, e.dir);
+                !chmod_works(acl.as_deref().unwrap_or(&e.acl))
+            })
+            .map(|e| e.what.as_str())
+            .collect();
+        assert!(refused.is_empty(), "chmod(2) fails for {refused:#?}");
+
+        for e in &examples {
+            let a_modes = (0..0o1000).any(|mode| given_by_mode(&e.acl, mode, e.dir));
+            // The owner can still read and write it, until `chmod(2)`.
+            let want = (!a_modes).then(|| trivial(if e.dir { 0o740 } else { 0o640 }, e.dir));
+            assert_eq!(before_chmod(&e.acl, 0o440, e.dir), want, "{}", e.what);
+            // What a backup records now, `--exact` counts as a difference.
+            assert!(want.is_some() || !e.kept, "{}", e.what);
+        }
+        for mode in 0..0o1000 {
+            for (acl_dir, dir) in [(false, false), (true, true), (true, false)] {
+                let acl = trivial(mode, acl_dir);
+                assert!(chmod_works(&acl), "{mode:o} {acl_dir}");
+                assert_eq!(before_chmod(&acl, 0o644, dir), None, "{mode:o} {dir}");
+            }
+        }
+        // UFS gives no entries.
+        assert_eq!(before_chmod(&[], 0o644, false), None);
     }
 
     #[test]

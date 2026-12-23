@@ -1041,6 +1041,23 @@ pub(crate) fn without_acls_left_out<'a>(
     }
 }
 
+/// On illumos, takes the ACL off the file at `path`, and off its extended
+/// attributes, where `node` has none for it, before the restore sets the
+/// mode: under ZFS's `aclmode=restricted` `chmod(2)` fails for a file with an
+/// ACL that no mode gives. For a snapshot that has every ACL
+/// (`SnapshotOrigin::may_lack_acls`) alone: in another the file's may be the
+/// source's. `zero_if_missing` is `LocalDestination::set_permission`'s.
+/// Elsewhere, nothing. As BackOtter's restic does (`fs.ClearACLs`).
+pub(crate) fn clear_acls(path: &Path, node: &Node, zero_if_missing: bool) {
+    // BackOtter: past PATH_MAX, through a short path to it.
+    #[cfg(target_os = "illumos")]
+    os::clear_acls(&walkdir::short_path(path), node, zero_if_missing);
+    #[cfg(not(target_os = "illumos"))]
+    {
+        _ = (path, node, zero_if_missing);
+    }
+}
+
 /// Restores the ACLs. This goes after the mode: `chmod(2)` rewrites an
 /// NFSv4 ACL, and setting an ACL sets the mode's permission bits.
 ///

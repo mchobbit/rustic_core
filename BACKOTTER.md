@@ -87,7 +87,12 @@ that either program restores what the other backed up.
     into. `chmod(2)` takes those off only under ZFS's default
     `aclmode=discard`; under `passthrough` and `groupmask` they stay, and
     under `restricted` it fails. The same for an attribute file whose
-    `illumos.xattr_meta` has no `"acl"`. In any other snapshot the ACL is
+    `illumos.xattr_meta` has no `"acl"`. Under `restricted` it also fails
+    for a file whose `owner@` is denied, or isn't given, `write_acl`,
+    `write_owner`, `write_attributes` or `write_xattr`. So from a snapshot
+    that has every such ACL (one of a later version, below) a file with an
+    ACL that no mode gives gets the mode's own, with `acl(2)`, before
+    `chmod(2)`, which then works. In any other snapshot the ACL is
     unknown, and the file keeps the one it has (0.14.0+backotter.2; before,
     nothing took such an ACL off, access the snapshot never granted stayed
     without a warning, and `--exact` set such a file's metadata again on
@@ -103,6 +108,13 @@ that either program restores what the other backed up.
     off, since the source had none. An ACL that says a mode's rights in
     other entries, as OpenSolaris gave every file, is kept too: that costs
     a little space, never metadata.
+    Two kinds of file in a dataset that OpenZFS wrote on Linux with
+    `acltype=posix` don't come back as they were there, as with earlier
+    versions. One whose ACL is narrower than its mode (`chmod 644 f;
+    setfacl -m u:bob:rw f`, where bob's entry makes the mode 0664) comes
+    back without it, so its group may write, as its mode says. One whose
+    directory hands down an entry for a user or group keeps its ACL, which
+    can be wider than its mode.
   - `illumos.owner_sid`, `illumos.group_sid`: the SID a file's owner or
     group is, as a string (`"S-1-5-21-1111-2222-3333-1001"`), when its uid
     or gid is ephemeral. See "SIDs on illumos" below.

@@ -1258,6 +1258,11 @@ fn set_metadata(
     if cfg!(target_os = "haiku") {
         set_attributes(tally);
     }
+    // BackOtter: on illumos an ACL the source hadn't comes off first, since
+    // chmod(2) can fail for a file with one.
+    if !opts.origin.may_lack_acls() {
+        osattrs::clear_acls(&target, node, mode_zero_if_missing(opts, node));
+    }
     dest.set_permission(path, node, mode_zero_if_missing(opts, node))
         .unwrap_or_else(|err| {
             warn_metadata_failed(path, "chmod", &err);

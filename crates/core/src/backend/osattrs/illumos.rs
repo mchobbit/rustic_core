@@ -750,6 +750,56 @@ pub(super) fn restore_attributes(
         .and(flags)
 }
 
+/// Takes the ACL off the file at `path`, and off each of its extended
+/// attributes, where `node` has none for it, in a snapshot that would have it
+/// (`SnapshotOrigin::may_lack_acls`), before `chmod(2)`, which can fail for
+/// it ([`illumos_acl::before_chmod`]). A file whose mode the restore doesn't
+/// set keeps its ACL here: `node` has no mode, and `zero_if_missing` doesn't
+/// say that it was 0.
+///
+/// A failure is only logged. `chmod(2)` needs the same right, so it fails too
+/// and says why; an ACL it leaves is [`strip_acl`]'s.
+pub(super) fn clear_acls(path: &Path, node: &Node, zero_if_missing: bool) {
+    if node.is_symlink() {
+        return;
+    }
+    let attributes = &node.meta.generic_attributes;
+    let mode = node.meta.mode.or_else(|| zero_if_missing.then_some(0));
+    if let (Some(mode), None) = (mode, attributes.value(ILLUMOS_ACL)) {
+        clear_acl(AclOf::Path(path), mode, node.is_dir());
+    }
+    let Some(Ok(metas)) = attributes.get::<BTreeMap<String, XattrMeta>>(ILLUMOS_XATTR_META) else {
+        return;
+    };
+    let Ok(Some(dir)) = attr_dir(path) else {
+        return;
+    };
+    for ExtendedAttribute { name, .. } in &node.meta.extended_attributes {
+        let Some(meta) = metas.get(name).filter(|meta| meta.acl.is_empty()) else {
+            continue;
+        };
+        // Never a path out of the attribute directory.
+        let (None, Ok(n)) = (attr_name_refused(name), CString::new(name.as_str())) else {
+            continue;
+        };
+        // One the file hasn't yet has nothing to take off.
+        if let Ok(f) = open_attr(&dir, &n, libc::O_RDONLY | libc::O_NONBLOCK) {
+            clear_acl(AclOf::File(&f, &attr_path(path, name)), meta.mode, false);
+        }
+    }
+}
+
+/// [`clear_acls`] of `of`, a file or directory (`dir`) or an extended
+/// attribute, which gets the mode `mode` next.
+fn clear_acl(of: AclOf<'_>, mode: u32, dir: bool) {
+    let cleared = get_ace(of).and_then(|acl| {
+        illumos_acl::before_chmod(&acl, mode, dir).map_or(Ok(()), |acl| set_ace(of, &acl))
+    });
+    if let Err(err) = cleared {
+        debug!("ACL of {} not taken off: {err}", of.path().display());
+    }
+}
+
 /// Gives `of`, which has no ACL to restore, the trivial ACL of `mode` (a
 /// directory's, if `dir`), unless the one it has is trivial already: what
 /// `acl_strip(3SEC)` does. `chmod(2)` can't be left to do it: under ZFS's
@@ -1999,6 +2049,78 @@ mod tests {
         assert_eq!(get_ace(AclOf::Path(&restored)).unwrap(), acl);
         let mode = std::fs::metadata(&restored).unwrap().mode();
         assert_eq!(mode & 0o7777, 0o640);
+    }
+
+    /// QA 33: a file whose node has no ACL, in a snapshot that has every one,
+    /// loses its own before `chmod(2)`, and so does an extended attribute:
+    /// here one that denies owner@ `write_acl`, for which `chmod(2)` fails
+    /// under `aclmode=restricted`, though `is_trivial` calls it trivial. On
+    /// ZFS.
+    #[test]
+    fn clear_acls_before_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"").unwrap();
+        let attrs = [xattr("acl", b"a"), xattr("plain", b"p")];
+        let mut odd = illumos_acl::trivial(0o644, false);
+        let denied = AceEntry {
+            mask: 0x0004_0000,
+            ace_type: 1,
+            ..odd[0].clone()
+        };
+        odd.insert(0, denied);
+        assert!(illumos_acl::is_trivial(&odd));
+        if set_ace(AclOf::Path(&file), &odd).is_err() || set_xattrs(&file, &attrs).is_err() {
+            eprintln!(
+                "no NFSv4 ACLs or extended attributes in {}",
+                dir.path().display()
+            );
+            return;
+        }
+        let adir = attr_dir(&file).unwrap().unwrap();
+        let (acl, plain) = (open_named(&adir, "acl"), open_named(&adir, "plain"));
+        let all = [
+            AclOf::Path(&file),
+            AclOf::File(&acl, &file),
+            AclOf::File(&plain, &file),
+        ];
+        let cleared = |node: &Node, zero_if_missing| {
+            for of in all {
+                set_ace(of, &odd).unwrap();
+            }
+            clear_acls(&file, node, zero_if_missing);
+            all.map(|of| get_ace(of).unwrap())
+        };
+
+        let mut node = file_node(0o640, 0, 0);
+        node.meta.extended_attributes = attrs.to_vec();
+        let meta = |acl: &[AceEntry]| XattrMeta {
+            mode: 0o444,
+            acl: acl.to_vec(),
+            ..XattrMeta::default()
+        };
+        let metas = BTreeMap::from([
+            ("acl".to_string(), meta(&odd)),
+            ("plain".to_string(), meta(&[])),
+        ]);
+        let attributes = &mut node.meta.generic_attributes;
+        attributes.set(ILLUMOS_XATTR_META, &metas).unwrap();
+        let of_mode = |mode| illumos_acl::trivial(mode, false);
+        // The attribute's owner can still write its value.
+        assert_eq!(
+            cleared(&node, false),
+            [of_mode(0o640), odd.clone(), of_mode(0o644)]
+        );
+
+        // Without a mode the restore sets none, unless that means 0.
+        node.meta.mode = None;
+        assert_eq!(cleared(&node, false)[0], odd);
+        assert_eq!(cleared(&node, true)[0], of_mode(0o600));
+
+        // A node with one: `restore_acls` replaces the file's.
+        node.meta.mode = Some(0o640);
+        node.meta.generic_attributes.set(ILLUMOS_ACL, &odd).unwrap();
+        assert_eq!(cleared(&node, false)[0], odd);
     }
 
     /// ForkAudit1 G5-02: a file whose node has no ACL, in a snapshot of
