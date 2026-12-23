@@ -553,11 +553,15 @@ fn restore_writes_each_blob_as_it_is_read() -> Result<()> {
             let blob = blobs.iter().find(|blob| {
                 blob.0 == pack && *range == (blob.1 as usize..(blob.1 + blob.2) as usize)
             });
-            if let Some(blob) = blob {
+            if let Some((.., name)) = blob {
                 let (names, late) = &mut *asked.lock().expect("no panic");
                 let names: &mut Vec<_> = names.entry(pack).or_default();
-                late.extend(names.iter().filter(|name| !is_done(pack, name)).cloned());
-                names.push(blob.3.clone());
+                // Not if it is the same one: a read that failed is made again
+                // when the server, looked at, was slow, as if it had been away.
+                if names.last() != Some(name) {
+                    late.extend(names.iter().filter(|name| !is_done(pack, name)).cloned());
+                    names.push(name.clone());
+                }
             }
         }
     };
