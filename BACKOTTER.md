@@ -69,9 +69,11 @@ that either program restores what the other backed up.
     `owner@`, `group@` or `everyone@`) has the SID too, in `"sid"`, which
     older readers ignore:
     `{"who":2147483650,"mask":1,"sid":"S-1-5-21-1111-2222-3333-1004"}`.
-    An ACL that says no more than the mode (a trivial one, what `ls(1)`
-    shows no `+` for) is not kept. So in a snapshot of BackOtter's a node
-    without `illumos.acl` had a trivial ACL, and a restore gives its file
+    The ACL the mode gives, entry for entry, is not kept: a new file's or
+    directory's on ZFS, and that of one whose mode was set, whatever
+    `aclmode` and `aclinherit` are, unless entries were added or its
+    directory handed some down. So in a snapshot of BackOtter's a node
+    without `illumos.acl` had that ACL, and a restore gives its file
     the trivial ACL of its mode (as `acl_strip(3SEC)` builds it: `owner@`,
     `group@` and `everyone@`, with deny entries where a class has less than
     a later one) wherever the file has another: named or deny entries
@@ -83,7 +85,15 @@ that either program restores what the other backed up.
     unknown, and the file keeps the one it has (0.14.0+backotter.2; before,
     nothing took such an ACL off, access the snapshot never granted stayed
     without a warning, and `--exact` set such a file's metadata again on
-    every run).
+    every run). Up to 0.14.0+backotter.10 a backup left out every ACL that
+    `ls(1)` shows no `+` for, though one can differ from the mode's: a log
+    its group may append to but not write, a directory whose group may add
+    files but delete none, `owner@` alone. The restored file got the
+    mode's, without a warning. Such a snapshot doesn't say which files had
+    one, so where a node has no ACL `--exact` leaves one that the file has,
+    as no difference. An ACL that says the mode's rights in other entries,
+    as OpenSolaris gave every file, is kept too: that costs a little space,
+    never metadata.
   - `illumos.owner_sid`, `illumos.group_sid`: the SID a file's owner or
     group is, as a string (`"S-1-5-21-1111-2222-3333-1001"`), when its uid
     or gid is ephemeral. See "SIDs on illumos" below.
@@ -99,8 +109,8 @@ that either program restores what the other backed up.
   - `illumos.xattr_meta`: the owner, group, mode, times and ACL of each of
     a file's extended attributes (attribute files, `runat(1)`), by name:
     `{"note":{"uid":1500,"gid":1501,"mode":416,"mtime":"2001-09-09T01:46:40.123456789Z","atime":"2001-09-09T01:46:40Z","acl":[...]}}`,
-    the times in the form of the node's, `"acl"` only when the ACL says
-    more than the mode, in `illumos.acl`'s form, SIDs included. An owner
+    the times in the form of the node's, `"acl"` only when it isn't the
+    one the mode gives, in `illumos.acl`'s form, SIDs included. An owner
     or group that is a SID (an ephemeral uid or gid) has the SID too, in
     `"owner_sid"` and `"group_sid"` after `"gid"`, left out otherwise,
     which older readers ignore; a restore gives the attribute the id the
@@ -279,7 +289,7 @@ that either program restores what the other backed up.
     it, nor OpenBSD or DragonFly, which keep none. (`windows.creation_time`
     is a FILETIME, in 100 ns ticks, and restic on Windows would apply it.)
   A file only gets an attribute when it has something the mode doesn't say
-  (flags, a project ID, a non-trivial ACL, holes, a SID), except for its
+  (flags, a project ID, an ACL not the mode's, holes, a SID), except for its
   birth time on FreeBSD, NetBSD and illumos, its extended attributes'
   metadata on illumos, and `haiku.attributes`, which says that a file has
   no typed attributes too (below). A generic attribute
@@ -1706,7 +1716,8 @@ that either program restores what the other backed up.
     sets none (0.14.0+backotter.2; before, it matched nothing, and every
     run set such a file's metadata again). A generic attribute the node lacks
     counts only in a snapshot of BackOtter's (where it was none); in
-    another it is unknown, and left as the file has it. A birth time
+    another it is unknown, and left as the file has it, as is an illumos
+    ACL an older BackOtter left out (`illumos.acl`, above). A birth time
     counts only where both have one: FreeBSD and NetBSD record one for
     every file, which a node from elsewhere lacks, and since they can only
     lower a birth time, one at or before both the node's and its mtime is

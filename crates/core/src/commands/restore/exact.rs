@@ -542,7 +542,9 @@ fn same_mode(now: &Node, node: &Node, origin: SnapshotOrigin) -> bool {
 /// is unknown, and the restore leaves what the file has. As in BackOtter's
 /// restic (`sameGenericAttributes`), but for FreeBSD's and NetBSD's system
 /// extended attributes, which a node may lack in a snapshot of BackOtter's
-/// too without saying the file had none ([`osattrs::absent_is_unknown`]).
+/// too without saying the file had none ([`osattrs::absent_is_unknown`]),
+/// and the illumos ACLs an older BackOtter left out of a snapshot
+/// ([`osattrs::without_acls_left_out`]).
 /// Without `ownership`, nor the owners of illumos' extended attributes
 /// ([`osattrs::same_generic_attribute`]). Each is compared as a restore of
 /// its node sets it ([`osattrs::generic_attribute_as_restored`]): illumos'
@@ -561,13 +563,16 @@ fn same_generic_attributes(now: &Node, node: &Node, ownership: bool, known_bko: 
     };
     b.names().all(wanted_is_there)
         && a.names().filter(|name| !skipped(name)).all(|name| {
-            let Some(have) = restored(now, name) else {
+            let want = restored(node, name);
+            let Some(have) = restored(now, name)
+                .and_then(|have| osattrs::without_acls_left_out(name, have, want.as_deref()))
+            else {
                 return true;
             };
             // BackOtter: nor one a missing attribute says nothing of even
             // then (FreeBSD's system extended attributes).
             let unknown = !known_bko || osattrs::absent_is_unknown(name);
-            restored(node, name).map_or(unknown, |want| {
+            want.map_or(unknown, |want| {
                 osattrs::same_generic_attribute(name, &have, &want, ownership)
             })
         })
@@ -814,6 +819,54 @@ mod tests {
             .generic_attributes
             .set_number("linux.project_id", 3);
         assert!(!same_metadata(&now, &want, how(true, false)));
+    }
+
+    /// QA 33: an illumos ACL that an older BackOtter left out of a snapshot
+    /// though it isn't the mode's is no difference where the node has none,
+    /// for a file or an extended attribute: setting the metadata would take
+    /// it off, and the file may have had it at backup. One every BackOtter
+    /// kept still is, and so is any where the node has another.
+    #[test]
+    fn acls_an_older_backup_left_out_are_no_difference() {
+        // A file of mode 0640: its group may append, too; user 60001 read.
+        let append = serde_json::json!([
+            {"who": u32::MAX, "mask": 0x001e_019f, "flags": 0x1000},
+            {"who": u32::MAX, "mask": 0x0012_008d, "flags": 0x2040},
+            {"who": u32::MAX, "mask": 0x0012_0088, "flags": 0x4000},
+        ]);
+        let mut named = append.clone();
+        named[0] = serde_json::json!({"who": 60001, "mask": 1});
+        let file = |acl: Option<&serde_json::Value>| {
+            let mut n = node(0o640, &[]);
+            if let Some(acl) = acl {
+                n.meta.generic_attributes.set("illumos.acl", acl).unwrap();
+            }
+            n
+        };
+        let attribute = |acl: Option<&serde_json::Value>| {
+            let mut meta = serde_json::json!({
+                "uid": 0, "gid": 0, "mode": 0o640,
+                "mtime": "2001-09-09T01:46:40Z", "atime": "2001-09-09T01:46:40Z",
+            });
+            if let Some(acl) = acl {
+                meta["acl"] = acl.clone();
+            }
+            let mut n = node(0o640, &[("note", b"n")]);
+            n.meta
+                .generic_attributes
+                .set("illumos.xattr_meta", &serde_json::json!({"note": meta}))
+                .unwrap();
+            n
+        };
+        for of_file in [true, false] {
+            let with = |acl| if of_file { file(acl) } else { attribute(acl) };
+            let same = |now, want| same_metadata(&with(now), &with(want), how(true, true));
+            assert!(same(Some(&append), None));
+            assert!(!same(Some(&named), None));
+            assert!(!same(None, Some(&append)));
+            assert!(!same(Some(&append), Some(&named)));
+            assert!(same(Some(&append), Some(&append)));
+        }
     }
 
     /// ForkAudit1 G5-01: the owners of illumos' extended attributes, in

@@ -44,8 +44,8 @@ use log::{debug, warn};
 use crate::backend::node::{
     ExtendedAttribute, Node, NodeType,
     generic_attributes::{
-        ILLUMOS_SYSTEM_ATTRIBUTES, ILLUMOS_UNREAD_SIZE, ILLUMOS_XATTR_META, KNOWN, LINUX_FAT_ATTRS,
-        LINUX_XFS_OPTIONS, UNIX_BIRTHTIME, UNIX_SPARSE, XfsOptions,
+        ILLUMOS_ACL, ILLUMOS_SYSTEM_ATTRIBUTES, ILLUMOS_UNREAD_SIZE, ILLUMOS_XATTR_META, KNOWN,
+        LINUX_FAT_ATTRS, LINUX_XFS_OPTIONS, UNIX_BIRTHTIME, UNIX_SPARSE, XfsOptions,
     },
 };
 
@@ -1020,13 +1020,34 @@ pub(crate) fn generic_attribute_as_restored<'a>(
     illumos_xattrmeta::held_only(value, |name| xattrs.iter().any(|a| a.name == name))
 }
 
+/// BackOtter: `now`, the value of the generic attribute `name` a backup
+/// would record for a file, without the illumos ACLs that `want`, its
+/// node's value (if it has one), lacks and an older BackOtter left out of a
+/// snapshot though they aren't the mode's ([`illumos_acl::was_left_out`]);
+/// none when nothing is left. The file may have had such an ACL at backup,
+/// so `restore --exact` doesn't count it as a difference: setting the
+/// file's metadata would take it off (`chmod(2)`).
+pub(crate) fn without_acls_left_out<'a>(
+    name: &str,
+    now: Cow<'a, serde_json::Value>,
+    want: Option<&serde_json::Value>,
+) -> Option<Cow<'a, serde_json::Value>> {
+    match (name, want) {
+        (ILLUMOS_ACL, None) => (!illumos_acl::was_left_out(&now)).then_some(now),
+        (ILLUMOS_XATTR_META, Some(want)) => {
+            Some(illumos_xattrmeta::without_acls_left_out(now, want))
+        }
+        _ => Some(now),
+    }
+}
+
 /// Restores the ACLs. This goes after the mode: `chmod(2)` rewrites an
 /// NFSv4 ACL, and setting an ACL sets the mode's permission bits.
 ///
-/// On illumos a node without an ACL had a trivial one in a snapshot of
-/// BackOtter's (`known_bko`): the file gets its mode's then, in place of any
-/// other it has, which `chmod(2)` doesn't always take off. In any other
-/// snapshot the file keeps the ACL it has.
+/// On illumos a node without an ACL had the one its mode gives in a
+/// snapshot of BackOtter's (`known_bko`): the file gets that then, in place
+/// of any other it has, which `chmod(2)` doesn't always take off. In any
+/// other snapshot the file keeps the ACL it has.
 ///
 /// On FreeBSD and NetBSD a node without an ACL had none that says more than
 /// its mode in such a snapshot: an ACL the file has then goes (an NFSv4 one

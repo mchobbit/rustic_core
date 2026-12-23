@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::illumos_acl::AceEntry;
+use super::illumos_acl::{AceEntry, was_left_out};
 
 /// The system attribute views in every attribute directory, which aren't
 /// extended attributes of their own.
@@ -45,8 +45,9 @@ pub(super) fn attr_name_refused(name: &str) -> Option<io::Error> {
 }
 
 /// The metadata of one attribute file. The times are in UTC, in the form of
-/// a node's mtime; the ACL is there only when it says more than the mode
-/// ([`is_trivial`](super::illumos_acl::is_trivial)), as `illumos.acl`.
+/// a node's mtime; the ACL is there only when it isn't the one the mode
+/// gives ([`given_by_mode`](super::illumos_acl::given_by_mode)), as
+/// `illumos.acl`.
 ///
 /// An owner or group that is a SID (an ephemeral id, above
 /// [`MAX_UID`](super::illumos_acl::MAX_UID)) has the SID too, as a file's
@@ -103,6 +104,29 @@ pub(super) fn same_but_owners(now: &Value, want: &Value) -> bool {
         || without_owners(now)
             .zip(without_owners(want))
             .is_some_and(|(now, want)| now == want)
+}
+
+/// `now`, the `illumos.xattr_meta` a backup would record for a file, without
+/// the ACLs that `want`, its node's, hasn't got for the same attribute and
+/// that an older BackOtter left out ([`was_left_out`]).
+pub(super) fn without_acls_left_out<'a>(mut now: Cow<'a, Value>, want: &Value) -> Cow<'a, Value> {
+    let left_out = |name: &str, meta: &Value| {
+        meta.get("acl").is_some_and(was_left_out)
+            && want.get(name).is_some_and(|want| want.get("acl").is_none())
+    };
+    let names: Vec<String> = now
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, meta)| left_out(name, meta))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in names {
+        if let Some(Value::Object(meta)) = now.to_mut().get_mut(&name) {
+            _ = meta.remove("acl");
+        }
+    }
+    now
 }
 
 /// `metas`, a value of `illumos.xattr_meta`, as a restore of its node sets

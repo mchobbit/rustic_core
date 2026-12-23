@@ -338,7 +338,8 @@ fn fill_acl(path: &Path, node: &mut Node, sids: &mut SidNamer) -> io::Result<()>
         }
         Err(err) => return Err(path_error("acl ACE_GETACL", path, &err)),
     };
-    if entries.is_empty() || illumos_acl::is_trivial(&entries) {
+    let given_by = |mode| illumos_acl::given_by_mode(&entries, mode, node.is_dir());
+    if entries.is_empty() || node.meta.mode.is_some_and(given_by) {
         return Ok(());
     }
     sids.aces(&mut entries);
@@ -791,10 +792,11 @@ fn strip_acl(of: AclOf<'_>, mode: u32, dir: bool) -> io::Result<()> {
 /// with the ids its SIDs have here. A SID idmap can't map gives nobody
 /// (60001), with a [`SidUnmapped`] error.
 ///
-/// A node without an ACL had a trivial one in a snapshot of BackOtter's
-/// (`known_bko`), which records every other: the file then gets the trivial
-/// ACL of its mode, where it has another ([`strip_acl`]). In any other
-/// snapshot the ACL is unknown, and the file keeps the one it has.
+/// A node without an ACL had the one its mode gives in a snapshot of
+/// BackOtter's (`known_bko`), which records every other: the file then gets
+/// that, the trivial ACL of its mode, where it has another ([`strip_acl`]).
+/// In any other snapshot the ACL is unknown, and the file keeps the one it
+/// has.
 ///
 /// # Errors
 ///
@@ -1238,7 +1240,9 @@ fn read_xattr_meta(dir: &File, path: &Path, name: &CStr, sids: &mut SidNamer) ->
     match open_attr(dir, name, libc::O_RDONLY | libc::O_NONBLOCK)
         .and_then(|f| get_ace(AclOf::File(&f, &at)))
     {
-        Ok(mut entries) if !entries.is_empty() && !illumos_acl::is_trivial(&entries) => {
+        Ok(mut entries)
+            if !entries.is_empty() && !illumos_acl::given_by_mode(&entries, meta.mode, false) =>
+        {
             sids.aces(&mut entries);
             meta.acl = entries;
         }
@@ -1358,7 +1362,7 @@ fn restore_one_xattr_meta(
         Err(err) if gone(&err) => return Ok(()),
         r => r.map(drop).map_err(|err| path_error("fchmodat", &at, &err)),
     };
-    // No ACL kept: it was trivial ([`read_xattr_meta`]).
+    // No ACL kept: it was the mode's ([`read_xattr_meta`]).
     let mut entries = meta.acl.clone();
     if let Some(err) = aces_with_ids(ILLUMOS_XATTR_META, &mut entries) {
         _ = unmapped.get_or_insert(err);
@@ -1971,6 +1975,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// QA 33: an ACL of owner@, group@ and everyone@ alone that isn't the
+    /// mode's is kept, and restored: here a log's, whose group may append to
+    /// it but not write. Before, the backup left it out, and the restored
+    /// file got the mode's. That one is still left out. On ZFS.
+    #[test]
+    fn an_acl_not_the_modes_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (log, restored) = (dir.path().join("log"), dir.path().join("restored"));
+        for path in [&log, &restored] {
+            std::fs::write(path, b"").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let Ok(mut acl) = get_ace(AclOf::Path(&log)) else {
+            eprintln!("no NFSv4 ACLs in {}", dir.path().display());
+            return;
+        };
+        let backup = || {
+            let mut node = file_node(0o640, 0, 0);
+            fill_acl(&log, &mut node, &mut SidNamer::default()).unwrap();
+            node
+        };
+        let kept = |node: &Node| node.meta.generic_attributes.value(ILLUMOS_ACL).is_some();
+        assert!(!kept(&backup()));
+
+        acl[1].mask |= 0x4; // group@: append_data
+        set_ace(AclOf::Path(&log), &acl).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().mode() & 0o7777, 0o640);
+        let node = backup();
+        assert!(kept(&node));
+        restore_acls(&restored, &node, true).unwrap();
+        assert_eq!(get_ace(AclOf::Path(&restored)).unwrap(), acl);
+        let mode = std::fs::metadata(&restored).unwrap().mode();
+        assert_eq!(mode & 0o7777, 0o640);
     }
 
     /// ForkAudit1 G5-02: a file whose node has no ACL, in a snapshot of

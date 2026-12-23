@@ -1,11 +1,12 @@
 //! illumos ACLs, as ZFS keeps them: NFSv4-style ACEs (`ace_t` in
-//! `<sys/acl.h>`), and the rule illumos uses to tell a trivial ACL, one the
-//! mode says all of, from one worth keeping. Portable, so that it is tested
-//! on any system; the library calls are in `illumos.rs`.
+//! `<sys/acl.h>`), the ACL a file's mode gives it, which a backup leaves
+//! out, and the rule illumos uses to call an ACL trivial. Portable, so that
+//! it is tested on any system; the library calls are in `illumos.rs`.
 
 #![cfg_attr(not(target_os = "illumos"), allow(dead_code))]
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 // a_type
 const ACCESS_ALLOWED: u16 = 0x0000;
@@ -97,9 +98,13 @@ pub(super) fn split_sid(sid: &str) -> Option<(&str, u32)> {
     Some((prefix, rid.parse().ok()?))
 }
 
-/// `ace_trivial_common()` from illumos' `acl_common.c`: whether an ACL says
-/// no more than the file's mode, so that the mode alone restores it. It's
-/// what `ls(1)` leaves the "+" off for.
+/// `ace_trivial_common()` from illumos' `acl_common.c`, by which `ls(1)`
+/// leaves the "+" off, but for its check of the owner's own rights: whether
+/// an ACL has entries for owner@, group@ and everyone@ alone, and none of a
+/// kind no mode gives. It can still say more than the mode does (a group
+/// allowed `append_data` and not `write_data`), so a backup doesn't go by it
+/// but by [`given_by_mode`]. An older BackOtter's did, and left such an ACL
+/// out.
 pub(super) fn is_trivial(acl: &[AceEntry]) -> bool {
     for e in acl {
         let kind = e.flags & TYPE_FLAGS;
@@ -124,6 +129,13 @@ pub(super) fn is_trivial(acl: &[AceEntry]) -> bool {
         }
     }
     true
+}
+
+/// Whether `acl`, an `illumos.acl` a backup records now, is one an older
+/// BackOtter's left out as saying no more than the mode ([`is_trivial`]),
+/// so that a node without it doesn't say the file had none.
+pub(super) fn was_left_out(acl: &Value) -> bool {
+    Vec::<AceEntry>::deserialize(acl).is_ok_and(|acl| is_trivial(&acl))
 }
 
 /// `acl_trivial_create()` from illumos' `acl_common.c`: the trivial ACL of
@@ -178,9 +190,27 @@ pub(super) fn trivial(mode: u32, dir: bool) -> Vec<AceEntry> {
     acl
 }
 
+/// Whether `acl` is the one the permission bits `mode` give a file (a
+/// directory, if `dir`), [`trivial`]'s, entry for entry. The mode alone
+/// restores that one, so a backup leaves it out, and no other. Whatever
+/// ZFS's `aclmode` and `aclinherit` are, a new file has it, and one whose
+/// mode was set, unless entries were added or its directory handed some
+/// down. (An ACL that says the mode's rights in other entries, as
+/// `OpenSolaris` gave every file, counts as another here, and is kept: that
+/// costs a little space, never metadata.)
+pub(super) fn given_by_mode(acl: &[AceEntry], mode: u32, dir: bool) -> bool {
+    // owner@, group@ and everyone@ carry no id; don't let a file system's
+    // choice of filler for it matter.
+    let entry = |e: &AceEntry| (e.mask, e.flags, e.ace_type);
+    acl.iter()
+        .map(entry)
+        .eq(trivial(mode, dir).iter().map(entry))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::hasher::hash;
 
     /// ForkAudit1 G5-02: the trivial ACL of a mode, as illumos'
     /// `acl_trivial_create()` builds it (`ls -V` of new files on OmniOS).
@@ -249,13 +279,25 @@ mod tests {
         assert_eq!(trivial(0o206, false).len(), 6);
         // The setuid, setgid and sticky bits and the file's type say nothing.
         assert_eq!(trivial(0o104_755, false), trivial(0o755, false));
-        // Every one of them is trivial to `is_trivial`, so a file a restore
-        // gave one has no `illumos.acl` in its next backup.
-        for mode in 0..0o1000 {
+        // A file with one has no `illumos.acl` in its next backup, and a
+        // restore that finds one leaves it (`is_trivial`).
+        for mode in 0..0o10_000 {
             for dir in [false, true] {
-                assert!(is_trivial(&trivial(mode, dir)), "{mode:o} {dir}");
+                let acl = trivial(mode, dir);
+                assert!(given_by_mode(&acl, mode, dir), "{mode:o} {dir}");
+                assert!(is_trivial(&acl), "{mode:o} {dir}");
             }
         }
+        // The ACL of every mode, for a file and then a directory, a line of
+        // JSON each: BackOtter's restic (`TestACETrivialACL`) has the same.
+        let lines: String = (0..0o1000)
+            .flat_map(|mode| [trivial(mode, false), trivial(mode, true)])
+            .map(|acl| serde_json::to_string(&acl).unwrap() + "\n")
+            .collect();
+        assert_eq!(
+            hash(lines.as_bytes()).to_hex().as_str(),
+            "0ece452bcb57c318f2e51ef0398807c667fa6f6b7c34e5f6abf71272aaf4545e"
+        );
     }
 
     #[test]
@@ -319,6 +361,107 @@ mod tests {
             !is_trivial(&write_acl),
             "everyone@ allowed write_acl is trivial"
         );
+    }
+
+    /// ACLs, each with its file's mode: whether a backup keeps it ("kept"),
+    /// and whether one left it out before QA 33 all the same ("lost"). The
+    /// table is in BackOtter's restic too (`illumosACLs`), since both record
+    /// the same for a file.
+    const ACLS: &str = r#"[{"what":"a new file","mode":"0644","acl":[
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a new directory","mode":"0755","dir":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179817,"flags":8256},
+  {"who":4294967295,"mask":1179817,"flags":16384}]},
+{"what":"a set-user-ID program","mode":"4755","acl":[
+  {"who":4294967295,"mask":1966527,"flags":4096},
+  {"who":4294967295,"mask":1179817,"flags":8256},
+  {"who":4294967295,"mask":1179817,"flags":16384}]},
+{"what":"a sticky directory","mode":"1777","dir":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179887,"flags":8256},
+  {"who":4294967295,"mask":1179887,"flags":16384}]},
+{"what":"a file its group may read less of than everyone","mode":"0604","acl":[
+  {"who":4294967295,"mask":1,"flags":4096},
+  {"who":4294967295,"mask":1,"flags":8256,"type":1},
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179784,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a new file, the ids of owner@, group@ and everyone@ not -1","mode":"0644","acl":[
+  {"who":0,"mask":1966495,"flags":4096},
+  {"who":0,"mask":1179785,"flags":8256},
+  {"who":0,"mask":1179785,"flags":16384}]},
+{"what":"a log its group may only append to","mode":"0640","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179789,"flags":8256},
+  {"who":4294967295,"mask":1179784,"flags":16384}]},
+{"what":"a directory its group may add files to, but not delete from","mode":"0770","dir":true,"kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179819,"flags":8256},
+  {"who":4294967295,"mask":1179784,"flags":16384}]},
+{"what":"a file with an entry for owner@ alone","mode":"0600","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966495,"flags":4096}]},
+{"what":"a file whose owner may not change its ACL","mode":"0644","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":262144,"flags":4096,"type":1},
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a file whose owner isn't given write_owner","mode":"0644","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1442207,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a file whose entries its directory handed down","mode":"0644","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966495,"flags":4224},
+  {"who":4294967295,"mask":1179785,"flags":8384},
+  {"who":4294967295,"mask":1179785,"flags":16512}]},
+{"what":"a directory made before write implied delete_child","mode":"0755","dir":true,"kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966527,"flags":4096},
+  {"who":4294967295,"mask":1179817,"flags":8256},
+  {"who":4294967295,"mask":1179817,"flags":16384}]},
+{"what":"a file with the six entries OpenSolaris gave one","mode":"0644","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":32,"flags":4096,"type":1},
+  {"who":4294967295,"mask":786711,"flags":4096},
+  {"who":4294967295,"mask":38,"flags":8256,"type":1},
+  {"who":4294967295,"mask":1,"flags":8256},
+  {"who":4294967295,"mask":786742,"flags":16384,"type":1},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a file user 60001 may read","mode":"0640","kept":true,"acl":[
+  {"who":60001,"mask":1},
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179784,"flags":16384}]},
+{"what":"a directory that hands entries down","mode":"0755","dir":true,"kept":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179817,"flags":8256},
+  {"who":4294967295,"mask":1179817,"flags":16387}]}]"#;
+
+    /// QA 33: a backup leaves out the ACL the mode gives, and no other.
+    /// Before, it left out any that `is_trivial` calls so, and a restore
+    /// gave the file the mode's: the group of a log it may only append to
+    /// could no longer append.
+    #[test]
+    fn acls_given_by_the_mode() {
+        #[derive(Deserialize)]
+        struct Example {
+            what: String,
+            mode: String,
+            #[serde(default)]
+            dir: bool,
+            #[serde(default)]
+            kept: bool,
+            #[serde(default)]
+            lost: bool,
+            acl: Vec<AceEntry>,
+        }
+        let examples: Vec<Example> = serde_json::from_str(ACLS).unwrap();
+        assert_eq!(examples.len(), 16);
+        for e in examples {
+            let mode = u32::from_str_radix(&e.mode, 8).unwrap();
+            assert_eq!(!given_by_mode(&e.acl, mode, e.dir), e.kept, "{}", e.what);
+            assert_eq!(!is_trivial(&e.acl), e.kept && !e.lost, "{}", e.what);
+        }
     }
 
     #[test]
