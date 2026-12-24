@@ -420,7 +420,9 @@ struct Written {
     /// The files whose contents couldn't be restored, by their paths in the
     /// snapshot.
     failed: BTreeSet<PathBuf>,
-    /// The inodes ([`Inode::key`]) those have, for their other names.
+    /// The inodes ([`Inode::key`]) those have, for their other names; none
+    /// for one that isn't there, as it was never opened: its data couldn't
+    /// be had.
     failed_inodes: BTreeSet<u64>,
     /// The files the restore leaves exactly as they are: the plan's
     /// ([`RestorePlan`]), and those whose place the writer found to be
@@ -906,6 +908,15 @@ fn restore_metadata(
         let failed = |there: Inode| written.failed_inodes.contains(&there.key());
         !written.failed.is_empty() && inode_of(path).map_or(cfg!(unix), failed)
     };
+    // BackOtter (QA 32+62): whether the file `path` couldn't be restored and
+    // isn't there. What is at its place then came there since, by another
+    // name of the snapshot's (a hard link or a symlink, in a case-insensitive
+    // directory), and nothing of this file's is set on it or linked to it:
+    // through a symlink, a mode would go to a file outside the destination.
+    let is_gone = |path: &Path| {
+        let own = |there: Inode| written.failed_inodes.contains(&there.key());
+        written.failed.contains(path) && !inode_of(path).map_or(cfg!(not(unix)), own)
+    };
     // BackOtter (QA 32): the later names of hard-linked files that are linked
     // by another path to their place, with the first, and the inodes that are
     // at places where no link could be made.
@@ -1022,16 +1033,25 @@ fn restore_metadata(
             }
             continue;
         }
+        if is_gone(&path) {
+            continue;
+        }
         // Create hardlink directly, if this is one.
         if let Some(key) = written.hardlink_key(&path, &node)
             && let Some(canonical) = hardlink_candidates.get(&key)
             && canonical != &path
         {
-            if is_left(canonical, &node) {
+            let left = is_left(canonical, &node);
+            if left || is_gone(canonical) {
                 error!(
-                    "restore {}: not linked to {}, which was left as it is",
+                    "restore {}: not linked to {}, which {}",
                     path.display(),
-                    canonical.display()
+                    canonical.display(),
+                    if left {
+                        "was left as it is"
+                    } else {
+                        "couldn't be restored"
+                    }
                 );
                 pass.tally.always();
                 not_linked.extend(inode_of(&path).map(|there| there.key()));
@@ -1953,7 +1973,10 @@ fn restore_contents<S: Open>(
 
     // BackOtter: closes what is left open (nothing, once every write ran).
     let (failed, left_out, held) = writer.finish();
-    let inode = |i: &usize| Some(Inode::at(&dest.path(&filenames[*i]).ok()?)?.key());
+    let inode = |i: &usize| {
+        let there = Inode::at(&dest.path(&filenames[*i]).ok()?)?;
+        there.is_file.then(|| there.key())
+    };
     Ok(Written {
         failed_inodes: failed.difference(&left_out).filter_map(inode).collect(),
         failed: failed.into_iter().map(|i| filenames[i].clone()).collect(),

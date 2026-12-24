@@ -2295,6 +2295,88 @@ fn test_restore_unread_file_at_another_files_place(set_up_repo: Result<RepoOpen>
     Ok(())
 }
 
+/// BackOtter (QA 32+62): the same where something else comes to the place of
+/// such a file only after the contents are written, by the metadata pass: a
+/// hard link or a symlink of the snapshot's, under a name that a
+/// case-insensitive directory takes for the same (here in a directory that is
+/// a symlink to the other since the plan). Neither gets what is the file's:
+/// the other file got its owner and mode, and through the symlink a file
+/// outside the destination its mode. And no name is linked to them.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_link_at_the_place_of_an_unread_file(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (source, target) = (tempdir()?, tempdir()?);
+    let (s, t) = (source.path(), target.path().join("test"));
+    let outside = target.path().join("outside");
+    fs::write(&outside, "outside")?;
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600))?;
+    fs::create_dir(s.join("late-d"))?;
+    fs::create_dir(s.join("late-e"))?;
+    for (name, data, mode) in [
+        ("late-a", "another file", 0o600),
+        ("late-e/x", "the same", 0o755),
+        ("late-e/y", "the same too", 0o666),
+        ("late-x", "the same", 0o644),
+        ("late-y", "the same too", 0o644),
+        ("late-z", "another file", 0o644),
+    ] {
+        fs::write(s.join(name), data)?;
+        fs::set_permissions(s.join(name), fs::Permissions::from_mode(mode))?;
+    }
+    fs::hard_link(s.join("late-a"), s.join("late-d/x"))?;
+    symlink(&outside, s.join("late-d/y"))?;
+    fs::hard_link(s.join("late-e/x"), s.join("late-f"))?;
+    fs::hard_link(s.join("late-e/y"), s.join("late-g"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+    fs::create_dir(&t)?;
+    fs::write(t.join("late-x"), "the same")?;
+    fs::write(t.join("late-y"), "the same too")?;
+    fs::write(t.join("late-z"), "another file")?;
+
+    // The contents of e/x and e/y are to come from x and y, which have
+    // others by then; a's from z.
+    let opts = RestoreOptions::default();
+    let nodes = latest_nodes(&repo)?;
+    let ls = nodes.iter().cloned().map(Ok);
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    fs::write(t.join("late-x"), "not same")?;
+    fs::write(t.join("late-y"), "not same too")?;
+    fs::remove_dir(t.join("late-e"))?;
+    symlink("late-d", t.join("late-e"))?;
+    test_log::capture();
+    let err = repo.restore(plan, &opts, ls, &dest);
+    let err = err.expect_err("e/x and e/y not restored").to_string();
+
+    let mode = |path: &Path| -> Result<_> { Ok(fs::metadata(path)?.mode() & 0o7777) };
+    assert_eq!(mode(&outside)?, 0o600, "a file outside got a mode");
+    assert_eq!(mode(&t.join("late-a"))?, 0o600, "another file's mode");
+    assert_eq!(fs::read_to_string(t.join("late-d/x"))?, "another file");
+    assert_eq!(fs::read_link(t.join("late-d/y"))?, outside);
+    for name in ["late-f", "late-g"] {
+        assert!(!t.join(name).is_symlink() && !t.join(name).exists(), "{name}");
+    }
+    assert!(err.contains("`2` files could not be restored"), "{err}");
+    let mut said = test_log::lines("restore test/late-");
+    said.sort();
+    let said: Vec<_> = said.iter().map(|(_, line)| line.as_str()).collect();
+    let want = [
+        "restore test/late-e/x: contents not restored: blob ",
+        "restore test/late-e/y: contents not restored: blob ",
+        "restore test/late-f: not linked to test/late-e/x, which couldn't be restored",
+        "restore test/late-g: not linked to test/late-e/y, which couldn't be restored",
+    ];
+    assert!(
+        said.len() == want.len() && said.iter().zip(want).all(|(line, want)| line.starts_with(want)),
+        "{said:?}"
+    );
+    Ok(())
+}
+
 /// BackOtter (QA 32): a bcachefs snapshot's files and directories have the
 /// device and inode numbers of its origin's. Restored over both, what is
 /// right is left as it is, and keeps its links, also where one of its names

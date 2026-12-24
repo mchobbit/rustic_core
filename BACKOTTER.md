@@ -1468,7 +1468,10 @@ that either program restores what the other backed up.
   (`FilesWriter::claim`), so also where the names differ by case and nothing
   was there: then the one whose blob is written first has the place. A file
   whose contents can't be read is never opened: it is left out where another
-  has its place by the end (`FilesWriter::finish`).
+  has its place by the end (`FilesWriter::finish`). What comes there later,
+  with the metadata (another file's hard link, a symlink), gets none of its
+  owner, mode or attributes, nor what the symlink points to, and its other
+  names aren't linked to it (`is_gone` in `restore_metadata`).
   `--delete` and `--exact` leave what the snapshot has by another path;
   where that is below a directory that the snapshot hasn't got, this one
   can't go, an error.
