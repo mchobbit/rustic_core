@@ -2358,6 +2358,29 @@ fn test_restore_two_names_of_one_entry(set_up_repo: Result<RepoOpen>) -> Result<
             assert_eq!(fs::read_to_string(t.join(name))?, data, "{name}: {opts:?}");
             fs::remove_file(t.join(name))?;
         }
+
+        // Whichever of them is left out, its other names have its contents.
+        let mut with_more = nodes.clone();
+        for (i, name) in [(1, "x"), (1, "y"), (2, "z")] {
+            let mut other = nodes[i].clone();
+            other.0.set_file_name(name);
+            with_more.push(other);
+        }
+        for _ in 0..8 {
+            let (_, lost) = restore_or_fail(&repo, &dst, opts, false, &with_more)?;
+            assert_eq!(lost, 1, "{opts:?}");
+            let (a, ino) = (fs::read_to_string(t.join("a"))?, |name| {
+                Ok::<_, anyhow::Error>(fs::metadata(t.join(name))?.ino())
+            });
+            for (name, data) in [("x", "first"), ("y", "first"), ("z", "another file")] {
+                assert_eq!(fs::read_to_string(t.join(name))?, data, "{name}: {opts:?}");
+                assert_eq!(ino(name)? == ino("a")?, a == data, "{name}: {opts:?}");
+            }
+            assert_eq!(ino("x")?, ino("y")?, "{opts:?}");
+            for name in ["a", "x", "y", "z"] {
+                fs::remove_file(t.join(name))?;
+            }
+        }
     }
     Ok(())
 }
@@ -2452,6 +2475,114 @@ fn test_restore_unread_file_at_another_files_place(set_up_repo: Result<RepoOpen>
     let mtime = fs::metadata(s.join("unread-a"))?.modified()?;
     assert_eq!(a.modified()?, mtime, "no times");
     assert!(!t.join("unread-c").exists(), "a link to another file");
+    Ok(())
+}
+
+/// BackOtter (QA 32): a hard-linked file whose first name's place is another
+/// file's by the time the writer comes to it (here in a directory that is a
+/// symlink to the other's since the plan; in a case-insensitive directory by
+/// its name alone) has its contents by its other names all the same: the
+/// first that can gets them, in a file of its own, and the rest are linked to
+/// that. They weren't there, or stayed as they were. What was at that name
+/// keeps what it had by a name outside. One whose data can't be had stays, as
+/// it may be the last that has it.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_contents_of_a_first_name_without_a_place(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (source, data) = (tempdir()?, "its own contents, ".repeat(100_000));
+    let s = source.path();
+    for dir in ["own-a", "own-e", "own-f"] {
+        fs::create_dir(s.join(dir))?;
+    }
+    for (name, data) in [
+        ("own-a/c", "another file"),
+        ("own-a/d", "another file"),
+        ("own-a/z", "not empty"),
+        ("own-e/c", &data),
+        ("own-e/d", "damaged"),
+        ("own-e/z", ""),
+        ("own-from", "damaged"),
+    ] {
+        fs::write(s.join(name), data)?;
+    }
+    fs::set_permissions(s.join("own-e/c"), fs::Permissions::from_mode(0o751))?;
+    for (name, other) in [
+        ("own-e/c", "own-f/c"),
+        ("own-e/c", "own-g"),
+        ("own-e/c", "own-h"),
+        ("own-e/d", "own-i"),
+        ("own-e/z", "own-j"),
+    ] {
+        fs::hard_link(s.join(name), s.join(other))?;
+    }
+    let repo = backed_up(set_up_repo?, s)?;
+    let nodes = latest_nodes(&repo)?;
+    let said = || test_log::lines("restore test/own-");
+    test_log::capture();
+
+    let opts = RestoreOptions::default();
+    for opts in [opts, opts.delete(true), opts.exact(true)] {
+        let target = tempdir()?;
+        let [dst, outside] = ["dest", "outside"].map(|name| target.path().join(name));
+        let t = dst.join("test");
+        fs::create_dir_all(t.join("own-a"))?;
+        for name in ["own-a/c", "own-a/d", "own-a/z", "own-from"] {
+            _ = fs::copy(s.join(name), t.join(name))?;
+        }
+        fs::write(&outside, "outside")?;
+        fs::hard_link(&outside, t.join("own-g"))?;
+        fs::write(t.join("own-i"), "the last")?;
+
+        let ls = nodes.iter().cloned().map(Ok);
+        let dest = LocalDestination::new(dst.to_str().expect("utf-8"), true, false)?;
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        fs::write(t.join("own-from"), "not same")?;
+        for name in ["own-e", "own-f"] {
+            fs::remove_dir(t.join(name))?;
+            symlink("own-a", t.join(name))?;
+        }
+        let already = said().len();
+        let err = repo.restore(plan, &opts, ls, &dest);
+        let err = err.expect_err("three left out").to_string();
+
+        assert!(err.contains("`3` files could not be restored"), "{err}");
+        let mut said = said().split_off(already);
+        said.sort();
+        let said: Vec<_> = said.iter().map(|(_, line)| line.as_str()).collect();
+        let place = "its place is another file's of the snapshot, with other contents";
+        let want = [
+            &format!("restore test/own-e/c: contents not restored: {place}"),
+            "restore test/own-e/d: contents not restored: blob ",
+            &format!("restore test/own-e/z: contents not restored: {place}"),
+            "restore test/own-f/c: not linked to test/own-e/c, whose place is another file's",
+            "restore test/own-i: not linked to test/own-e/d, which couldn't be restored",
+        ];
+        let as_wanted = (said.iter().zip(want)).all(|(line, want)| line.starts_with(want));
+        assert!(said.len() == want.len() && as_wanted, "{opts:?}: {said:#?}");
+        for (name, want) in [
+            ("own-a/c", "another file"),
+            ("own-a/d", "another file"),
+            ("own-a/z", "not empty"),
+            ("own-g", &data),
+            ("own-h", &data),
+            ("own-i", "the last"),
+            ("own-j", ""),
+        ] {
+            let there = fs::read_to_string(t.join(name));
+            let is_right = there.as_ref().is_ok_and(|there| there == want);
+            assert!(is_right, "{name}: {there:.50?}, {opts:?}");
+        }
+        assert_eq!(fs::read_to_string(&outside)?, "outside", "{opts:?}");
+        let [g, h, was] = [t.join("own-g"), t.join("own-h"), s.join("own-g")].map(fs::metadata);
+        let (g, h, was) = (g?, h?, was?);
+        assert_eq!((g.ino(), g.nlink()), (h.ino(), 2), "{opts:?}");
+        assert_eq!(g.mode() & 0o7777, 0o751, "{opts:?}");
+        assert_eq!(g.modified()?, was.modified()?, "{opts:?}");
+    }
     Ok(())
 }
 
@@ -2730,8 +2861,9 @@ fn test_restore_names_outlive_a_first_name_not_restored(
 /// `o` is `n`), is an error where that link isn't made, and gets no times: it
 /// had them on the wrong contents, without a word, and the next restore took
 /// it for right. Nor is another name linked to it. No link is made to `b`,
-/// which can't be read, nor to `e/c`, whose place is `a/c`'s since the plan.
-/// One with the right contents there already (`m/v`) gets its metadata.
+/// which can't be read. The place of `e/c` is `a/c`'s since the plan: `n/w`
+/// gets its contents, and so `o/w`. One with the right contents there already
+/// (`m/v`) gets its metadata.
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_contents_that_come_with_a_link_not_made(
@@ -2787,6 +2919,7 @@ fn test_restore_contents_that_come_with_a_link_not_made(
         fs::hard_link(s.join(name), s.join(other))?;
     }
     fs::set_permissions(s.join("m/v"), fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(s.join("o/w"), fs::Permissions::from_mode(0o640))?;
     let repo = backed_up(set_up_repo?, s)?;
 
     // b's contents are to come from `from-b`, which has others by then.
@@ -2809,9 +2942,6 @@ fn test_restore_contents_that_come_with_a_link_not_made(
         ("d/x", "not linked to test/b, which couldn't be restored"),
         ("m/x", lost),
         ("m/y", "not linked to test/m/x, which couldn't be restored"),
-        ("n/w", "not linked to test/e/c, which couldn't be restored"),
-        ("o/w", lost),
-        ("o/z", "not linked to test/o/w, which couldn't be restored"),
     ] {
         let said = test_log::lines(&format!("restore test/{name}: "));
         assert!(
@@ -2819,21 +2949,22 @@ fn test_restore_contents_that_come_with_a_link_not_made(
             "{name}: {said:?}"
         );
     }
-    for (name, old) in [("m/x", "too old!"), ("o/w", "old")] {
-        assert_eq!(fs::read_to_string(t.join(name))?, old);
-        let [there, want] = [&t, s].map(|dir| fs::metadata(dir.join(name)));
-        assert_ne!(there?.modified()?, want?.modified()?, "{name}");
+    assert_eq!(fs::read_to_string(t.join("m/x"))?, "too old!");
+    let [there, want] = [&t, s].map(|dir| fs::metadata(dir.join("m/x")));
+    assert_ne!(there?.modified()?, want?.modified()?);
+    assert!(!t.join("m/y").exists(), "a link to old contents");
+    for (name, other, data, mode) in [
+        ("m/v", "m/w", "the same", 0o600),
+        ("n/w", "o/z", "of e", 0o640),
+    ] {
+        let [there, want] = [&t, s].map(|dir| fs::metadata(dir.join(other)));
+        let (there, want) = (there?, want?);
+        assert_eq!(fs::read_to_string(t.join(name))?, data);
+        assert_eq!(there.modified()?, want.modified()?);
+        assert_eq!(there.mode() & 0o7777, mode);
+        assert_eq!(there.ino(), fs::metadata(t.join(name))?.ino());
     }
-    for name in ["m/y", "o/z"] {
-        assert!(!t.join(name).exists(), "{name}: a link to old contents");
-    }
-    let [there, want] = [&t, s].map(|dir| fs::metadata(dir.join("m/w")));
-    let (there, want) = (there?, want?);
-    assert_eq!(fs::read_to_string(t.join("m/v"))?, "the same");
-    assert_eq!(there.modified()?, want.modified()?);
-    assert_eq!(there.mode() & 0o7777, 0o600);
-    assert_eq!(there.ino(), fs::metadata(t.join("m/v"))?.ino());
-    for name in ["m/v", "m/w"] {
+    for name in ["m/v", "m/w", "n/w", "o/w", "o/z"] {
         let said = test_log::lines(&format!("restore test/{name}: "));
         assert!(said.is_empty(), "{said:?}");
     }
@@ -5304,7 +5435,6 @@ fn test_backup_restore_past_path_max(set_up_repo: Result<RepoOpen>) -> Result<()
     check()
 }
 
-
 /// BackOtter (audit rs-dest-4): a restore stopped before its metadata pass
 /// (interrupted, crashed), here right after its plan, leaves the symlinks
 /// and FIFOs of the destination that were right already.
@@ -5559,7 +5689,11 @@ fn test_restore_keeps_same_special_files_replaces_others(
     let meta = fs::symlink_metadata(t.join("pipe"))?;
     assert!(meta.file_type().is_fifo());
     assert_eq!(meta.mode() & 0o7777, 0o640);
-    assert_eq!((ino("same")?, ino("pipe")?), (same, pipe), "kept, not made anew");
+    assert_eq!(
+        (ino("same")?, ino("pipe")?),
+        (same, pipe),
+        "kept, not made anew"
+    );
     Ok(())
 }
 

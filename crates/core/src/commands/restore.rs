@@ -11,7 +11,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use itertools::Itertools;
@@ -28,6 +28,7 @@ use crate::{
     blob::{BlobLocation, BlobLocations, DataId},
     crypto::hasher,
     error::{ErrorKind, RusticError, RusticResult},
+    progress::Progress,
     repofile::{SnapshotFile, packfile::PackId},
     repository::{IndexedFull, IndexedTree, Open, Repository},
 };
@@ -45,7 +46,7 @@ mod fresh;
 mod pack_reads;
 mod places;
 mod prepare;
-use files_writer::PlannedFile;
+use files_writer::{PlannedFile, lock};
 pub use fresh::restore_target_is_fresh;
 use places::{Contents, Held, Volumes};
 pub(crate) use prepare::making_entries;
@@ -428,6 +429,9 @@ struct Written {
     /// ([`RestorePlan`]), and those whose place the writer found to be
     /// another file's.
     left_alone: BTreeSet<PathBuf>,
+    /// The blobs of the latter, as far as they could be read, for their other
+    /// names ([`restore_name`]).
+    refused: BTreeMap<PathBuf, RestoreInfo>,
     /// The plan's ([`RestorePlan`]).
     as_read: BTreeSet<PathBuf>,
     /// Which contents each inode of the destination has.
@@ -472,13 +476,15 @@ impl Written {
 ///
 /// BackOtter: what it couldn't do and only warned about ([`RestoreOutcome`]).
 pub(crate) fn restore_repository<S: IndexedTree>(
-    file_infos: RestorePlan,
+    mut file_infos: RestorePlan,
     repo: &Repository<S>,
     opts: RestoreOptions,
     node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
     dest: &LocalDestination,
 ) -> RusticResult<RestoreOutcome> {
     repo.warm_up_wait(file_infos.to_packs().into_iter())?;
+    let p = repo.progress_bytes("restoring file contents...");
+    p.set_length(file_infos.restore_size);
     let mut written = restore_contents(
         repo,
         dest,
@@ -488,8 +494,9 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         file_infos.held,
         &file_infos.volumes,
         file_infos.r,
-        file_infos.restore_size,
+        &p,
     )?;
+    p.finish();
     written.left_alone.extend(file_infos.left_alone);
     written.as_read = file_infos.as_read;
     written.left = file_infos.left;
@@ -501,8 +508,9 @@ pub(crate) fn restore_repository<S: IndexedTree>(
 
     let p = repo.progress_spinner("setting metadata...");
     let errors = restore_metadata(
+        repo,
         without_sockets(node_streamer),
-        &file_infos.hardlink_candidates,
+        &mut file_infos.hardlink_candidates,
         &written,
         file_infos.dirs,
         opts,
@@ -853,6 +861,7 @@ fn without_sockets(
 ///
 /// # Arguments
 ///
+/// * `repo` - The repository to restore
 /// * `node_streamer` - The node streamer to use
 /// * `opts` - The restore options to use
 /// * `dest` - The destination to restore to
@@ -866,9 +875,10 @@ fn without_sockets(
 /// BackOtter: how many failures it warned about that BackOtter's restic
 /// counts as errors (exit 1).
 #[allow(clippy::too_many_lines)]
-fn restore_metadata(
+fn restore_metadata<S: Open>(
+    repo: &Repository<S>,
     mut node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
-    hardlink_candidates: &BTreeMap<HardlinkKey, PathBuf>,
+    hardlink_candidates: &mut BTreeMap<HardlinkKey, PathBuf>,
     written: &Written,
     dirs: DirChanges,
     opts: RestoreOptions,
@@ -882,7 +892,9 @@ fn restore_metadata(
         dirs,
         late: LatePass::default(),
         tally: RestoreTally::new(),
+        first_names: hardlink_candidates,
         copies: BTreeMap::new(),
+        made: Held::new(),
     };
     let how = compared(opts);
     let known_bko = opts.origin.known_bko();
@@ -952,9 +964,13 @@ fn restore_metadata(
     // by another path to their place, with the first, and the inodes that are
     // at places where no link could be made.
     let (mut elsewhere, mut not_linked) = (Vec::new(), BTreeSet::new());
-    let finish = |pass: &mut MetadataPass, path: &PathBuf, node: &Node| {
+    let finish = |pass: &mut MetadataPass<'_>, path: &PathBuf, node: &Node| {
         let MetadataPass {
-            dirs, late, tally, ..
+            dirs,
+            late,
+            tally,
+            first_names,
+            ..
         } = pass;
         // BackOtter: a directory whose XFS options came off before its
         // entries went in gets those it had back, last, where its node has
@@ -1008,7 +1024,7 @@ fn restore_metadata(
             let mut failed = false;
             if !written.failed.is_empty() && node.is_file() {
                 let first = (written.hardlink_key(path, node))
-                    .and_then(|key| hardlink_candidates.get(&key))
+                    .and_then(|key| first_names.get(&key))
                     .unwrap_or(path);
                 failed = written.failed.contains(path) || written.failed.contains(first);
                 if !failed && is_lost(path) {
@@ -1069,13 +1085,21 @@ fn restore_metadata(
         }
         // Create hardlink directly, if this is one.
         if let Some(key) = written.hardlink_key(&path, &node)
-            && let Some(canonical) = hardlink_candidates.get(&key)
-            && canonical != &path
+            && let Some(canonical) = pass.first_names.get(&key).cloned()
+            && canonical != path
         {
+            // BackOtter (QA 32): the first name's place may be another
+            // file's, as the writer found. All its blobs are known then: the
+            // first name after it that can gets them in a file of its own,
+            // and is the first for the rest.
+            let refused = written.refused.get(&canonical).filter(|refused| {
+                refused.values().flatten().count() == node.content.iter().flatten().count()
+            });
+            let canonical = &*canonical;
             let gone = is_gone(canonical)
                 || has_no_link(canonical, &node, &not_linked)
                 || outlives(&path, canonical);
-            if gone || is_left(canonical, &node, &not_linked) {
+            if refused.is_none() && (gone || is_left(canonical, &node, &not_linked)) {
                 error!(
                     "restore {}: not linked to {}, which {}",
                     path.display(),
@@ -1093,11 +1117,30 @@ fn restore_metadata(
             // On a read-only mount only another path can make the link, and
             // may not have come to either name yet.
             if written.linked_elsewhere.contains(&path) || written.volumes.is_read_only(&path) {
-                elsewhere.push((path, canonical));
+                elsewhere.push((path, key));
                 continue;
             }
-            // BackOtter: a name already of that file stays.
-            if !is_linked(&path, canonical) {
+            if let Some(refused) = refused {
+                let made =
+                    restore_name(repo, dest, opts, &path, &node, refused, written, &mut pass);
+                if let Err(err) = made {
+                    error!(
+                        "restore {}: not linked to {}, whose place is another file's, nor restored on its own: {err}",
+                        path.display(),
+                        canonical.display()
+                    );
+                    pass.tally.always();
+                    not_linked.extend(inode_of(&path).map(|there| there.key()));
+                    continue;
+                }
+                debug!(
+                    "restored {} on its own: another file has the place of {}",
+                    path.display(),
+                    canonical.display()
+                );
+                _ = pass.first_names.insert(key, path.clone());
+            } else if !is_linked(&path, canonical) {
+                // BackOtter: a name already of that file stays.
                 debug!(
                     "restoring hardlink {} -> {}",
                     path.display(),
@@ -1160,6 +1203,7 @@ fn restore_metadata(
         mut dirs,
         late,
         mut tally,
+        first_names,
         ..
     } = pass;
     for (path, node_type, late_attrs, xattrs) in late.file_flags {
@@ -1209,8 +1253,8 @@ fn restore_metadata(
     }
     // BackOtter (QA 32): a name whose link was left to another path to its
     // place, but not made by that, or not possible as that was left as it is.
-    for (path, first) in elsewhere {
-        if is_linked(&path, first) {
+    for (path, key) in elsewhere {
+        if is_linked(&path, &first_names[&key]) {
             continue;
         }
         let there = inode_of(&path).map(|there| there.key());
@@ -1269,15 +1313,18 @@ struct LatePass {
 
 /// BackOtter: what the metadata pass keeps as it goes: the existing
 /// directories the restore hasn't changed yet ([`DirChanges`]), what it
-/// leaves for the late flags pass, the failures it counts, and the last
-/// names of each hard-linked file that have a file of their own, as no link
-/// could be made ([`link_or_copy`]).
+/// leaves for the late flags pass, the failures it counts, the first name of
+/// each hard-linked file, the last names of each that have a file of their
+/// own, as no link could be made ([`link_or_copy`]), and which contents the
+/// inodes have that it made.
 #[derive(Debug)]
-struct MetadataPass {
+struct MetadataPass<'a> {
     dirs: DirChanges,
     late: LatePass,
     tally: RestoreTally,
+    first_names: &'a mut BTreeMap<HardlinkKey, PathBuf>,
     copies: BTreeMap<HardlinkKey, Vec<PathBuf>>,
+    made: Held,
 }
 
 /// BackOtter: how many such names of a file another is tried to be linked
@@ -1303,7 +1350,7 @@ fn link_or_copy(
     path: &Path,
     node: &Node,
     written: &Written,
-    pass: &mut MetadataPass,
+    pass: &mut MetadataPass<'_>,
 ) -> std::io::Result<()> {
     let sets = osattrs::node_sets_flags(node, opts.origin.known_bko());
     let Err(refused) = link_name(dest, canonical, path, node, sets, written, pass) else {
@@ -1346,6 +1393,64 @@ fn link_or_copy(
     Ok(())
 }
 
+/// BackOtter (QA 32): restores the contents of the hard-linked file `node`,
+/// all its blobs (`refused`), to its name `path`, in a file of its own: its
+/// first name's place is another file's, by a name that differs in case (a
+/// case-insensitive directory), and its contents came nowhere. What is in the
+/// way goes, but where that is another file's place too ([`take_place`]).
+///
+/// # Errors
+///
+/// * If the name got no file.
+#[allow(clippy::too_many_arguments)]
+fn restore_name<S: Open>(
+    repo: &Repository<S>,
+    dest: &LocalDestination,
+    opts: RestoreOptions,
+    path: &Path,
+    node: &Node,
+    refused: &RestoreInfo,
+    written: &Written,
+    pass: &mut MetadataPass<'_>,
+) -> std::io::Result<()> {
+    let place = dest.path(path).map_err(std::io::Error::other)?;
+    let target = &*walkdir::short_path(&place);
+    let make_room = || match std::fs::remove_file(target) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    };
+    let sets = osattrs::node_sets_flags(node, opts.origin.known_bko());
+    take_place(&place, path, node, sets, written, pass, make_room)?;
+    if let Err(err) = osattrs::prepare_file(target, node) {
+        pass.tally.io(path, &err, NotRoot::Counted);
+    }
+    let file = PlannedFile {
+        sparse: write_sparse(opts.sparse, node, true),
+        contents: written.contents.of(node),
+    };
+    let length = (refused.iter())
+        .map(|((_, blob, _), at)| u64::from(blob.data_length()) * at.len() as u64)
+        .sum();
+    let restored = restore_contents(
+        repo,
+        dest,
+        &vec![path.to_path_buf()],
+        vec![length],
+        &[file],
+        Held::new(),
+        &written.volumes,
+        refused.clone(),
+        &repo.progress_hidden(),
+    )
+    .map_err(std::io::Error::other)?;
+    if !restored.failed.is_empty() {
+        _ = std::fs::remove_file(target);
+        return Err(std::io::Error::other("the error is above"));
+    }
+    pass.made.extend(restored.held);
+    Ok(())
+}
+
 /// BackOtter: links the name `path` of the hard-linked file `node` to its
 /// first name, `canonical`, as the metadata pass does
 /// (`LocalDestination::hard_link`): an entry made in its directory
@@ -1355,10 +1460,7 @@ fn link_or_copy(
 /// would refuse its removal, held: its other names get them back once this
 /// name is gone ([`remove_held`]).
 ///
-/// What is in the way stays where it is another file of the snapshot's, by
-/// `written`, and wasn't there when the plan was made: this restore made it
-/// under a name that differs in case (a case-insensitive directory), and
-/// this name has no place then.
+/// What is another file's place stays ([`take_place`]).
 ///
 /// # Errors
 ///
@@ -1370,26 +1472,16 @@ fn link_name(
     node: &Node,
     sets: bool,
     written: &Written,
-    pass: &mut MetadataPass,
+    pass: &mut MetadataPass<'_>,
 ) -> std::io::Result<()> {
-    let MetadataPass {
-        dirs, late, tally, ..
-    } = pass;
-    let (Ok(first), Ok(target)) = (dest.path(canonical), dest.path(path)) else {
-        return dest
-            .hard_link(canonical, path)
-            .map_err(std::io::Error::other);
+    let link = || {
+        dest.hard_link(canonical, path)
+            .map_err(std::io::Error::other)
     };
-    let there = Inode::at(&target).map(|there| written.volumes.file_key(path, &there));
-    let there = there.and_then(|there| written.held.get(&there));
-    if there.is_some_and(|there| *there != written.contents.of(node))
-        && !written.link_over.contains(&places::path_key(path))
-    {
-        return Err(std::io::Error::other(
-            "its place is another file's of the snapshot, with other contents",
-        ));
-    }
-    dirs.change_parent(&target);
+    let (Ok(first), Ok(target)) = (dest.path(canonical), dest.path(path)) else {
+        return link();
+    };
+    let late = &mut pass.late;
     if sets {
         osattrs::clear_restricting_flags(&first);
         if osattrs::file_flags(node).is_some()
@@ -1408,12 +1500,46 @@ fn link_name(
             ));
         }
     }
-    let in_the_way = std::fs::symlink_metadata(walkdir::short_path(&target)).is_ok();
+    take_place(&target, path, node, sets, written, pass, link)
+}
+
+/// BackOtter: makes the name `path` of the hard-linked file `node`, `target`
+/// in the destination, with `make`, which removes what is in the way:
+/// [`link_name`] says what else to do for that. It stays where it is another
+/// file of the snapshot's and wasn't there when the plan was made: this
+/// restore made it, by `written` or in the metadata pass, under a name that
+/// differs in case (a case-insensitive directory), and this name has no place
+/// then.
+///
+/// # Errors
+///
+/// * If `make` failed, or the place is another file's.
+fn take_place(
+    target: &Path,
+    path: &Path,
+    node: &Node,
+    sets: bool,
+    written: &Written,
+    pass: &mut MetadataPass<'_>,
+    make: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let there = Inode::at(target).map(|there| written.volumes.file_key(path, &there));
+    let is_others = |held: &Held| {
+        let there = there.and_then(|there| held.get(&there));
+        there.is_some_and(|there| *there != written.contents.of(node))
+    };
+    if is_others(&pass.made)
+        || is_others(&written.held) && !written.link_over.contains(&places::path_key(path))
+    {
+        return Err(std::io::Error::other(
+            "its place is another file's of the snapshot, with other contents",
+        ));
+    }
+    let MetadataPass { dirs, tally, .. } = pass;
+    dirs.change_parent(target);
+    let in_the_way = std::fs::symlink_metadata(walkdir::short_path(target)).is_ok();
     let mut replaced = Replaced::default();
-    let (linked, put_back) = remove_held(&target, sets && in_the_way, &mut replaced, |_, _| {
-        dest.hard_link(canonical, path)
-            .map_err(std::io::Error::other)
-    });
+    let (linked, put_back) = remove_held(target, sets && in_the_way, &mut replaced, |_, _| make());
     if let Err(err) = put_back {
         error!(
             "restore {}: restricting flags not put back on its other names: {err}",
@@ -1784,7 +1910,7 @@ fn restore_contents<S: Open>(
     held: Held,
     volumes: &Volumes,
     restore_info: RestoreInfo,
-    restore_size: u64,
+    p: &Progress,
 ) -> RusticResult<Written> {
     let be = repo.dbe();
 
@@ -1827,9 +1953,6 @@ fn restore_contents<S: Open>(
     }
     drop(file_lengths);
 
-    let p = repo.progress_bytes("restoring file contents...");
-    p.set_length(restore_size);
-
     let packs: Vec<_> = restore_info
         .into_iter()
         .map(|((pack_id, bl, id), fls)| {
@@ -1868,6 +1991,7 @@ fn restore_contents<S: Open>(
 
     let budget = &budget::ByteBudget::new(constants::MAX_RESTORE_BYTES_IN_FLIGHT);
     let reads = &pack_reads::PackReads::new(be);
+    let refused = &Mutex::new(BTreeMap::<usize, RestoreInfo>::new());
 
     pool.in_place_scope(|s| {
         for PackInfo {
@@ -1881,7 +2005,6 @@ fn restore_contents<S: Open>(
                 },
         } in packs
         {
-            let p = &p;
             let writer = &writer;
 
             // BackOtter: those that every file of theirs has already, which
@@ -1970,6 +2093,7 @@ fn restore_contents<S: Open>(
                             && local_destination::is_zero(&data);
                         for &(file_idx, start) in name_dests {
                             let data = data.clone();
+                            let blob = (pack_id, *bl, *id);
                             let held = Arc::clone(&held);
                             let write = move || {
                                 let _held = held;
@@ -1978,6 +2102,18 @@ fn restore_contents<S: Open>(
                                 // can't be sized or written is reported
                                 // and left, not a panic.
                                 writer.write(file_idx, start, &data, zeros);
+                                if !writer.has_place(file_idx) {
+                                    lock(refused)
+                                        .entry(file_idx)
+                                        .or_default()
+                                        .entry(blob)
+                                        .or_default()
+                                        .push(FileLocation {
+                                            file_idx: 0,
+                                            file_start: start,
+                                            matches: false,
+                                        });
+                                }
                                 p.inc(size);
                             };
                             if alone {
@@ -2009,10 +2145,9 @@ fn restore_contents<S: Open>(
         }
     });
 
-    p.finish();
-
     // BackOtter: closes what is left open (nothing, once every write ran).
     let (failed, left_out, held) = writer.finish();
+    let mut refused = std::mem::take(&mut *lock(refused));
     let inode = |i: &usize| {
         let there = Inode::at(&dest.path(&filenames[*i]).ok()?)?;
         there.is_file.then(|| there.key())
@@ -2020,6 +2155,9 @@ fn restore_contents<S: Open>(
     Ok(Written {
         failed_inodes: failed.difference(&left_out).filter_map(inode).collect(),
         failed: failed.into_iter().map(|i| filenames[i].clone()).collect(),
+        refused: (left_out.iter())
+            .map(|i| (filenames[*i].clone(), refused.remove(i).unwrap_or_default()))
+            .collect(),
         left_alone: left_out.into_iter().map(|i| filenames[i].clone()).collect(),
         held,
         ..Written::default()
@@ -2099,7 +2237,7 @@ pub struct RestorePlan {
 }
 
 /// [`FileLocation`] contains information about a file within a blob
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FileLocation {
     // TODO: The index of the file within ... ?
     file_idx: usize,

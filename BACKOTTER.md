@@ -1475,12 +1475,15 @@ that either program restores what the other backed up.
   apart either (`Inode::is_one`: times, size, owner, mode). And the writer
   asks again for each file it opens (`FilesWriter::claim`), so also where
   the names differ by case and nothing was there: then the one whose blob is
-  written first has the place. A file whose contents can't be read is never
-  opened: it is left out where another has its place by the end
-  (`FilesWriter::finish`). What comes there later, with the metadata (another
-  file's hard link, a symlink), gets none of its owner, mode or attributes,
-  nor what the symlink points to, and its other names aren't linked to it
-  (`is_gone` in `restore_metadata`).
+  written first has the place. The other is left out, an error; but if it is
+  hard-linked, its other names have its contents all the same: the first of
+  them that can gets those from the repository, in a file of its own
+  (`restore_name`), and the rest are linked to that. A file whose contents
+  can't be read is never opened: it is left out where another has its place
+  by the end (`FilesWriter::finish`). What comes there later, with the
+  metadata (another file's hard link, a symlink), gets none of its owner,
+  mode or attributes, nor what the symlink points to, and its other names
+  aren't linked to it (`is_gone` in `restore_metadata`).
   `--delete` and `--exact` leave what the snapshot has by another path;
   where that is below a directory that the snapshot hasn't got, this one
   can't go, an error.
@@ -1525,7 +1528,8 @@ that either program restores what the other backed up.
   file), or can on others (ZFS, an overlay over one of them), has other
   figures; and what `--clone-from` clones counts as written. Nor that an
   overlay gives a file with other names in a lower layer an inode of its
-  own.
+  own, nor that two names which differ by case are one entry, where neither
+  is there yet.
 - Limits of all this: FreeBSD's nullfs mounts aren't seen (their files have
   a device number of their own), so written to as before, nor, but on Linux,
   that a single file is mounted: under `--exact` its hard links can't be

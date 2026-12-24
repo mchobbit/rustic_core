@@ -227,6 +227,12 @@ impl<'a> FilesWriter<'a> {
         false
     }
 
+    /// Whether the file `file_idx` has its place, for all that was found so
+    /// far: not if that is another's ([`Self::claim`]).
+    pub(super) fn has_place(&self, file_idx: usize) -> bool {
+        !lock(&self.left_out).contains(&file_idx)
+    }
+
     /// Opens the file `file_idx` for writing, to be sized at `size` if this
     /// is its first time ([`LocalDestination::set_length`]). `None` if its
     /// place is another's ([`Self::claim`]), which stays as it is.
