@@ -2001,10 +2001,9 @@ fn test_restore_refuses_paths_leaving_the_destination(set_up_repo: Result<RepoOp
 /// BackOtter (D7): `--exact --delete` over a hard-linked pair whose names
 /// are two immutable files with other names each, unexpected ones: the
 /// pair gets a file of its own, and both unexpected names go, the second
-/// file's too (its name `b` is in the way of the link, removed early, so
-/// that `--delete` knows it: rustic-bko 0.11.4+backotter.14 left
-/// `y_extra`, "Operation not permitted"). Root only, on a file system with
-/// flags (TMPDIR).
+/// file's too (its name `b` is in the way of the link, which `--delete`
+/// has to know: rustic-bko 0.11.4+backotter.14 left `y_extra`, "Operation
+/// not permitted"). Root only, on a file system with flags (TMPDIR).
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_exact_delete_link_group_in_the_way(set_up_repo: Result<RepoOpen>) -> Result<()> {
@@ -2429,6 +2428,134 @@ fn test_restore_unreadable_pack_leaves_its_files_only() -> Result<()> {
     // a isn't made (as with a blob of other contents): nothing there looks
     // restored.
     assert!(fs::read(t.join("a")).map_or(true, |data| data != a));
+    Ok(())
+}
+
+/// BackOtter (QA 62): the later names of a hard-linked file that are there
+/// aren't linked to the first (`a`) where that couldn't be restored, as its
+/// data can't be had or a directory in its place can't go: they stay as they
+/// are. Their right contents, the last there were with a damaged pack, went
+/// for a link to old ones. So they do under `--delete`, which removed `c` and
+/// `d`, one file there, before that was known (it still removes that file's
+/// name `extra`). A name that isn't there (`e`) is linked to `a`, if that is a
+/// file.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_names_outlive_a_first_name_not_restored(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("a"), "the same")?;
+    for name in ["b", "c", "d", "e"] {
+        fs::hard_link(s.join("a"), s.join(name))?;
+    }
+    fs::write(s.join("from"), "the same")?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+
+    for (delete, exact, dir) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (false, true, true),
+    ] {
+        let case = format!("delete {delete}, exact {exact}, a directory {dir}");
+        let target = tempdir()?;
+        let t = target.path().join("test");
+        fs::create_dir(&t)?;
+        if dir {
+            fs::create_dir(t.join("a"))?;
+            fs::write(t.join("a/in it"), "")?;
+        } else {
+            fs::write(t.join("a"), "too old!")?;
+        }
+        for name in ["b", "c", "from"] {
+            fs::write(t.join(name), "the same")?;
+        }
+        for name in ["d", "extra"] {
+            fs::hard_link(t.join("c"), t.join(name))?;
+        }
+        let inode = |name: &str| fs::symlink_metadata(t.join(name)).ok().map(|m| m.ino());
+        let before = ["b", "c", "d"].map(inode);
+
+        // a's contents are to come from `from`, which has others by then.
+        let opts = RestoreOptions::default()
+            .delete(delete)
+            .exact(exact)
+            .origin(SnapshotOrigin::BackOtter);
+        let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        fs::write(t.join("from"), "not same")?;
+        let err = repo.restore(plan, &opts, ls, &dest);
+        let err = err.expect_err("a not restored").to_string();
+
+        assert!(err.contains("`1` files could not be restored"), "{err}");
+        assert_eq!(["b", "c", "d"].map(inode), before, "{case}");
+        for name in ["b", "c", "d"] {
+            assert_eq!(fs::read_to_string(t.join(name))?, "the same", "{case}");
+        }
+        // --exact implies --delete.
+        assert_eq!(t.join("extra").exists(), !(delete || exact), "{case}");
+        assert_eq!(inode("e"), inode("a").filter(|_| !dir), "{case}");
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 62): nothing of a file that couldn't be restored is set on
+/// what else has its name, nor is another name of the file linked to that: a
+/// directory that can't go (it got the file's mode, with which only root can
+/// enter it), or a symlink, through which the mode went to a file outside the
+/// destination.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_nothing_of_an_unrestored_file_on_what_has_its_name(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let mode = |path: &Path| fs::metadata(path).map(|m| m.mode() & 0o7777);
+    let set_mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    let (source, target) = (tempdir()?, tempdir()?);
+    let (s, t) = (source.path(), target.path().join("test"));
+    for name in ["f", "g", "z"] {
+        fs::write(s.join(name), "the same")?;
+        set_mode(&s.join(name), 0o644)?;
+    }
+    fs::hard_link(s.join("f"), s.join("f2"))?;
+    fs::hard_link(s.join("g"), s.join("g2"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+
+    let outside = target.path().join("outside");
+    fs::write(&outside, "private")?;
+    set_mode(&outside, 0o600)?;
+    fs::create_dir_all(t.join("f"))?;
+    fs::write(t.join("f/in it"), "")?;
+    set_mode(&t.join("f"), 0o755)?;
+    fs::write(t.join("z"), "the same")?;
+
+    // Their contents are to come from z, which has others by then; the
+    // symlink comes to g's place since the plan.
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let opts = RestoreOptions::default().origin(SnapshotOrigin::BackOtter);
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    fs::write(t.join("z"), "not same")?;
+    symlink(&outside, t.join("g"))?;
+    let err = repo.restore(plan, &opts, ls, &dest);
+    let err = err.expect_err("f and g not restored").to_string();
+
+    assert!(err.contains("`2` files could not be restored"), "{err}");
+    let of_f = mode(&t.join("f"))?;
+    set_mode(&t.join("f"), 0o755)?;
+    assert_eq!(of_f, 0o755, "the directory got f's mode");
+    assert_eq!(mode(&outside)?, 0o600, "the file outside got g's mode");
+    for name in ["f2", "g2"] {
+        assert!(fs::symlink_metadata(t.join(name)).is_err(), "{name} made");
+    }
     Ok(())
 }
 

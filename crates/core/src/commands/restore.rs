@@ -778,6 +778,12 @@ fn restore_metadata(
     };
     let how = compared(opts);
     let known_bko = opts.origin.known_bko();
+    // BackOtter (QA 62): what has the name `path` in the destination.
+    let there = |path: &Path| {
+        let target = dest.path(path).ok()?;
+        std::fs::symlink_metadata(walkdir::short_path(&target)).ok()
+    };
+    let is_file = |path: &Path| there(path).is_some_and(|m| m.is_file());
     let finish = |pass: &mut MetadataPass, path: &PathBuf, node: &Node| {
         let MetadataPass { dirs, late, tally } = pass;
         // BackOtter: a directory whose XFS options came off before its
@@ -814,6 +820,21 @@ fn restore_metadata(
             // again: it gets its metadata where it is.
             let create =
                 !(node.is_special() && dest.path(path).is_ok_and(|t| exact::same_type(&t, node)));
+            // BackOtter: a file whose contents couldn't be restored, by
+            // any of its names (a hard link's later names aren't in the
+            // plan: their first name is), gets no times (set_metadata).
+            let failed = !contents_failed.is_empty()
+                && node.is_file()
+                && (contents_failed.contains(path)
+                    || hardlink_key(node)
+                        .and_then(|key| hardlink_candidates.get(&key))
+                        .is_some_and(|first| contents_failed.contains(first)));
+            // BackOtter (QA 62): nor anything else where it isn't there, or
+            // something else is: a directory that couldn't be removed, or a
+            // symlink, through which the mode would go to another file.
+            if failed && !is_file(path) {
+                return;
+            }
             // BackOtter: a special file made anew is an entry made in its
             // directory (DirChanges); anything else there loses the flags
             // that would refuse its metadata, where its node says what they
@@ -825,15 +846,6 @@ fn restore_metadata(
                     osattrs::clear_restricting_flags(&target);
                 }
             }
-            // BackOtter: a file whose contents couldn't be restored, by
-            // any of its names (a hard link's later names aren't in the
-            // plan: their first name is), gets no times (set_metadata).
-            let failed = !contents_failed.is_empty()
-                && node.is_file()
-                && (contents_failed.contains(path)
-                    || hardlink_key(node)
-                        .and_then(|key| hardlink_candidates.get(&key))
-                        .is_some_and(|first| contents_failed.contains(first)));
             if set_metadata(dest, opts, path, node, create, failed, tally) {
                 LateAttrs {
                     flags: osattrs::file_flags(node),
@@ -892,6 +904,21 @@ fn restore_metadata(
             if !matches!((dest.path(canonical), dest.path(&path)),
                     (Ok(a), Ok(b)) if exact::same_file(&a, &b))
             {
+                // BackOtter (QA 62): nor is a name that is there linked to a
+                // first one that couldn't be restored: it may have the
+                // contents, and be the last to have them where a pack is
+                // damaged. Nor is any linked to what else has the first's.
+                if contents_failed.contains(canonical)
+                    && (there(&path).is_some() || !is_file(canonical))
+                {
+                    error!(
+                        "restore {}: not linked to {}, which couldn't be restored",
+                        path.display(),
+                        canonical.display()
+                    );
+                    pass.tally.always();
+                    continue;
+                }
                 debug!(
                     "restoring hardlink {} -> {}",
                     path.display(),

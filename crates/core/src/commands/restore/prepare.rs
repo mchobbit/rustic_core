@@ -215,7 +215,8 @@ impl LinkGroup {
 
 /// BackOtter: the files with other names, by device and inode, a name of
 /// which the restore removed or renamed another file over, clearing their
-/// restricting flags for that ([`remove_held`]): they were the restore's to
+/// restricting flags for that ([`remove_held`]), or links to another file
+/// in the metadata pass ([`Prepare::finish`]): they were the restore's to
 /// manage, and `--delete` clears them again for an unexpected name of such
 /// a file ([`remove_extra`]). A bcachefs snapshot can share the device and
 /// inode numbers of its origin's files, so a name there of another file
@@ -315,27 +316,6 @@ fn removed_and_put_back(
             err.kind(),
             format!("{err}; its restricting flags not set back: {perr}"),
         )),
-    }
-}
-
-/// BackOtter: reports how the early removal of `target` went, a later name
-/// of a hard-linked file in the way of the link the metadata pass makes
-/// (`removal`: what [`remove_held`] returned). A name that stays is no
-/// error yet: the metadata pass tries again and reports it. Flags that
-/// didn't go back on the file's other names are reported here
-/// (`put_back_failed`), whether the name went or not: the metadata pass
-/// finds them off already, so its own put-back has nothing to fail on.
-fn report_early_removal(
-    target: &Path,
-    removal: (std::io::Result<()>, std::io::Result<()>),
-    put_back_failed: impl FnOnce(&Path, &std::io::Error),
-) {
-    let (removed, put_back) = removal;
-    if let Err(err) = removed {
-        debug!("{} not removed early: {err}", target.display());
-    }
-    if let Err(err) = put_back {
-        put_back_failed(target, &err);
     }
 }
 
@@ -648,8 +628,7 @@ pub(super) struct Prepare<'a> {
     groups: Vec<LinkGroup>,
     group_of: BTreeMap<HardlinkKey, usize>,
     /// Under `--delete`, the later names of hard-linked files in the way of
-    /// the link the metadata pass makes, with other names themselves
-    /// (removed early).
+    /// the link the metadata pass makes, with other names themselves.
     in_the_way: Vec<(PathBuf, HardlinkKey)>,
 }
 
@@ -1268,9 +1247,10 @@ impl<'a> Prepare<'a> {
     /// inode; any other gets a name of its own, to be linked to in the
     /// metadata pass.
     ///
-    /// What the metadata pass links over that has other names goes now, so
-    /// that `--delete` knows them ([`Replaced`]). What can't be removed is
-    /// left for the metadata pass, which tries again and reports it.
+    /// What the metadata pass links over that has other names is noted now,
+    /// so that `--delete` knows them ([`Replaced`]). It goes only with the
+    /// link: it may have the contents, and be the last to have them, if the
+    /// first name can't be restored (QA 62).
     ///
     /// `--delete` (`extra`: what it removes, as the walk found it), past
     /// what it can't remove, each an error: a name of a file the restore
@@ -1313,16 +1293,7 @@ impl<'a> Prepare<'a> {
             {
                 continue;
             }
-            self.dirs.change_parent(&target);
-            let removal = remove_held(&target, true, &mut self.replaced, |t, _| {
-                if exact::part(t, key.others(&plan.hardlink_candidates), self.dest)? {
-                    return Ok(());
-                }
-                std::fs::remove_file(walkdir::short_path(t))
-            });
-            report_early_removal(&target, removal, |path, err| {
-                self.put_back_failed(path, err);
-            });
+            (self.replaced.0).extend(file_id(&target).map(|(id, _)| id));
         }
 
         for (path, is_dir) in extra {
@@ -1354,33 +1325,6 @@ impl<'a> Prepare<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// ForkAudit1 G6-03: restricting flags that didn't go back on the
-    /// other names of a file removed early are reported whether its name
-    /// went or not; a name that stays, its flags back, is left to the
-    /// metadata pass.
-    #[test]
-    fn early_removal_reports_a_failed_put_back() {
-        let failed = |msg: &str| Err(std::io::Error::other(msg.to_string()));
-        let reported = |removed, put_back| {
-            let mut said = None;
-            report_early_removal(Path::new("d/b"), (removed, put_back), |path, err| {
-                said = Some(format!("{}: {err}", path.display()));
-            });
-            said
-        };
-        assert_eq!(reported(Ok(()), Ok(())), None);
-        assert_eq!(reported(failed("busy"), Ok(())), None);
-        assert_eq!(
-            reported(Ok(()), failed("EIO")),
-            Some("d/b: EIO".to_string())
-        );
-        // Both failed: this one was dropped.
-        assert_eq!(
-            reported(failed("busy"), failed("EIO")),
-            Some("d/b: EIO".to_string())
-        );
-    }
 
     /// ForkAudit1 G6-04: `--delete` removing a name past restricting flags
     /// says so when the flags didn't go back, with the removal's error too

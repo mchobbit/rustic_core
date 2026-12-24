@@ -788,8 +788,9 @@ that either program restores what the other backed up.
   name of is known by then, whatever order the names come in: the files
   with other names whose name the restore removed or renamed another file
   over, by device and inode (`Replaced`), and the later names of
-  hard-linked files in the way of the links the metadata pass makes,
-  which go first, held. An unexpected name of such a file loses the
+  hard-linked files in the way of the links the metadata pass makes
+  (which went first up to 0.14.0+backotter.10: they stay now if the first
+  name can't be restored). An unexpected name of such a file loses the
   restricting flags that came off for the restore once more, held, and
   the file's other names get them back (`remove_extra`); every other
   entry keeps its flags. It goes on past what it can't remove, an error
@@ -835,7 +836,14 @@ that either program restores what the other backed up.
   the wrong contents and exited 0, a file sized in full before a write
   failed on a full target as well (0.14.0+backotter.2; before, the
   metadata pass gave it the node's times; stock rustic's panic came before
-  that pass, so its second run repaired the file).
+  that pass, so its second run repaired the file). Another name of it that
+  is there isn't linked to it, an error each (`not linked to ..., which
+  couldn't be restored`): it may have the contents, and be the last that
+  does where a pack is damaged. What has the file's name and isn't a file (a
+  directory that couldn't be removed, a symlink) gets none of its metadata,
+  and no other name is linked to that. Up to 0.14.0+backotter.10 names with
+  the right contents became links to a file without them, and a mode went
+  through a symlink to a file outside the destination.
 - A part of a pack that the pack doesn't have (one cut short: a bad disk,
   a truncated upload) is an error, not what there is of it. A REST server
   answers a range that ends past the end of the file with the bytes it has
