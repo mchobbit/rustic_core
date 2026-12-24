@@ -212,8 +212,6 @@ pub(super) struct Places {
     /// file is there before the writer makes it, which is left to see that a
     /// case-insensitive directory takes two names for one.
     on: bool,
-    /// The destination's own path, which may be a symlink's, and its key.
-    dest: (PathBuf, u64),
     /// The directory of the last name, and its key ([`Self::dir_key`]): the
     /// next name is mostly in it too.
     last: (PathBuf, u64),
@@ -246,24 +244,21 @@ impl Places {
             ..Self::default()
         };
         if places.on {
-            // Open, not by its path.
-            let there = std::fs::File::open(dest).ok();
-            let there = there.as_ref().and_then(Inode::of);
-            let volume = there.map_or(0, |there| there.volume());
+            let volume = Inode::behind(dest).map_or(0, |there| there.volume());
             places.volumes.begin(Path::new(""), volume);
-            places.dest = (dest.to_path_buf(), there.map_or(0, |there| there.key()));
-            places.last = places.dest.clone();
+            places.last = (dest.to_path_buf(), places.dir_key(dest));
         }
         places
     }
 
     /// The directory `node` of the snapshot, at `path` there, is at
-    /// `target` (with `--dry-run`, would be).
+    /// `target` (with `--dry-run`, would be), or where a symlink there leads
+    /// to: the destination's own, or one that couldn't be replaced.
     pub(super) fn dir(&mut self, path: &Path, node: &Node, target: &Path) {
         if !self.on {
             return;
         }
-        if let Some(there) = Inode::at(target) {
+        if let Some(there) = Inode::behind(target) {
             self.volumes.begin(path, there.volume());
         }
         let inode = node.meta.inode;
@@ -426,15 +421,15 @@ impl Places {
         Some(hash_of(&(self.dir_key(target.parent()?), name)))
     }
 
-    /// A key for the directory `dir`: its inode's, or, while nothing is
-    /// there (`--dry-run`), its name's in the directory above.
+    /// A key for the directory `dir`, or the one that a symlink there leads
+    /// to: its inode's, or, while nothing is there (`--dry-run`), its name's
+    /// in the directory above.
     fn dir_key(&self, dir: &Path) -> u64 {
         if dir == self.last.0 {
             return self.last.1;
         }
-        match Inode::at(dir) {
+        match Inode::behind(dir) {
             Some(there) if there.is_dir => there.key(),
-            _ if dir == self.dest.0 => self.dest.1,
             _ => hash_of(&(dir.parent().map(|dir| self.dir_key(dir)), dir.file_name())),
         }
     }
@@ -615,18 +610,22 @@ mod tests {
 
     /// QA 32: a destination given by a symlink is where that leads to: its
     /// own names and those in its directories are on one volume, wherever
-    /// the symlink is, and it is the same by another path.
+    /// the symlink is, and it is the same by another path. Also where the
+    /// snapshot has a node for it, at no path.
     #[test]
     fn destination_behind_a_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join("link");
         // Mostly on another file system than the temporary directory.
         symlink("/dev", &link).unwrap();
-        let places = Places::new(&link, true, None);
+        let mut places = Places::new(&link, true, None);
         let there = Inode::at(Path::new("/dev")).unwrap();
-        assert_eq!(places.volumes.of(Path::new("name")), there.volume());
-        let key = |path: &Path| places.entry_key(&path.join("name"), true);
-        assert_eq!(key(&link), key(Path::new("/dev")));
-        assert_ne!(key(&link), key(dir.path()));
+        for _ in 0..2 {
+            assert_eq!(places.volumes.of(Path::new("name")), there.volume());
+            let key = |path: &Path| places.entry_key(&path.join("name"), true);
+            assert_eq!(key(&link), key(Path::new("/dev")));
+            assert_ne!(key(&link), key(dir.path()));
+            places.dir(Path::new(""), &node(NodeType::Dir, 5), &link);
+        }
     }
 }

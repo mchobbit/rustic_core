@@ -818,6 +818,51 @@ fn test_restore_a_link_across_a_mount(set_up_repo: Result<RepoOpen>) -> Result<(
     Ok(())
 }
 
+/// BackOtter (QA 32): a destination given as a symlink to a directory on
+/// another mount (or file system, or subvolume) is there for its own names
+/// as for those below it, also where the snapshot has a node for it, at no
+/// path (`--exact`, `--target-metadata`): a hard link between them is made,
+/// and stays. It was lost, an error, at every restore.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_into_a_symlink_to_a_mount(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let name = "test_restore_into_a_symlink_to_a_mount";
+    let make = |dir: &Path| -> Result<()> {
+        fs::create_dir_all(dir.join("elsewhere/sub/old"))?;
+        fs::create_dir(dir.join("mounted"))?;
+        Ok(std::os::unix::fs::symlink("mounted", dir.join("link"))?)
+    };
+    let Some(dir) = in_bind_mounts(name, make, &[("elsewhere", "mounted")])? else {
+        return Ok(());
+    };
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir(s.join("sub"))?;
+    fs::write(s.join("sub/below"), "contents")?;
+    fs::hard_link(s.join("sub/below"), s.join("top"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let mut nodes = latest_nodes(&repo)?;
+    for (path, _) in &mut nodes {
+        *path = path.strip_prefix("test")?.to_path_buf();
+    }
+    assert_eq!(nodes[0].0, Path::new(""));
+
+    let dest = dir.join("link");
+    let opts = RestoreOptions::default();
+    for opts in [opts, opts.exact(true)] {
+        for (files, bytes) in [(1, 8), (0, 0)] {
+            let restored = restore_nodes(&repo, &dest, opts, false, &nodes)?;
+            assert_eq!(restored, [files, 0, bytes, 0], "{opts:?}");
+            let [top, below] = ["top", "sub/below"].map(|name| fs::metadata(dest.join(name)));
+            let (top, below) = (top?, below?);
+            assert_eq!((top.ino(), top.nlink()), (below.ino(), 2), "{opts:?}");
+        }
+        fs::remove_file(dest.join("top"))?;
+        fs::remove_file(dest.join("sub/below"))?;
+    }
+    Ok(())
+}
+
 /// BackOtter (QA 32): which name of the snapshot gets which place in a
 /// destination with directories or files mounted in it, what is an error,
 /// and what `--delete` leaves; and a second restore changes nothing. Each of

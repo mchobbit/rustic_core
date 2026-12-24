@@ -34,19 +34,34 @@ pub(crate) struct Inode {
 impl Inode {
     /// What is at `path`, a symlink itself, if anything is.
     pub(crate) fn at(path: &Path) -> Option<Self> {
+        Self::look(path, false)
+    }
+
+    /// What `path` leads to, through a symlink there too.
+    pub(crate) fn behind(path: &Path) -> Option<Self> {
+        Self::look(path, true)
+    }
+
+    fn look(path: &Path, follow: bool) -> Option<Self> {
         // BackOtter: past PATH_MAX, through a short path to it.
         let path = &*walkdir::short_path(path);
         #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
         {
             use std::os::unix::ffi::OsStrExt;
             let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-            match statx(libc::AT_FDCWD, &path, libc::AT_SYMLINK_NOFOLLOW) {
+            let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+            match statx(libc::AT_FDCWD, &path, flags) {
                 Ok(inode) => return Some(inode),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
                 Err(_) => {}
             }
         }
-        Self::from_metadata(&std::fs::symlink_metadata(path).ok()?)
+        let m = if follow {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+        Self::from_metadata(&m.ok()?)
     }
 
     /// What `file` is open on.
@@ -168,9 +183,10 @@ mod tests {
             assert_eq!(at(&file).volume(), at(path).volume());
         }
         assert_eq!([&file, &link].map(|path| at(path).is_dir), [false; 2]);
+        assert_eq!(Inode::behind(&link), Some(at(&file)));
         assert!(at(dir.path()).is_dir);
         assert!(!at(&file).mounted);
-        assert_eq!(Inode::at(&none), None);
+        assert_eq!((Inode::at(&none), Inode::behind(&none)), (None, None));
 
         let mut snapshot = at(&file);
         snapshot.subvolume += 1;
