@@ -719,7 +719,7 @@ pub(super) struct Prepare<'a> {
     groups: BTreeMap<HardlinkKey, LinkGroup>,
     /// Under `--delete`, the later names of hard-linked files in the way of
     /// the link the metadata pass makes, with other names themselves
-    /// (removed early).
+    /// ([`Self::finish`]).
     in_the_way: Vec<(PathBuf, HardlinkKey)>,
 }
 
@@ -1562,7 +1562,10 @@ impl<'a> Prepare<'a> {
     ///
     /// What the metadata pass links over that has other names goes now, so
     /// that `--delete` knows them ([`Replaced`]). What can't be removed is
-    /// left for the metadata pass, which tries again and reports it.
+    /// left for the metadata pass, which tries again and reports it. So is
+    /// one that is no other file's of the snapshot, but counted now: if the
+    /// first name can't be restored, it stays, and may be the last to have
+    /// the contents.
     ///
     /// `--delete` (`extra`: what it removes, as the walk found it), past
     /// what it can't remove, each an error: a name of a file the restore
@@ -1582,6 +1585,10 @@ impl<'a> Prepare<'a> {
                     .path(canonical)
                     .is_ok_and(|c| exact::same_file(&c, &target))
             {
+                continue;
+            }
+            if !self.places.holds(&target) {
+                self.replaced.0.extend(file_id(&target).map(|(id, _)| id));
                 continue;
             }
             let removal = self.remove_held(&target, true, |target, places, _| {

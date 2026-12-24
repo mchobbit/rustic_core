@@ -2584,6 +2584,88 @@ fn test_restore_no_link_to_an_unwritten_file_over_a_right_one(
     Ok(())
 }
 
+/// BackOtter (QA 32+62): a name of a hard-linked file that is there isn't
+/// linked to the first (`a`) where that couldn't be restored in full, as its
+/// data can't be had (a damaged pack) or its place is a directory's that
+/// can't go: it stays as it is, an error. The right contents that it had, the
+/// last there, went for a link to old ones. So it is under `--delete`, which
+/// removed `c` and `d`, one file there, before it was known, and removes that
+/// file's name `extra`. A name that isn't there (`e`) is linked to `a`.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_names_outlive_a_first_name_not_restored(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = tempdir()?;
+    let s = source.path();
+    fs::write(s.join("out-a"), "the same")?;
+    for name in ["out-b", "out-c", "out-d", "out-e"] {
+        fs::hard_link(s.join("out-a"), s.join(name))?;
+    }
+    fs::write(s.join("from"), "the same")?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let nodes = latest_nodes(&repo)?;
+    let opts = RestoreOptions::default().origin(SnapshotOrigin::BackOtter);
+    let said = || test_log::lines("restore test/out-");
+    test_log::capture();
+
+    for (delete, exact, dir) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (false, true, true),
+    ] {
+        let opts = opts.delete(delete).exact(exact);
+        let case = format!("delete {delete}, exact {exact}, a directory {dir}");
+        let target = tempdir()?;
+        let t = target.path().join("test");
+        fs::create_dir(&t)?;
+        if dir {
+            fs::create_dir(t.join("out-a"))?;
+            fs::write(t.join("out-a/in it"), "")?;
+        } else {
+            fs::write(t.join("out-a"), "too old!")?;
+        }
+        for name in ["out-b", "out-c", "from"] {
+            fs::write(t.join(name), "the same")?;
+        }
+        for name in ["out-d", "extra"] {
+            fs::hard_link(t.join("out-c"), t.join(name))?;
+        }
+        let inode = |name: &str| Ok::<_, anyhow::Error>(fs::metadata(t.join(name))?.ino());
+        let before = [inode("out-b")?, inode("out-c")?, inode("out-d")?];
+
+        // a's contents are to come from `from`, which has others by then.
+        let ls = nodes.iter().cloned().map(Ok);
+        let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        fs::write(t.join("from"), "not same")?;
+        let already = said().len();
+        let err = repo.restore(plan, &opts, ls, &dest);
+        let err = err.expect_err("a not restored").to_string();
+
+        assert!(err.contains("`1` files could not be restored"), "{err}");
+        let mut said = said().split_off(already);
+        said.sort();
+        let said: Vec<_> = said.iter().map(|(_, line)| line.as_str()).collect();
+        assert!(said[0].starts_with("restore test/out-a: contents not restored: "));
+        let names = ["out-b", "out-c", "out-d", "out-e"];
+        let want = names.map(|name| {
+            format!("restore test/{name}: not linked to test/out-a, which couldn't be restored")
+        });
+        assert_eq!(said[1..], want[..if dir { 4 } else { 3 }], "{case}");
+        for (name, was) in names.into_iter().zip(before) {
+            assert_eq!(inode(name)?, was, "{case}: {name}");
+            assert_eq!(fs::read_to_string(t.join(name))?, "the same", "{case}");
+        }
+        assert_eq!(t.join("extra").exists(), !(delete || exact), "{case}");
+        let e = inode("out-e").ok();
+        assert_eq!(e, inode("out-a").ok().filter(|_| !dir), "{case}");
+    }
+    Ok(())
+}
+
 /// BackOtter (QA 32+62): a file whose contents were to come to its place with
 /// the hard link of another name, by another path (`m` is `d`, mounted, and
 /// `o` is `n`), is an error where that link isn't made, and gets no times: it
@@ -4948,8 +5030,8 @@ fn test_restore_refuses_paths_leaving_the_destination(set_up_repo: Result<RepoOp
 /// BackOtter (D7): `--exact --delete` over a hard-linked pair whose names
 /// are two immutable files with other names each, unexpected ones: the
 /// pair gets a file of its own, and both unexpected names go, the second
-/// file's too (its name `b` is in the way of the link, removed early, so
-/// that `--delete` knows it: rustic-bko 0.11.4+backotter.14 left
+/// file's too (its name `b` is in the way of the link, so that `--delete`
+/// knows it: rustic-bko 0.11.4+backotter.14 left
 /// `y_extra`, "Operation not permitted"). Root only, on a file system with
 /// flags (TMPDIR).
 #[rstest]

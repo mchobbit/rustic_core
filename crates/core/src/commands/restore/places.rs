@@ -644,6 +644,12 @@ impl Places {
         }
     }
 
+    /// Whether what is at `target` has the contents of a file of the
+    /// snapshot, or gets them, by another name.
+    pub(super) fn holds(&self, target: &Path) -> bool {
+        Inode::at(target).is_some_and(|there| self.held.contains_key(&there.key()))
+    }
+
     /// The contents that each inode there has, or gets, once the plan is
     /// done.
     pub(super) fn take_held(&mut self) -> Held {

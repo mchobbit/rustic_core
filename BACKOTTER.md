@@ -789,9 +789,12 @@ that either program restores what the other backed up.
   with other names whose name the restore removed or renamed another file
   over, by device and inode (`Replaced`), and the later names of
   hard-linked files in the way of the links the metadata pass makes,
-  which go first, held. An unexpected name of such a file loses the
-  restricting flags that came off for the restore once more, held, and
-  the file's other names get them back (`remove_extra`); every other
+  which go first, held, where another file of the snapshot's is there
+  (elsewhere only with their link: they may be the last to have the
+  contents, if the first name can't be restored). An unexpected name of
+  such a file loses the restricting flags that came off for the restore
+  once more, held, and the file's other names get them back
+  (`remove_extra`); every other
   entry keeps its flags. It goes on past what it can't remove, an error
   each; a directory is removed entry by entry, one name held at a time,
   past what fails, and the error says what failed first and how many
@@ -1500,10 +1503,17 @@ that either program restores what the other backed up.
   none sets the snapshot's times there, by which the next restore would take
   it for right (QA 32); a file whose contents were to come there with the
   link of another name neither, where that isn't made as its first name
-  couldn't be restored. And no name is linked to such a file where another
-  file of the snapshot's, with the same contents, has the place and was
-  restored (QA 32+62). The later names of a hard-linked file whose contents
-  can't be written say nothing, as before.
+  couldn't be restored (QA 32+62).
+- A name of a hard-linked file isn't linked to the first where that couldn't
+  be restored in full and something is at the name: that stays as it is, an
+  error ("not linked to ..., which couldn't be restored"), as it may be the
+  last to have the contents, where a pack is damaged (QA 32+62; under
+  `--exact` too). Where nothing is there it is linked to the first, whatever
+  that has, and says nothing, as before. Not so for a first name, or an only
+  one, whose contents are right: if it has a name outside the snapshot,
+  `--exact` gives it a file of its own, and where that can't be a clone (ext4,
+  tmpfs), the contents come from the repository again; those that this hasn't
+  got any more are left by the other name alone.
 - `--dry-run` says what the restore does then, with its figures and errors
   (QA 32): what that has removed by the time it comes to a name (a symlink
   in a directory's place, a hard link to another file, an entry of another

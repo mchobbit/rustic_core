@@ -919,21 +919,34 @@ fn restore_metadata(
         let own = |there: Inode| written.failed_inodes.contains(&there.key());
         written.failed.contains(path) && !inode_of(path).map_or(cfg!(not(unix)), own)
     };
-    // BackOtter (QA 32+62): whether what is at the name `path` of the file
-    // `node` has its contents: a file of the snapshot's that was restored.
-    let is_right = |path: &Path, node: &Node| {
-        inode_of(path).is_some_and(|there| {
-            let held = written.held.get(&written.volumes.file_key(path, &there));
+    // BackOtter (QA 32+62): whether the contents of the file `path` were to
+    // come with the link of another name to its place, which wasn't made, and
+    // what is there hasn't got them: no file of the snapshot's that was
+    // restored with them.
+    let has_no_link = |path: &Path, node: &Node, not_linked: &BTreeSet<u64>| {
+        let is_right = |there: &Inode| {
+            let held = written.held.get(&written.volumes.file_key(path, there));
             held.is_some_and(|held| written.contents.may_be(*held, node))
                 && !written.failed_inodes.contains(&there.key())
-        })
-    };
-    // BackOtter (QA 32+62): whether the contents of the file `path` were to
-    // come with the link of another name to its place, which wasn't made.
-    let has_no_link = |path: &Path, node: &Node, not_linked: &BTreeSet<u64>| {
+        };
         written.linked_elsewhere.contains(path)
-            && !is_right(path, node)
-            && inode_of(path).is_none_or(|there| not_linked.contains(&there.key()))
+            && inode_of(path)
+                .is_none_or(|there| not_linked.contains(&there.key()) && !is_right(&there))
+    };
+    // BackOtter: whether the name `path` is one of the file `first` already.
+    let is_linked = |path: &Path, first: &Path| {
+        matches!((dest.path(first), dest.path(path)),
+            (Ok(first), Ok(there)) if exact::same_file(&first, &there))
+    };
+    // BackOtter (QA 32+62): whether something is at the name `path`, a later
+    // one of the file `first`, whose contents couldn't be restored in full. It
+    // stays as it is: it may have them, and be all there is that does (what
+    // the repository has of them is damaged).
+    let outlives = |path: &Path, first: &Path| {
+        (written.failed.contains(first) || is_lost(first))
+            && !is_linked(path, first)
+            && (dest.path(path))
+                .is_ok_and(|there| std::fs::symlink_metadata(walkdir::short_path(&there)).is_ok())
     };
     // BackOtter (QA 32): the later names of hard-linked files that are linked
     // by another path to their place, with the first, and the inodes that are
@@ -1059,12 +1072,9 @@ fn restore_metadata(
             && let Some(canonical) = hardlink_candidates.get(&key)
             && canonical != &path
         {
-            // BackOtter (QA 32+62): nor does a link to a file that couldn't
-            // be restored take the place of one that was, by another name
-            // that leads there.
             let gone = is_gone(canonical)
                 || has_no_link(canonical, &node, &not_linked)
-                || is_lost(canonical) && is_right(&path, &node);
+                || outlives(&path, canonical);
             if gone || is_left(canonical, &node, &not_linked) {
                 error!(
                     "restore {}: not linked to {}, which {}",
@@ -1087,9 +1097,7 @@ fn restore_metadata(
                 continue;
             }
             // BackOtter: a name already of that file stays.
-            if !matches!((dest.path(canonical), dest.path(&path)),
-                    (Ok(a), Ok(b)) if exact::same_file(&a, &b))
-            {
+            if !is_linked(&path, canonical) {
                 debug!(
                     "restoring hardlink {} -> {}",
                     path.display(),
@@ -1202,9 +1210,7 @@ fn restore_metadata(
     // BackOtter (QA 32): a name whose link was left to another path to its
     // place, but not made by that.
     for (path, first) in elsewhere {
-        if matches!((dest.path(first), dest.path(&path)),
-            (Ok(first), Ok(there)) if exact::same_file(&first, &there))
-        {
+        if is_linked(&path, first) {
             continue;
         }
         let there = inode_of(&path).map(|there| there.key());
