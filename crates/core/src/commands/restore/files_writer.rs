@@ -700,16 +700,17 @@ mod tests {
         let mut names = names(sizes.len());
         names[FULL] = PathBuf::from("d1/no-room-when-closed");
         let sizes = sizes.map(|size| size as u64);
-        let sparse = [false; 4];
+        let files = planned(&[false; 4]);
         let blobs = blobs(&contents, 10_000);
         let line = "restore d1/no-room-when-closed: contents not restored: \
                     closing the file failed: no storage space";
         let logged = || test_log::lines(line).len();
         let writer = |max_idle| {
-            let count = writes(names.len(), &blobs);
+            let left = writes(names.len(), &blobs);
+            let held = Held::new();
             FilesWriter {
                 close_file: close_full,
-                ..FilesWriter::new(&dest, &names, &sparse, &sizes, count, max_idle)
+                ..FilesWriter::new(&dest, &names, &files, &sizes, left, held, max_idle)
             }
         };
 
@@ -717,7 +718,7 @@ mod tests {
         let all = writer(max_idle(8));
         write_all(&all, &blobs, 8);
         assert_eq!(all.reopened.load(Ordering::Relaxed), 0);
-        assert_eq!(all.finish(), BTreeSet::from([FULL]));
+        assert_eq!(all.finish().0, BTreeSet::from([FULL]));
         assert_eq!(logged(), 1);
 
         // One evicted when another file's is kept, with writes to come.
@@ -732,7 +733,7 @@ mod tests {
         assert_eq!(evicted.reopened.load(Ordering::Relaxed), 0);
         write_all(&evicted, &others[1..], 1);
         assert_eq!(evicted.open(), 0, "handles left open");
-        assert_eq!(evicted.finish(), BTreeSet::from([FULL]));
+        assert_eq!(evicted.finish().0, BTreeSet::from([FULL]));
         assert_eq!(logged(), 2);
         for i in [0, 2, 3] {
             assert_eq!(fs::read(dir.path().join(&names[i])).unwrap(), contents[i]);
@@ -742,7 +743,7 @@ mod tests {
         let left = writer(1);
         write_all(&left, &of_it[..1], 1);
         assert_eq!(left.open(), 1);
-        assert_eq!(left.finish(), BTreeSet::from([FULL]));
+        assert_eq!(left.finish().0, BTreeSet::from([FULL]));
         assert_eq!(logged(), 3);
     }
 

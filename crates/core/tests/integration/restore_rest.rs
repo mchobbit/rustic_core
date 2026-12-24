@@ -24,6 +24,7 @@ use bytesize::ByteSize;
 use tempfile::{TempDir, tempdir};
 use walkdir::WalkDir;
 
+use super::restore::test_log;
 use rustic_backend::{LocalBackend, OpenDALBackend, RestBackend};
 use rustic_core::{
     BackupOptions, CheckOptions, ConfigOptions, Credentials, Id, IndexedFull, KeyOptions,
@@ -488,24 +489,6 @@ fn restore_while_the_server_restarts() -> Result<()> {
     check(source.path(), &target.path().join("test"), &names, &lost)
 }
 
-/// The errors logged since a test asked for them, those of the others too.
-static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-struct Errors;
-
-impl log::Log for Errors {
-    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        let error = record.args().to_string();
-        ERRORS.lock().expect("no panic").push(error);
-    }
-
-    fn flush(&self) {}
-}
-
 /// Blobs read one by one, each of which may take half a minute to fail: what
 /// was read is in its file, and what wasn't is reported, before the pack's
 /// next one is asked for, though all of the restore's threads are busy with
@@ -513,8 +496,7 @@ impl log::Log for Errors {
 /// stopped before had read it for nothing.
 #[test]
 fn restore_writes_each_blob_as_it_is_read() -> Result<()> {
-    log::set_logger(&Errors).expect("no other test sets one");
-    log::set_max_level(log::LevelFilter::Error);
+    test_log::capture();
     let source = tempdir()?;
     let names = tree(source.path(), 500, 900)?;
     let repo = Repo::of(source.path(), Some(5_000))?;
@@ -540,8 +522,7 @@ fn restore_writes_each_blob_as_it_is_read() -> Result<()> {
                 return fs::read(to.join(name)).ok() == fs::read(from.join(name)).ok();
             }
             let error = format!("restore test/{name}: contents not restored: pack {pack} not read");
-            let errors = ERRORS.lock().expect("no panic");
-            errors.iter().any(|line| line.starts_with(&error))
+            !test_log::lines(&error).is_empty()
         }
     };
     // The files of each pack whose blobs were asked for alone, and those among

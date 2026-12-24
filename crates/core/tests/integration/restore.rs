@@ -23,7 +23,7 @@ use super::{RepoOpen, TestSource, set_up_repo, tar_gz_testdata};
 /// BackOtter: what the tests log, as in the unit tests.
 #[cfg(not(windows))]
 #[path = "../../src/commands/restore/test_log.rs"]
-mod test_log;
+pub(super) mod test_log;
 
 #[rstest]
 #[cfg(not(windows))]
