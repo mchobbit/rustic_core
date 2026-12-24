@@ -673,6 +673,10 @@ pub(super) struct Prepare<'a> {
     /// The files whose contents weren't backed up, with whether the walk
     /// saw them there ([`Self::waits`]). `None` once it is their turn.
     pub(super) unread: Option<Vec<(PathBuf, Node, bool)>>,
+    /// Those that can't be written by their path, but by another
+    /// ([`Volumes::is_read_only`](super::places::Volumes::is_read_only)).
+    /// `None` once it is their turn, after those.
+    pub(super) read_only: Option<Vec<(PathBuf, Node, bool)>>,
     /// Those that, under `--exact`, another file is mounted on. `None` once
     /// it is their turn, the last.
     pub(super) mounted: Option<Vec<(PathBuf, Node, bool)>>,
@@ -745,6 +749,7 @@ impl<'a> Prepare<'a> {
             left_alone: BTreeSet::new(),
             places: Places::new(dest_path, filled || dest.clones(), opts, dry_run),
             unread: Some(Vec::new()),
+            read_only: Some(Vec::new()),
             mounted: opts.exact.then(Vec::new),
             outside: BTreeSet::new(),
             errors: 0,
@@ -1006,14 +1011,18 @@ impl<'a> Prepare<'a> {
     /// `target` in the destination, which the walk saw there or not
     /// (`seen`), has its turn once the walk has seen every name: one whose
     /// contents weren't backed up never takes a place from a name that has
-    /// some, and is linked to one that is its own.
+    /// some, and is linked to one that is its own. Nor does one that can't be
+    /// written by its path take it from one that leads there by another.
     pub(super) fn waits(&mut self, path: &Path, node: &Node, seen: bool) -> bool {
         self.places.contents.add(node);
         let unread = self.unread.as_mut();
-        let Some(unread) = unread.filter(|_| osattrs::unread_size(node).is_some()) else {
+        let unread = unread.filter(|_| osattrs::unread_size(node).is_some());
+        let read_only = self.read_only.as_mut();
+        let read_only = read_only.filter(|_| self.places.volumes.is_read_only(path));
+        let Some(waiting) = unread.or(read_only) else {
             return false;
         };
-        unread.push((path.to_path_buf(), node.clone(), seen));
+        waiting.push((path.to_path_buf(), node.clone(), seen));
         true
     }
 
@@ -1046,6 +1055,10 @@ impl<'a> Prepare<'a> {
             && let Some(mounted) = &mut self.mounted
         {
             mounted.push((path.to_path_buf(), node.clone(), seen));
+            return None;
+        }
+        // What is mounted alone, at this name, is known by now.
+        if self.waits(path, node, seen) {
             return None;
         }
         let Some(other) = place.others() else {

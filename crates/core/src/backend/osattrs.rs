@@ -80,6 +80,7 @@ mod illumos_xattrmeta;
 mod inode;
 #[cfg(test)]
 pub(crate) mod malformed;
+mod mounts;
 #[cfg(unix)]
 mod sparse;
 mod xattr;
@@ -88,6 +89,7 @@ mod xattr;
 // names they had here.
 pub(crate) use errors::*;
 pub(crate) use inode::{Inode, may_clone};
+pub(crate) use mounts::Mounts;
 pub(crate) use xattr::*;
 
 #[cfg(target_os = "dragonfly")]

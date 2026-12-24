@@ -903,6 +903,92 @@ fn test_restore_exact_over_a_file_from_outside(set_up_repo: Result<RepoOpen>) ->
     Ok(())
 }
 
+/// BackOtter (QA 32): where the destination has a directory (b), or a file
+/// (d/log), by two paths, and the first is mounted read-only (a, c/log, the
+/// latter from a name that is gone since), what is there is restored by the
+/// other: it stayed as it was, with an error by the first path alone, and
+/// with `--exact` a file with a name outside got the snapshot's times.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_by_the_path_that_can_be_written(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let name = "test_restore_by_the_path_that_can_be_written";
+    let make = |dir: &Path| -> Result<()> {
+        for name in ["a", "b", "c", "d"] {
+            fs::create_dir_all(dir.join("dest/test").join(name))?;
+        }
+        Ok(fs::write(dir.join("dest/test/c/log"), "")?)
+    };
+    let script = format!(
+        "cd \"${CHILD_TEST_DIR}/dest/test\" && echo > d/old && ln -f d/old d/log &&
+         mount --bind b a && mount -o remount,bind,ro a &&
+         mount --bind d/old c/log && mount -o remount,bind,ro c/log &&
+         rm d/old && exec \"$@\""
+    );
+    let Some(dir) = in_a_child(name, make, &script)? else {
+        return Ok(());
+    };
+    let dest = dir.join("dest");
+    let t = dest.join("test");
+    let names = ["b/one", "b/x", "d/log"].map(|name| t.join(name));
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    for path in &names {
+        fs::write(path, "backed up")?;
+        File::open(path)?.set_modified(then)?;
+    }
+    fs::hard_link(&names[1], t.join("b/y"))?;
+    let repo = backed_up(set_up_repo?, &t)?;
+    let nodes = latest_nodes(&repo)?;
+    let opts = RestoreOptions::default();
+    let modes = [
+        opts,
+        opts.delete(true),
+        opts.verify_existing(true),
+        opts.exact(true),
+    ];
+    for (there, opts) in ["changed", "linked", "missing", "right"]
+        .into_iter()
+        .flat_map(|there| modes.map(|opts| (there, opts)))
+    {
+        let what = format!("{there}: {opts:?}");
+        let outside = [dir.join("one"), dir.join("x")];
+        for path in names.iter().filter(|_| there != "right") {
+            fs::write(path, "written to since")?;
+        }
+        let written = fs::metadata(&names[0])?.modified()?;
+        for (from, to) in names.iter().zip(&outside) {
+            match there {
+                "linked" => fs::hard_link(from, to)?,
+                "missing" => fs::remove_file(from)?,
+                _ => {}
+            }
+        }
+        if there == "missing" {
+            fs::remove_file(t.join("b/y"))?;
+        }
+        let (_, lost) = restore_or_fail(&repo, &dest, opts, false, &nodes)?;
+        assert_eq!(lost, 0, "{what}");
+        for name in [
+            "b/one", "b/x", "b/y", "d/log", "a/one", "a/x", "a/y", "c/log",
+        ] {
+            let path = t.join(name);
+            assert_eq!(fs::read_to_string(&path)?, "backed up", "{name}: {what}");
+            assert_eq!(fs::metadata(&path)?.modified()?, then, "{name}: {what}");
+        }
+        let inode = |name: &str| Some(fs::metadata(t.join(name)).ok()?.ino());
+        assert_eq!(inode("b/x"), inode("b/y"), "{what}");
+        if there == "linked" {
+            for path in &outside {
+                if opts.exact {
+                    assert_eq!(fs::read_to_string(path)?, "written to since", "{what}");
+                    assert!(fs::metadata(path)?.modified()? >= written, "{what}");
+                }
+                fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// BackOtter (QA 32): a name that can't be linked to the first, as it is on
 /// another mount in the destination (or another file system, or subvolume),
 /// has the contents in a file of its own, and is an error; it wasn't there
@@ -1627,8 +1713,9 @@ fn test_restore_does_what_the_dry_run_says(set_up_repo: Result<RepoOpen>) -> Res
 }
 
 /// BackOtter (QA 32): a file whose contents can't be written by one path
-/// (m, mounted read-only) gets no times by the other either: with its size
-/// they would say that it is right, and the next restore would leave it.
+/// (m, mounted read-only since the plan was made) gets no times by the other
+/// either: with its size they would say that it is right, and the next
+/// restore would leave it.
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_failed_contents_by_another_path(set_up_repo: Result<RepoOpen>) -> Result<()> {
@@ -1651,9 +1738,14 @@ fn test_restore_failed_contents_by_another_path(set_up_repo: Result<RepoOpen>) -
     let repo = backed_up(set_up_repo?, s)?;
     fs::write(t.join("n/f"), "wrong")?;
 
+    let opts = RestoreOptions::default();
+    let nodes = latest_nodes(&repo)?.into_iter().map(Ok);
+    let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
+    let plan = repo.prepare_restore(&opts, nodes.clone(), &dest, false)?;
     assert!(remount("remount,bind,ro"));
-    let err = restore_to(&repo, &dir, RestoreOptions::default()).expect_err("read-only");
-    assert!(err.to_string().contains("could not be restored"), "{err}");
+    let err = repo.restore(plan, &opts, nodes, &dest);
+    let err = err.expect_err("read-only").to_string();
+    assert!(err.contains("could not be restored"), "{err}");
     assert_eq!(fs::read_to_string(t.join("n/f"))?, "wrong");
     assert!(remount("remount,bind,rw"));
     restore_to(&repo, &dir, RestoreOptions::default())?;

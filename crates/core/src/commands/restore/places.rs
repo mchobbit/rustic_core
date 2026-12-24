@@ -27,7 +27,7 @@ use walkdir::WalkDir;
 use super::RestoreOptions;
 use crate::backend::{
     node::{Node, generic_attributes::UNIX_BIRTHTIME},
-    osattrs::{self, Inode, may_clone},
+    osattrs::{self, Inode, Mounts, may_clone},
 };
 
 fn hash_of(value: &impl Hash) -> u64 {
@@ -141,6 +141,13 @@ pub(super) struct Volumes {
     begin: BTreeMap<PathBuf, u64>,
     /// The volume by [`Inode::on`]: what file system it is takes a call.
     on: BTreeMap<(u64, u64, u64), u64>,
+    /// Those that are mounted read-only, while the destination has what is
+    /// there by another path too, which can be written by
+    /// ([`Mounts::written_elsewhere`]); of single files all, as they may be
+    /// there by a name that they weren't mounted from.
+    read_only: BTreeSet<u64>,
+    /// What is mounted where, once that was asked for.
+    mounts: Option<Mounts>,
 }
 
 impl Volumes {
@@ -161,13 +168,37 @@ impl Volumes {
     }
 
     /// `path`, and what is below it, is where the directory at `target` is,
-    /// or the one that a symlink there leads to.
-    fn begin_at(&mut self, path: &Path, target: &Path) {
+    /// or the one that a symlink there leads to, in the destination `dest`.
+    fn begin_at(&mut self, path: &Path, target: &Path, dest: &Path) {
         if let Some(there) = Inode::behind(target) {
-            let on = self.on.entry(there.on());
-            let volume = *on.or_insert_with(|| there.volume(target));
+            let known = self.on.get(&there.on()).copied();
+            let volume = known.unwrap_or_else(|| there.volume(target));
+            if known.is_none() {
+                _ = self.on.insert(there.on(), volume);
+                let mounts = self.mounts.get_or_insert_with(Mounts::read);
+                if mounts.written_elsewhere(&there, dest) {
+                    _ = self.read_only.insert(volume);
+                }
+            }
             self.begin(path, volume);
         }
+    }
+
+    /// `path` is a file mounted there, alone: `there`. No link leads to it or
+    /// from it.
+    fn begin_alone(&mut self, path: &Path, there: &Inode) {
+        let volume = hash_of(&path);
+        self.begin(path, volume);
+        let mounts = self.mounts.get_or_insert_with(Mounts::read);
+        if mounts.is_read_only(there) {
+            _ = self.read_only.insert(volume);
+        }
+    }
+
+    /// Whether what the name `path` of the snapshot leads to can't be written
+    /// by it, but may be by another path.
+    pub(super) fn is_read_only(&self, path: &Path) -> bool {
+        !self.read_only.is_empty() && self.read_only.contains(&self.of(path))
     }
 }
 
@@ -329,7 +360,7 @@ impl Places {
             ..Self::default()
         };
         if places.on {
-            places.volumes.begin_at(Path::new(""), dest);
+            places.volumes.begin_at(Path::new(""), dest, dest);
             places.last = (dest.to_path_buf(), places.dir_at(dest));
         }
         places
@@ -344,7 +375,7 @@ impl Places {
         }
         let (key, is_there) = self.dir_at(target);
         if is_there {
-            self.volumes.begin_at(path, target);
+            self.volumes.begin_at(path, target, &self.dest);
         }
         let inode = node.meta.inode;
         _ = (self.dirs.entry(key))
@@ -388,10 +419,9 @@ impl Places {
             return place;
         }
         let there = self.enter(target).filter(|there| !there.is_dir);
-        place.mounted = there.filter(|there| there.mounted).map(|there| there.key());
-        if place.mounted.is_some() {
-            // No link leads to it or from it.
-            self.volumes.begin(path, hash_of(&path));
+        if let Some(there) = there.filter(|there| there.mounted) {
+            place.mounted = Some(there.key());
+            self.volumes.begin_alone(path, &there);
         } else {
             place.entry = self.find_entry(target, there, seen);
         }
@@ -429,13 +459,14 @@ impl Places {
     ) -> BTreeSet<u64> {
         // How many names of each aren't known, by its entry.
         let mut left = BTreeMap::new();
+        let mut mounts = None;
         for there in mounted.iter().filter_map(|target| self.there(target, None)) {
             let key = there.key();
             let names = match self.names.as_ref().and_then(|names| names.get(&key)) {
                 Some((names, known)) => names.saturating_sub(*known),
                 None if there.links > 1 => there.links,
                 None if self.held.contains_key(&key) => 0,
-                None if there.mounted_from_a_name_gone() => there.links,
+                None if (mounts.get_or_insert_with(Mounts::read)).lost_name(&there) => there.links,
                 None => 0,
             };
             if names > 0 {

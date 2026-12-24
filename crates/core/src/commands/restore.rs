@@ -795,10 +795,13 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     }
 
     // BackOtter: what waits until the walk has seen every name: the files
-    // whose contents weren't backed up, --exact's hard-linked files and
-    // those mounted on another, the later names in the way of their links,
-    // and what --delete removes.
+    // whose contents weren't backed up, those that another path can be
+    // written by, --exact's hard-linked files and those mounted on another,
+    // the later names in the way of their links, and what --delete removes.
     for (path, node, seen) in prep.unread.take().into_iter().flatten() {
+        process_node(&mut restore_infos, &mut prep, &path, &node, seen)?;
+    }
+    for (path, node, seen) in prep.read_only.take().into_iter().flatten() {
         process_node(&mut restore_infos, &mut prep, &path, &node, seen)?;
     }
     prep.break_links(&mut restore_infos, repo, &extra)?;

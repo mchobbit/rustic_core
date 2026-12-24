@@ -1446,26 +1446,28 @@ that either program restores what the other backed up.
   takes names for one that differ by case, or a hard link that an earlier
   restore made by the numbers alone. No file there gets contents of two (QA
   32); stock rustic wrote both into it, a mix, without an error. A place
-  goes to the first name that leads to it, with its contents whole (under
-  `--exact`, one that something is mounted on comes after the others). One
-  that is only linked there is removed, and restored as a file of its own.
-  Any other with other contents is left out: an error, and the restore fails
-  for it once the rest is there (exit 1, without `--strict-exit` too), as
-  for contents that can't be written. It is a warning alone where the
-  snapshot says that they were one place at backup too (the directory, or
-  the mounted file, had one inode number by both paths), and that it changed
-  after the backup began (`RestoreOptions::for_snapshot`): a log written to
-  between the reads by each path. So it is where they were one file of one
-  size and time, its blobs cut otherwise for one path: nothing is lost.
-  The plan knows what is where by device and inode, and where the system
-  says which subvolume a file is in (btrfs, bcachefs, an overlay with a
-  layer on either), by that and its birth time (`osattrs::Inode`,
-  `restore/places.rs`), and the writer asks again for each file it opens
-  (`FilesWriter::claim`), so also where the names differ by case and nothing
-  was there: then the one whose blob is written first has the place.
-  `--delete` and `--exact` leave what the snapshot has by another path;
-  where that is below a directory that the snapshot hasn't got, this one
-  can't go, an error.
+  goes to the first name that leads to it, with its contents whole. Those
+  that can't be written by their path, as that is mounted read-only (`/usr`
+  once more in a chroot), come after the others, where the destination has
+  the place by another path that can (Linux, `osattrs/mounts.rs`), and so
+  do, under `--exact`, those that something is mounted on. One that is only
+  linked there is removed, and restored as a file of its own. Any other with
+  other contents is left out: an error, and the restore fails for it once
+  the rest is there (exit 1, without `--strict-exit` too), as for contents
+  that can't be written. It is a warning alone where the snapshot says that
+  they were one place at backup too (the directory, or the mounted file, had
+  one inode number by both paths), and that it changed after the backup
+  began (`RestoreOptions::for_snapshot`): a log written to between the reads
+  by each path. So it is where they were one file of one size and time, its
+  blobs cut otherwise for one path: nothing is lost. The plan knows what is
+  where by device and inode, and where the system says which subvolume a
+  file is in (btrfs, bcachefs, an overlay with a layer on either), by that
+  and its birth time (`osattrs::Inode`, `restore/places.rs`), and the writer
+  asks again for each file it opens (`FilesWriter::claim`), so also where
+  the names differ by case and nothing was there: then the one whose blob is
+  written first has the place. `--delete` and `--exact` leave what the
+  snapshot has by another path; where that is below a directory that the
+  snapshot hasn't got, this one can't go, an error.
 - A hard link that can't be made, as the name is on another file system,
   subvolume or mount in the destination than the first, or as the system
   refuses it (into a directory with another project ID or encryption policy,
@@ -1493,7 +1495,7 @@ that either program restores what the other backed up.
 - Limits of all this: FreeBSD's nullfs mounts aren't seen (their files have
   a device number of their own), so written to as before, nor, but on Linux,
   that a single file is mounted: under `--exact` its hard links can't be
-  broken then, an error.
+  broken then, an error; nor that a path is mounted read-only.
   Files that share their numbers without being one are taken for one place:
   a bcachefs snapshot's and its origin's before Linux 6.10 (no
   `stx_subvol`), and those of two file systems behind one virtiofs, 9p or

@@ -36,7 +36,7 @@ pub(crate) struct Inode {
     pub(crate) mounted: bool,
     /// The mount that the path leads to it by, where the system says (Linux
     /// 5.8), else 0.
-    mount: u64,
+    pub(super) mount: u64,
 }
 
 impl Inode {
@@ -117,22 +117,6 @@ impl Inode {
     /// What a directory on its file system and in its subvolume says of it.
     pub(crate) const fn entry(&self) -> (u64, u64, u64) {
         (self.numbers.0, self.subvolume, self.numbers.1)
-    }
-
-    /// Whether the name that a file is mounted from has gone, or has another
-    /// file since: any that it has is another. Where `/proc` says.
-    pub(crate) fn mounted_from_a_name_gone(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-            let id = format!("{} ", self.mount);
-            let mut mounts = mounts.split(|byte| *byte == b'\n');
-            let mount = mounts.find(|mount| mount.starts_with(id.as_bytes()));
-            let from = mount.and_then(|mount| mount.split(|byte| *byte == b' ').nth(3));
-            from.is_some_and(|from| from.ends_with(b"//deleted"))
-        }
-        #[cfg(not(target_os = "linux"))]
-        false
     }
 
     /// From its metadata: before Linux 4.11, where a container refuses
