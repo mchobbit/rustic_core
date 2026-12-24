@@ -696,8 +696,8 @@ mod tests {
             (name, places.listed.len())
         };
         let is = |name: &str| Some(OsString::from(name));
-        for name in ["log", "LOG", "1"] {
-            assert_eq!(name_there(&path(name), "log"), (is(name), 0));
+        for (name, there) in [("log", "log"), ("LOG", "LOG"), ("1", "log")] {
+            assert_eq!(name_there(&path(name), there), (is(name), 0));
         }
         for name in ["data", "DATA", "log"] {
             assert_eq!(name_there(&path(name), "data"), (is(name), 1));
@@ -777,16 +777,15 @@ mod tests {
         let place = places.of(Path::new("g"), &first, &dir.path().join("g"), true, true);
         assert_eq!(place.there, There::Nobody);
         places.hold(&dir.path().join("g"), place);
-        for (mode, is_linked) in [(0o700, true), (0o300, false)] {
+        for (mode, is_linked) in [(0o300, false), (0o700, true)] {
             fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
             if !is_linked && fs::read_dir(&sub).is_ok() {
-                return; // As root.
+                continue; // As root.
             }
             let place = places.of(Path::new("d/f"), &second, &target, false, true);
             assert_eq!(matches!(place.there, There::Linked(_)), is_linked);
             assert_eq!(place.others().is_none(), is_linked);
         }
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// QA 32: a destination given by a symlink is where that leads to: its
