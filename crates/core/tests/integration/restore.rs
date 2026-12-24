@@ -2531,6 +2531,61 @@ fn test_restore_link_at_the_place_of_an_unread_file(set_up_repo: Result<RepoOpen
     Ok(())
 }
 
+/// BackOtter (QA 32): under `--exact`, what is at `d/x`, linked to `a`, can't
+/// go, as something is mounted on it by another path (`z`, which is `d`, as
+/// `b` is). So `b/x`, a file of its own, is left as it is, an error. And so
+/// is `d/x`: it is to be a name of `a`, which got a file of its own, and what
+/// is there has the old contents. Nothing was said of that.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_exact_a_link_left_to_a_name_left_alone(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let name = "test_restore_exact_a_link_left_to_a_name_left_alone";
+    let make = |dir: &Path| -> Result<()> {
+        let t = dir.join("test");
+        for name in ["b", "d", "z"] {
+            fs::create_dir_all(t.join(name))?;
+        }
+        fs::write(t.join("a"), "old")?;
+        Ok(fs::hard_link(t.join("a"), t.join("d/x"))?)
+    };
+    let mounts = [
+        ("test/d", "test/b"),
+        ("test/d", "test/z"),
+        ("test/z/x", "test/z/x"),
+    ];
+    let Some(dir) = in_bind_mounts(name, make, &mounts)? else {
+        return Ok(());
+    };
+    let (source, t) = (tempdir()?, dir.join("test"));
+    let s = source.path();
+    for name in ["b", "d", "z"] {
+        fs::create_dir(s.join(name))?;
+    }
+    fs::write(s.join("a"), "new")?;
+    fs::write(s.join("b/x"), "another")?;
+    fs::hard_link(s.join("a"), s.join("d/x"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+
+    test_log::capture();
+    restore_to(&repo, &dir, RestoreOptions::default().exact(true))?;
+
+    assert_eq!(fs::read_to_string(t.join("a"))?, "new");
+    assert_eq!(fs::read_to_string(t.join("d/x"))?, "old");
+    for (name, want) in [
+        ("b/x", "left as it is, its hard link not broken: "),
+        ("d/x", "hard link not made by another path to it"),
+    ] {
+        let said = test_log::lines(&format!("restore test/{name}: "));
+        assert!(
+            said.len() == 1 && said[0].1.contains(want),
+            "{name}: {said:?}"
+        );
+    }
+    Ok(())
+}
+
 /// BackOtter (QA 32+62): a file that couldn't be restored doesn't take the
 /// place of one that was. `a` and `b` have the same contents, `b` can't be
 /// written, and `d/x`, linked to `a`, and `e/x`, a name of `b`, lead to one

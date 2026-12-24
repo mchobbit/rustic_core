@@ -365,6 +365,9 @@ pub(super) struct Places {
     /// has, but names of it lead to: they stay as they are, as such a name
     /// couldn't be given a file of its own (`--exact`).
     pub(super) left: BTreeSet<u64>,
+    /// Those of `held` at an entry that stays as it is: in `left` once their
+    /// file has given them up ([`Self::release`]).
+    left_held: BTreeSet<u64>,
     /// The file that has each entry, by its key, where its inode doesn't
     /// tell: it isn't there yet, has other names, or is on an overlay. And
     /// whether it is a later name of that.
@@ -631,7 +634,11 @@ impl Places {
                     .extend(now.filter(|now| !self.held.contains_key(now)));
                 place.source
             }
-            There::Linked(other) | There::Mounted(other) | There::Same(other) => other,
+            There::Linked(other) => {
+                self.left_held.extend(place.now.map(|now| now.key()));
+                other
+            }
+            There::Mounted(other) | There::Same(other) => other,
         };
         self.hold_entry(Place { source, ..place }, true);
     }
@@ -641,6 +648,9 @@ impl Places {
     pub(super) fn release(&mut self, was: Option<u64>) {
         if let Some(was) = was {
             _ = self.held.remove(&was);
+            if self.left_held.remove(&was) {
+                _ = self.left.insert(was);
+            }
         }
     }
 

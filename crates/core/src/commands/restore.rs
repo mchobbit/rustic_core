@@ -1208,7 +1208,7 @@ fn restore_metadata(
         return Err(err);
     }
     // BackOtter (QA 32): a name whose link was left to another path to its
-    // place, but not made by that.
+    // place, but not made by that, or not possible as that was left as it is.
     for (path, first) in elsewhere {
         if is_linked(&path, first) {
             continue;
@@ -1216,7 +1216,8 @@ fn restore_metadata(
         let there = inode_of(&path).map(|there| there.key());
         if is_lost(&path) {
             lost_elsewhere(&path, &mut tally);
-        } else if there.is_none_or(|there| not_linked.contains(&there))
+        } else if there
+            .is_none_or(|there| not_linked.contains(&there) || written.left.contains(&there))
             || written.volumes.is_read_only(&path)
         {
             error!(
