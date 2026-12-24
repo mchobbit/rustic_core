@@ -500,6 +500,15 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     )?;
     p.finish();
 
+    // BackOtter (QA 32): a hard link may be lost there. Once for them all: a
+    // bcachefs snapshot can have thousands.
+    if let Some((count, first)) = numbers_of_another(&file_infos.hardlink_candidates) {
+        warn!(
+            "restored as files of their own, not hard links, as another name with their inode number has other contents: {count} (the first: {})",
+            first.display()
+        );
+    }
+
     // BackOtter: files whose contents couldn't be written fail the restore,
     // as in BackOtter's restic (exit 1), once everything else is restored;
     // so do those that the plan left out (QA 32).
@@ -1364,6 +1373,25 @@ const fn missing_mode_is_zero(origin: SnapshotOrigin, node: &Node) -> bool {
         && node.meta.mode.is_none()
         && node.meta.inode != 0
         && origin.omits_zero_mode()
+}
+
+/// BackOtter (QA 32): of the hard-linked files of a snapshot, by what they
+/// have in common and their first names (`firsts`), how many have the device
+/// and inode number of another whose name comes before, and other contents;
+/// and the first of them. A file with names on several volumes of the
+/// destination is one.
+fn numbers_of_another(firsts: &BTreeMap<HardlinkKey, PathBuf>) -> Option<(usize, &Path)> {
+    let mut others = Vec::new();
+    for (_, names) in &(firsts.iter()).chunk_by(|(key, _)| (key.device_id, key.inode)) {
+        let mut files = BTreeMap::new();
+        for (key, name) in names {
+            let first = files.entry(key.contents).or_insert(name);
+            *first = name.min(first);
+        }
+        others.extend(files.into_values().sorted().skip(1));
+    }
+    let first = others.iter().min()?;
+    Some((others.len(), first))
 }
 
 fn hardlink_key(node: &Node, contents: &Contents, volume: u64) -> Option<HardlinkKey> {
@@ -2358,6 +2386,32 @@ mod tests {
         ));
         assert_eq!(stat().mtime(), 1_600_000_000);
         assert_eq!(tally.errors, 0);
+    }
+
+    /// QA 32: how many files came back as files of their own though they had
+    /// the numbers of another, and the first, by their paths.
+    #[test]
+    fn files_with_the_numbers_of_another() {
+        let check = |files: &[(u64, u64, u64, &str)]| {
+            let files = files.iter().map(|&(inode, contents, volume, name)| {
+                let key = HardlinkKey {
+                    device_id: 1,
+                    inode,
+                    contents,
+                    volume,
+                };
+                (key, PathBuf::from(name))
+            });
+            let files = files.collect();
+            numbers_of_another(&files).map(|(count, first)| (count, first.to_path_buf()))
+        };
+        assert_eq!(check(&[]), None);
+        assert_eq!(check(&[(5, 1, 0, "b"), (6, 2, 0, "a")]), None);
+        assert_eq!(check(&[(5, 1, 0, "b"), (5, 1, 7, "a")]), None);
+        let one = [(5, 1, 0, "d/b"), (5, 2, 0, "d/c"), (5, 2, 7, "d/a")];
+        assert_eq!(check(&one), Some((1, "d/b".into())));
+        let more = [(5, 3, 0, "d"), (6, 1, 0, "x"), (6, 2, 0, "c")];
+        assert_eq!(check(&[&one[..], &more].concat()), Some((3, "d/a".into())));
     }
 
     /// ForkAudit1 G6-02: a step of the metadata that fails (here each of

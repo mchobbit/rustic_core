@@ -20,6 +20,11 @@ use rustic_core::{
 
 use super::{RepoOpen, TestSource, set_up_repo, tar_gz_testdata};
 
+/// BackOtter: what the tests log, as in the unit tests.
+#[cfg(not(windows))]
+#[path = "../../src/commands/restore/test_log.rs"]
+mod test_log;
+
 #[rstest]
 #[cfg(not(windows))]
 fn test_restore_preserves_hardlinks(
@@ -451,6 +456,56 @@ fn test_restore_unread_name_linked_to_a_read_one(set_up_repo: Result<RepoOpen>) 
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): where files have the inode number of another, but
+/// other contents, each is restored as a file of its own, and the restore
+/// says so once, at its end: how many, and the first. That is no error, and
+/// `--dry-run` doesn't say it.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_says_once_what_is_no_link(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    test_log::capture();
+    let source = tempdir()?;
+    let files = [
+        ("a", "first"),
+        ("b", "other"),
+        ("c", "first"),
+        ("d", "more"),
+    ];
+    let files = files.map(|(name, data)| (format!("said-once-{name}"), data));
+    for (name, data) in &files {
+        fs::write(source.path().join(name), data)?;
+    }
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let mut nodes = latest_nodes(&repo)?;
+    for (_, node) in nodes.iter_mut().filter(|(_, node)| node.is_file()) {
+        (node.meta.links, node.meta.device_id, node.meta.inode) = (4, 1, 42);
+    }
+
+    let target = tempdir()?;
+    let opts = RestoreOptions::default();
+    _ = restore_nodes(&repo, target.path(), opts, true, &nodes)?;
+    assert_eq!(test_log::lines("said-once"), []);
+    for times in 1..=2 {
+        let restored = restore_nodes(&repo, target.path(), opts, false, &nodes)?;
+        assert_eq!(restored[3], 0);
+        let said = test_log::lines("said-once");
+        assert_eq!(said.len(), times, "{said:?}");
+        let (level, text) = &said[times - 1];
+        assert_eq!(*level, log::Level::Warn);
+        assert!(
+            text.ends_with(": 2 (the first: test/said-once-b)"),
+            "{text}"
+        );
+        for (name, data) in &files {
+            let path = target.path().join("test").join(name);
+            assert_eq!(fs::read_to_string(&path)?, *data, "{name}");
+            let links = if *data == "first" { 2 } else { 1 };
+            assert_eq!(fs::metadata(path)?.nlink(), links, "{name}");
         }
     }
     Ok(())

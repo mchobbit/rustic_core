@@ -1438,7 +1438,9 @@ that either program restores what the other backed up.
   owner, mode and times it was read with. Two files with the same numbers
   and contents still come back as one, so that a bcachefs snapshot's file
   that its origin's still equals is a link to it, and either can have the
-  other's owner, mode and times.
+  other's owner, mode and times. The restore says once at its end, in a
+  warning, how many files were restored as files of their own because their
+  contents differ, and the first: a hard link may be lost there.
 - Two names of a snapshot can lead to one place in the destination: through
   a directory or file mounted there twice (a bind mount), a directory that
   takes names for one that differ by case, or a hard link that an earlier
