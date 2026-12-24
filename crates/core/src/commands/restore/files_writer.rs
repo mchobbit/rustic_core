@@ -39,7 +39,7 @@ use std::{
 
 use log::{debug, error};
 
-use super::places::Held;
+use super::places::{Held, Volumes};
 use crate::backend::{
     local_destination::{LocalDestination, LocalDestinationResult, close_file},
     osattrs::{self, Inode},
@@ -96,6 +96,8 @@ pub(super) struct FilesWriter<'a> {
     /// Which contents each inode of the destination has or gets, as the plan
     /// found them.
     held: Held,
+    /// What it is told by ([`Volumes::file_key`]).
+    volumes: &'a Volumes,
     /// Which each one opened since gets ([`Self::claim`]).
     opened: Mutex<Held>,
     /// Those of `failed` whose place is another file's ([`Self::claim`]).
@@ -137,7 +139,9 @@ impl<'a> FilesWriter<'a> {
     /// The files `filenames` of `dest`, with what else to know of each
     /// (`files`), their `sizes`, and the `writes` each gets: as many as the
     /// restore's blobs to write to it, each one call of [`Self::write`].
-    /// `held` is which contents each inode there has or gets already.
+    /// `held` is which contents each inode there has or gets already, by
+    /// what tells it on `volumes`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         dest: &'a LocalDestination,
         filenames: &'a [PathBuf],
@@ -145,6 +149,7 @@ impl<'a> FilesWriter<'a> {
         sizes: &[u64],
         writes: Vec<usize>,
         held: Held,
+        volumes: &'a Volumes,
         max_idle: usize,
     ) -> Self {
         let mut buckets: Vec<_> = std::iter::repeat_with(Bucket::default)
@@ -166,6 +171,7 @@ impl<'a> FilesWriter<'a> {
             close_file,
             failed: Mutex::new(BTreeSet::new()),
             held,
+            volumes,
             opened: Mutex::new(Held::new()),
             left_out: Mutex::new(BTreeSet::new()),
             sized: AtomicUsize::new(0),
@@ -206,10 +212,11 @@ impl<'a> FilesWriter<'a> {
         let Some(inode) = Inode::of(file) else {
             return true;
         };
+        let key = self.volumes.file_key(&self.filenames[file_idx], &inode);
         let contents = self.files[file_idx].contents;
-        let planned = self.held.get(&inode.key()).filter(|_| !new);
+        let planned = self.held.get(&key).filter(|_| !new);
         let first = *planned.unwrap_or(&contents);
-        if *lock(&self.opened).entry(inode.key()).or_insert(first) == contents {
+        if *lock(&self.opened).entry(key).or_insert(first) == contents {
             return true;
         }
         self.fail(
@@ -430,9 +437,10 @@ impl<'a> FilesWriter<'a> {
         held.extend(unlocked(self.opened));
         let (failed, mut left_out) = (unlocked(self.failed), unlocked(self.left_out));
         left_out.extend(failed.iter().copied().filter(|&file_idx| {
-            let there = self.dest.path(&self.filenames[file_idx]).ok();
+            let name = &self.filenames[file_idx];
+            let there = self.dest.path(name).ok();
             let there = there.and_then(|path| Inode::at(&path));
-            let there = there.and_then(|there| held.get(&there.key()));
+            let there = there.and_then(|there| held.get(&self.volumes.file_key(name, &there)));
             there.is_some_and(|there| *there != self.files[file_idx].contents)
         }));
         (failed, left_out, held)
@@ -574,6 +582,7 @@ mod tests {
             let names = names(FILES);
             let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
             let files = planned(&[false; FILES]);
+            let volumes = Volumes::default();
             let writer = FilesWriter::new(
                 &dest,
                 &names,
@@ -581,6 +590,7 @@ mod tests {
                 &sizes,
                 writes(FILES, &blobs),
                 Held::new(),
+                &volumes,
                 max_idle,
             );
             write_all(&writer, &blobs, threads);
@@ -613,6 +623,7 @@ mod tests {
         let names = names(FILES);
         let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
         let files = planned(&[false; FILES]);
+        let volumes = Volumes::default();
         let writer = FilesWriter::new(
             &dest,
             &names,
@@ -620,6 +631,7 @@ mod tests {
             &sizes,
             writes(FILES, &blobs),
             Held::new(),
+            &volumes,
             max_idle(8),
         );
         write_all(&writer, &blobs, 8);
@@ -645,6 +657,7 @@ mod tests {
         shuffle(&mut blobs, 3);
         let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
         let files = planned(&[false; FILES]);
+        let volumes = Volumes::default();
         let writer = FilesWriter::new(
             &dest,
             &names,
@@ -652,6 +665,7 @@ mod tests {
             &sizes,
             writes(FILES, &blobs),
             Held::new(),
+            &volumes,
             1,
         );
         write_all(&writer, &blobs, 4);
@@ -705,12 +719,15 @@ mod tests {
         let line = "restore d1/no-room-when-closed: contents not restored: \
                     closing the file failed: no storage space";
         let logged = || test_log::lines(line).len();
+        let volumes = Volumes::default();
         let writer = |max_idle| {
             let left = writes(names.len(), &blobs);
             let held = Held::new();
             FilesWriter {
                 close_file: close_full,
-                ..FilesWriter::new(&dest, &names, &files, &sizes, left, held, max_idle)
+                ..FilesWriter::new(
+                    &dest, &names, &files, &sizes, left, held, &volumes, max_idle,
+                )
             }
         };
 
@@ -812,6 +829,7 @@ mod tests {
             let lacks = lacks.unwrap();
             let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
             let max_idle = usize::try_from(round % 3).unwrap();
+            let volumes = Volumes::default();
             let writer = FilesWriter::new(
                 &dest,
                 &names,
@@ -819,6 +837,7 @@ mod tests {
                 &sizes,
                 writes(FILES, &all),
                 Held::new(),
+                &volumes,
                 max_idle,
             );
             let next = AtomicUsize::new(0);
@@ -890,7 +909,10 @@ mod tests {
             let there = Inode::at(&path(4)).unwrap().key();
             let held = Held::from([(there, others)]);
             let left = writes(5, &blobs);
-            let writer = FilesWriter::new(&dest, &names, &files, &sizes, left, held, max_idle);
+            let volumes = Volumes::default();
+            let writer = FilesWriter::new(
+                &dest, &names, &files, &sizes, left, held, &volumes, max_idle,
+            );
             write_all(&writer, &blobs, 4);
             assert_eq!(writer.open(), 0, "handles left open");
 
@@ -927,7 +949,17 @@ mod tests {
         let files = planned(&[false; 3]);
         let third = Inode::of(&opened[2].0).unwrap().key();
         let held = Held::from([(third, files[0].contents)]);
-        let writer = FilesWriter::new(&dest, &names, &files, &[1; 3], vec![1; 3], held, 1);
+        let volumes = Volumes::default();
+        let writer = FilesWriter::new(
+            &dest,
+            &names,
+            &files,
+            &[1; 3],
+            vec![1; 3],
+            held,
+            &volumes,
+            1,
+        );
         let claimed = [1, 0, 2].map(|i| writer.claim(i, &opened[i].0, opened[i].1));
         assert_eq!(claimed, [true, false, true]);
         assert_eq!(writer.finish().0, BTreeSet::from([0]));
@@ -961,6 +993,7 @@ mod tests {
         let names = names(FILES);
         let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
         let files = planned(&[false; FILES]);
+        let volumes = Volumes::default();
         let writer = FilesWriter::new(
             &dest,
             &names,
@@ -968,6 +1001,7 @@ mod tests {
             &sizes,
             writes(FILES, &blobs),
             Held::new(),
+            &volumes,
             MAX_IDLE,
         );
         assert_eq!(fds_under(&root), 0);
@@ -1026,6 +1060,7 @@ mod tests {
         let mut rest = blobs.split_off(blobs.iter().position(|b| b.0 == 1).unwrap());
         blobs.reverse();
         shuffle(&mut rest, 5);
+        let volumes = Volumes::default();
         let writer = FilesWriter::new(
             &dest,
             &names,
@@ -1033,6 +1068,7 @@ mod tests {
             &sizes,
             writes(contents.len(), &[blobs.clone(), rest.clone()].concat()),
             Held::new(),
+            &volumes,
             0,
         );
         write_all(&writer, &blobs, 1);

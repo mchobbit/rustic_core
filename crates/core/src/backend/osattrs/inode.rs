@@ -19,10 +19,11 @@ pub(crate) struct Inode {
     /// snapshot have the device and the numbers of its origin's. On an
     /// overlay, that of the layer which has it, if that is on one of them.
     subvolume: u64,
-    /// When it was made, by the clock, where the subvolume is known, else 0:
-    /// on an overlay, a file of a lower layer that was opened for writing
-    /// keeps its number in the upper one's subvolume, which can have a file
-    /// with that number.
+    /// When it was made, by the clock, where the system says, else 0, as for
+    /// a directory: on an overlay, a file of a lower layer that was opened
+    /// for writing keeps its number, but nothing else, in the upper one. A
+    /// file of another subvolume, or of the upper layer, can have that
+    /// number there, and even have been made in the same tick of the clock.
     born: (i64, u32),
     /// How many names it has.
     pub(crate) links: u64,
@@ -185,21 +186,32 @@ impl Inode {
         hasher.finish()
     }
 
-    /// Whether [`Self::key`] doesn't tell it, a directory at `path`, for
-    /// long: on an overlay whose layers' subvolumes show, the first change in
-    /// a directory of a lower one gives it another, as it is copied to the
-    /// upper one. Its numbers alone stay, but others there can have them too.
-    pub(crate) fn may_change(&self, path: &Path) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            const OVERLAYFS_SUPER_MAGIC: u32 = 0x794c_7630;
-            self.subvolume != 0 && fs_type(path) == Some(OVERLAYFS_SUPER_MAGIC)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            _ = path;
-            false
-        }
+    /// Whether `a` and `b` lead to one inode, a symlink's own; `None` if the
+    /// system doesn't say. On an overlay two files can have one
+    /// [`Self::key`]: there all that it says of them agrees.
+    pub(crate) fn is_one(a: &Path, b: &Path) -> Option<bool> {
+        Some(Self::at(a)?.key() == Self::at(b)?.key() && !is_unlike_on_an_overlay(a, b))
+    }
+}
+
+/// Whether `a` and `b` are on an overlay, and what `stat(2)` says of them is
+/// not the same, times and all.
+fn is_unlike_on_an_overlay(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        const OVERLAYFS_SUPER_MAGIC: u32 = 0x794c_7630;
+        let of = |path| {
+            let m = std::fs::symlink_metadata(walkdir::short_path(path)).ok()?;
+            let changed = [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()];
+            Some((m.mode(), m.nlink(), m.uid(), m.gid(), m.len(), changed))
+        };
+        fs_type(a) == Some(OVERLAYFS_SUPER_MAGIC) && of(a) != of(b)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        _ = (a, b);
+        false
     }
 }
 
@@ -269,16 +281,16 @@ fn statx(dir: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> std::io
     let device = (u64::from(there.stx_dev_major) << 32) | u64::from(there.stx_dev_minor);
     let said = |what, value| if there.stx_mask & what != 0 { value } else { 0 };
     let mount_root = u64::from(libc::STATX_ATTR_MOUNT_ROOT.unsigned_abs());
-    let subvolume = said(libc::STATX_SUBVOL, there.stx_subvol);
-    let born = there.stx_btime;
-    let born = (subvolume != 0).then_some((born.tv_sec, born.tv_nsec));
     let kind = libc::mode_t::from(there.stx_mode) & libc::S_IFMT;
+    let is_dir = kind == libc::S_IFDIR;
+    let has_born = !is_dir && there.stx_mask & libc::STATX_BTIME != 0;
+    let born = has_born.then_some((there.stx_btime.tv_sec, there.stx_btime.tv_nsec));
     Ok(Inode {
         numbers: (device, there.stx_ino),
-        subvolume,
+        subvolume: said(libc::STATX_SUBVOL, there.stx_subvol),
         born: born.unwrap_or_default(),
         links: there.stx_nlink.into(),
-        is_dir: kind == libc::S_IFDIR,
+        is_dir,
         is_file: kind == libc::S_IFREG,
         mounted: there.stx_attributes & mount_root != 0,
         mount: said(libc::STATX_MNT_ID, there.stx_mnt_id),
@@ -317,6 +329,14 @@ mod tests {
         assert!(at(dir.path()).is_dir);
         assert!(!at(&file).mounted);
         assert_eq!((Inode::at(&none), Inode::behind(&none)), (None, None));
+        for (path, one) in [
+            (&name, Some(true)),
+            (&other, Some(false)),
+            (&link, Some(false)),
+            (&none, None),
+        ] {
+            assert_eq!(Inode::is_one(&file, path), one, "{}", path.display());
+        }
 
         let mut copied_up = at(&file);
         copied_up.born.0 += 1;

@@ -1185,9 +1185,10 @@ impl<'a> Prepare<'a> {
     ) -> RusticResult<()> {
         if place.is_right() {
             // --exact gives what is only linked there a file of its own
-            // below.
+            // below. And on an overlay two files can have one key: so the
+            // contents are compared by this name too, and written if need be.
             let own = matches!(place.there, There::Mounted(_) | There::Same(_));
-            if own || !self.opts.exact {
+            if own || !(self.opts.exact || self.places.volumes.is_on_overlay(place.now)) {
                 // Where the link isn't made, the metadata pass has to know
                 // whether what is there is right already. A name on a
                 // read-only mount may come before the link, and nothing can

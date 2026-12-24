@@ -354,14 +354,11 @@ pub(super) fn same_type(target: &Path, node: &Node) -> bool {
 }
 
 /// Whether `a` and `b` are the same entry, by what tells an inode from
-/// another ([`Inode::key`]), not following a symlink (a directory too);
+/// another ([`Inode::is_one`]), not following a symlink (a directory too);
 /// `off_unix` where there is no such thing to compare. For [`same_file()`]
 /// and [`same_entry`].
 fn same_inode(a: &Path, b: &Path, off_unix: bool) -> bool {
-    match (Inode::at(a), Inode::at(b)) {
-        (Some(a), Some(b)) => a.key() == b.key(),
-        _ => cfg!(not(unix)) && off_unix,
-    }
+    Inode::is_one(a, b).unwrap_or(cfg!(not(unix)) && off_unix)
 }
 
 /// Whether `a` and `b` are the same file: two names of one hard-linked

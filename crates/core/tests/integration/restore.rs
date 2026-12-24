@@ -1427,7 +1427,7 @@ fn test_restore_over_links_in_a_lower_layer(set_up_repo: Result<RepoOpen>) -> Re
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_links_on_an_overlay_over_btrfs(set_up_repo: Result<RepoOpen>) -> Result<()> {
-    let Some([overlay, _btrfs]) = overlay_over_btrfs(|[lower, upper]| {
+    let Some([overlay, _btrfs]) = overlay_over_btrfs([true; 2], |[lower, upper]| {
         fs::create_dir_all(lower.join("test/d"))?;
         fs::create_dir_all(upper.join("test/e"))?;
         Ok(fs::write(lower.join("test/d/old"), "old")?)
@@ -1461,32 +1461,14 @@ fn test_restore_links_on_an_overlay_over_btrfs(set_up_repo: Result<RepoOpen>) ->
 }
 
 /// BackOtter (QA 32): on an overlay over btrfs a directory is said to be in
-/// another subvolume, and is a new one, once something in it changes. It
-/// stays the same for a restore, which comes to it by two paths (b is
-/// mounted from a): the second name with other contents is left out, an
-/// error. It was linked over the first, a/two, without one. As root.
+/// another subvolume, or in none, once something in it changes and it is in
+/// the upper layer. It stays the same for a restore, which comes to it by two
+/// paths (b is mounted from a): the second name with other contents is left
+/// out, an error. It was linked over the first, a/two, without one, and still
+/// was where one layer alone is on btrfs. As root.
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_by_two_paths_on_an_overlay_over_btrfs(set_up_repo: Result<RepoOpen>) -> Result<()> {
-    let Some([overlay, _btrfs]) = overlay_over_btrfs(|[lower, _]| {
-        let [a, b] = ["test/a", "test/b"].map(|dir| lower.join(dir));
-        fs::create_dir_all(&a)?;
-        fs::create_dir(b)?;
-        fs::write(a.join("one"), "old")?;
-        Ok(fs::hard_link(a.join("one"), a.join("two"))?)
-    })?
-    else {
-        return Ok(());
-    };
-    let t = overlay.mnt.join("test");
-    let bind = LoopFs {
-        _scratch: tempdir()?,
-        mnt: t.join("b"),
-    };
-    let mut mount = std::process::Command::new("mount");
-    let mount = mount.arg("--bind").arg(t.join("a")).arg(&bind.mnt);
-    assert!(ok(mount));
-
     let source = tempdir()?;
     let s = source.path();
     for (names, data) in [
@@ -1500,11 +1482,108 @@ fn test_restore_by_two_paths_on_an_overlay_over_btrfs(set_up_repo: Result<RepoOp
     }
     let repo = backed_up(set_up_repo?, s)?;
     let nodes = latest_nodes(&repo)?;
+
+    for on_btrfs in [[true, true], [true, false], [false, true]] {
+        let Some([overlay, _btrfs]) = overlay_over_btrfs(on_btrfs, |[lower, _]| {
+            let [a, b] = ["test/a", "test/b"].map(|dir| lower.join(dir));
+            fs::create_dir_all(&a)?;
+            fs::create_dir(b)?;
+            fs::write(a.join("one"), "old")?;
+            Ok(fs::hard_link(a.join("one"), a.join("two"))?)
+        })?
+        else {
+            return Ok(());
+        };
+        let t = overlay.mnt.join("test");
+        let bind = LoopFs {
+            _scratch: tempdir()?,
+            mnt: t.join("b"),
+        };
+        let mut mount = std::process::Command::new("mount");
+        let mount = mount.arg("--bind").arg(t.join("a")).arg(&bind.mnt);
+        assert!(ok(mount));
+
+        let opts = RestoreOptions::default();
+        let (_, lost) = restore_or_fail(&repo, &overlay.mnt, opts, false, &nodes)?;
+        let there = ["a/one", "a/two", "a/new"].map(|name| fs::read_to_string(t.join(name)).ok());
+        let expected = ["backed up", "backed up", "another"].map(|data| Some(data.to_string()));
+        assert_eq!((there, lost), (expected, 1), "{on_btrfs:?}");
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): files in two subvolumes of the btrfs that an overlay's
+/// lower layer is on can have one inode number, and keep that in the upper
+/// layer, where nothing else but the time tells them apart, which is one tick
+/// of the clock for these. Each gets its contents, and its links, and
+/// `--delete` removes one that has the number of another. The first alone was
+/// restored, with an error for each other, and a link was taken for made,
+/// without one, the file there left as it was. As root.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_files_with_one_number_on_an_overlay(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    const DIRS: usize = 9;
+    let source = tempdir()?;
+    let first = source.path().join("0/linked");
+    for n in 0..DIRS {
+        let dir = source.path().join(n.to_string());
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("own"), format!("backed up in {n}"))?;
+        fs::write(dir.join("same"), "backed up")?;
+        if n == 0 {
+            fs::write(&first, "backed up, linked")?;
+        } else {
+            fs::hard_link(&first, dir.join("linked"))?;
+        }
+    }
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let nodes = latest_nodes(&repo)?;
+
     let opts = RestoreOptions::default();
-    let (_, lost) = restore_or_fail(&repo, &overlay.mnt, opts, false, &nodes)?;
-    let there = ["a/one", "a/two", "a/new"].map(|name| fs::read_to_string(t.join(name)).ok());
-    let expected = ["backed up", "backed up", "another"].map(|data| Some(data.to_string()));
-    assert_eq!((there, lost), (expected, 1));
+    for on_btrfs in [[true, true], [true, false]] {
+        // Which of the linked files are in the upper layer already.
+        for changed in [0..0, 1..2, 0..DIRS] {
+            for opts in [opts, opts.delete(true), opts.exact(true)] {
+                let case = format!("{on_btrfs:?}, {changed:?}: {opts:?}");
+                let Some([overlay, _btrfs]) = overlay_over_btrfs(on_btrfs, |[lower, _]| {
+                    fs::create_dir(lower.join("test"))?;
+                    for dir in (0..DIRS).map(|n| lower.join("test").join(n.to_string())) {
+                        let mut make = std::process::Command::new("btrfs");
+                        assert!(ok(make.args(["subvolume", "create"]).arg(&dir)));
+                        for name in ["own", "same", "linked", "extra"] {
+                            fs::write(dir.join(name), "old")?;
+                        }
+                    }
+                    Ok(())
+                })?
+                else {
+                    return Ok(());
+                };
+                let path = |n: usize, name| overlay.mnt.join(format!("test/{n}/{name}"));
+                for n in changed.clone() {
+                    fs::write(path(n, "linked"), "changed")?;
+                }
+                for round in 0..2 {
+                    let restored = restore_nodes(&repo, &overlay.mnt, opts, false, &nodes)?;
+                    assert_eq!(restored[3], 0, "{round}, {case}");
+                    for n in 0..DIRS {
+                        for (name, data) in [
+                            ("own", &*format!("backed up in {n}")),
+                            ("same", "backed up"),
+                            ("linked", "backed up, linked"),
+                        ] {
+                            let there = fs::read_to_string(path(n, name))?;
+                            assert_eq!(there, data, "{n}/{name}, {round}, {case}");
+                        }
+                        let links = fs::metadata(path(n, "linked"))?.nlink();
+                        assert_eq!(links, DIRS as u64, "{n}, {round}, {case}");
+                        let removes = opts.delete || opts.exact;
+                        assert_eq!(path(n, "extra").exists(), !removes, "{n}, {case}");
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3634,23 +3713,31 @@ fn loop_fs(mkfs: &str) -> Result<Option<LoopFs>> {
 }
 
 /// BackOtter: with root, a new overlay, with the btrfs that its lower and its
-/// upper layer are on, each in a subvolume and with what `make` puts there;
+/// upper layer are on, each in a subvolume, or one of them only (`on_btrfs`),
+/// the other where temporary files are, and with what `make` puts there;
 /// None, with why, where it can't be had.
 #[cfg(target_os = "linux")]
-fn overlay_over_btrfs(make: impl FnOnce([&Path; 2]) -> Result<()>) -> Result<Option<[LoopFs; 2]>> {
+fn overlay_over_btrfs(
+    on_btrfs: [bool; 2],
+    make: impl FnOnce([&Path; 2]) -> Result<()>,
+) -> Result<Option<[LoopFs; 2]>> {
     use std::process::Command;
 
     let Some(btrfs) = loop_fs("mkfs.btrfs")? else {
         return Ok(None);
     };
-    let [lower, above] = ["lower", "upper"].map(|name| btrfs.mnt.join(name));
-    for layer in [&lower, &above] {
-        assert!(ok(
-            (Command::new("btrfs").args(["subvolume", "create"])).arg(layer)
-        ));
-    }
-    let [upper, work] = ["files", "work"].map(|name| above.join(name));
     let scratch = tempdir()?;
+    let layer = |name, on_btrfs| {
+        let layer = if on_btrfs { &btrfs.mnt } else { scratch.path() }.join(name);
+        let mut make = Command::new(if on_btrfs { "btrfs" } else { "mkdir" });
+        if on_btrfs {
+            _ = make.args(["subvolume", "create"]);
+        }
+        assert!(ok(make.arg(&layer)));
+        layer
+    };
+    let (lower, above) = (layer("lower", on_btrfs[0]), layer("upper", on_btrfs[1]));
+    let [upper, work] = ["files", "work"].map(|name| above.join(name));
     let mnt = scratch.path().join("mnt");
     for dir in [&upper, &work, &mnt] {
         fs::create_dir(dir)?;

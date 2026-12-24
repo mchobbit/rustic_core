@@ -486,6 +486,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         file_infos.file_lengths,
         &file_infos.files,
         file_infos.held,
+        &file_infos.volumes,
         file_infos.r,
         file_infos.restore_size,
     )?;
@@ -895,11 +896,10 @@ fn restore_metadata(
         if written.left_alone.is_empty() && written.failed.is_empty() && not_linked.is_empty() {
             return false;
         }
-        let there = inode_of(path).map(|there| there.key());
         written.left_alone.contains(path)
-            || there.is_some_and(|there| {
-                let held = written.held.get(&there);
-                written.left.contains(&there)
+            || inode_of(path).is_some_and(|there| {
+                let held = written.held.get(&written.volumes.file_key(path, &there));
+                written.left.contains(&there.key())
                     || held.is_some_and(|held| !written.contents.may_be(*held, node))
             })
     };
@@ -923,7 +923,7 @@ fn restore_metadata(
     // `node` has its contents: a file of the snapshot's that was restored.
     let is_right = |path: &Path, node: &Node| {
         inode_of(path).is_some_and(|there| {
-            let held = written.held.get(&there.key());
+            let held = written.held.get(&written.volumes.file_key(path, &there));
             held.is_some_and(|held| written.contents.may_be(*held, node))
                 && !written.failed_inodes.contains(&there.key())
         })
@@ -1202,10 +1202,12 @@ fn restore_metadata(
     // BackOtter (QA 32): a name whose link was left to another path to its
     // place, but not made by that.
     for (path, first) in elsewhere {
-        let [first, there] = [first, &path].map(|path| Some(inode_of(path)?.key()));
-        if there.is_some() && there == first {
+        if matches!((dest.path(first), dest.path(&path)),
+            (Ok(first), Ok(there)) if exact::same_file(&first, &there))
+        {
             continue;
         }
+        let there = inode_of(&path).map(|there| there.key());
         if is_lost(&path) {
             lost_elsewhere(&path, &mut tally);
         } else if there.is_none_or(|there| not_linked.contains(&there))
@@ -1371,7 +1373,8 @@ fn link_name(
             .hard_link(canonical, path)
             .map_err(std::io::Error::other);
     };
-    let there = Inode::at(&target).and_then(|there| written.held.get(&there.key()));
+    let there = Inode::at(&target).map(|there| written.volumes.file_key(path, &there));
+    let there = there.and_then(|there| written.held.get(&there));
     if there.is_some_and(|there| *there != written.contents.of(node))
         && !written.link_over.contains(&places::path_key(path))
     {
@@ -1772,6 +1775,7 @@ fn restore_contents<S: Open>(
     file_lengths: Vec<u64>,
     files: &[PlannedFile],
     held: Held,
+    volumes: &Volumes,
     restore_info: RestoreInfo,
     restore_size: u64,
 ) -> RusticResult<Written> {
@@ -1804,6 +1808,7 @@ fn restore_contents<S: Open>(
         &file_lengths,
         file_writes,
         held,
+        volumes,
         files_writer::max_idle(threads),
     );
 

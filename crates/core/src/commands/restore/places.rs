@@ -131,8 +131,8 @@ impl Source {
 }
 
 /// BackOtter: the [`Contents`] of the file of the snapshot that has each
-/// inode of the destination, by [`Inode::key`]: of those that the plan came
-/// to there, and those that the writer opened.
+/// inode of the destination, by [`Volumes::file_key`]: of those that the plan
+/// came to there, and those that the writer opened.
 pub(super) type Held = BTreeMap<u64, u64>;
 
 /// BackOtter: the volumes of the destination ([`Inode::volume`]): its own,
@@ -151,11 +151,36 @@ pub(super) struct Volumes {
     /// ([`Mounts::written_elsewhere`]); of single files all, as they may be
     /// there by a name that they weren't mounted from.
     read_only: BTreeSet<u64>,
-    /// What is mounted where, once that was asked for.
-    mounts: Option<Mounts>,
+    /// What is mounted where.
+    mounts: Mounts,
 }
 
 impl Volumes {
+    /// Whether a file, `there`, isn't told by its [`Inode::key`] alone: on an
+    /// overlay another can have that ([`Inode::is_one`]). It has one name, so
+    /// it is told by that.
+    fn is_told_by_name(&self, there: &Inode) -> bool {
+        there.links < 2 && !there.mounted && self.mounts.is_overlay(there)
+    }
+
+    /// Whether what is `there`, if anything, is on an overlay
+    /// ([`Mounts::is_overlay`]).
+    pub(super) fn is_on_overlay(&self, there: Option<Inode>) -> bool {
+        there.is_some_and(|there| self.mounts.is_overlay(&there))
+    }
+
+    /// What tells the file that is at the name `path` of the snapshot by now,
+    /// `there`, from any other: its key, and where that isn't enough its name,
+    /// in lower case, as one that differs by case alone may lead to it too.
+    /// Another path to it (a bind mount) is for the plan to know ([`Places`]).
+    pub(super) fn file_key(&self, path: &Path, there: &Inode) -> u64 {
+        if self.is_told_by_name(there) {
+            hash_of(&(there.key(), path.to_string_lossy().to_lowercase()))
+        } else {
+            there.key()
+        }
+    }
+
     /// The volume that the name `path` of the snapshot is on.
     pub(super) fn of(&self, path: &Path) -> u64 {
         if self.begin.is_empty() {
@@ -180,8 +205,7 @@ impl Volumes {
             let volume = known.unwrap_or_else(|| there.volume(target));
             if known.is_none() {
                 _ = self.on.insert(there.on(), volume);
-                let mounts = self.mounts.get_or_insert_with(Mounts::read);
-                if mounts.written_elsewhere(&there, dest) {
+                if self.mounts.written_elsewhere(&there, dest) {
                     _ = self.read_only.insert(volume);
                 }
             }
@@ -194,8 +218,7 @@ impl Volumes {
     fn begin_alone(&mut self, path: &Path, there: &Inode) {
         let volume = hash_of(&path);
         self.begin(path, volume);
-        let mounts = self.mounts.get_or_insert_with(Mounts::read);
-        if mounts.is_read_only(there) {
+        if self.mounts.is_read_only(there) {
             _ = self.read_only.insert(volume);
         }
     }
@@ -332,6 +355,10 @@ pub(super) struct Places {
     pub(super) contents: Contents,
     /// The file of the snapshot that has each inode there, by [`Inode::key`].
     held: BTreeMap<u64, Source>,
+    /// Those that are told by their one name ([`Volumes::is_told_by_name`]),
+    /// in `entries`: what is mounted is no such entry, and may be one of
+    /// them.
+    named: BTreeMap<u64, Source>,
     /// Those of `held` that are mounted at one of their names.
     mounted: BTreeSet<u64>,
     /// The inodes there, by [`Inode::key`], that nothing of the snapshot's
@@ -339,8 +366,8 @@ pub(super) struct Places {
     /// couldn't be given a file of its own (`--exact`).
     pub(super) left: BTreeSet<u64>,
     /// The file that has each entry, by its key, where its inode doesn't
-    /// tell: it isn't there yet, or has other names. And whether it is a
-    /// later name of that.
+    /// tell: it isn't there yet, has other names, or is on an overlay. And
+    /// whether it is a later name of that.
     entries: BTreeMap<u64, (Source, bool)>,
     pub(super) volumes: Volumes,
     /// The snapshot's directories by [`Self::dir_key`]: the inode number of
@@ -377,6 +404,7 @@ impl Places {
             ..Self::default()
         };
         if places.on {
+            places.volumes.mounts = Mounts::read();
             places.volumes.begin_at(Path::new(""), dest, dest);
             places.last = (dest.to_path_buf(), places.dir_at(dest));
         }
@@ -473,14 +501,14 @@ impl Places {
     ) -> BTreeSet<u64> {
         // How many names of each aren't known, by its entry.
         let mut left = BTreeMap::new();
-        let mut mounts = None;
+        let mounts = &self.volumes.mounts;
         for there in mounted.iter().filter_map(|target| self.there(target, None)) {
             let key = there.key();
             let names = match self.names.as_ref().and_then(|names| names.get(&key)) {
                 Some((names, known)) => names.saturating_sub(*known),
                 None if there.links > 1 => there.links,
-                None if self.held.contains_key(&key) => 0,
-                None if (mounts.get_or_insert_with(Mounts::read)).lost_name(&there) => there.links,
+                None if self.held.contains_key(&key) || self.named.contains_key(&key) => 0,
+                None if mounts.lost_name(&there) => there.links,
                 None => 0,
             };
             if names > 0 {
@@ -528,7 +556,11 @@ impl Places {
         if let Some((other, linked)) = entry.and_then(|entry| self.entries.get(&entry)) {
             return (There::Same(*other), *linked);
         }
-        let held = there.and_then(|there| Some((there, *self.held.get(&there.key())?)));
+        let held = there.and_then(|there| {
+            let key = there.key();
+            let named = || self.named.get(&key).filter(|_| entry.is_none());
+            Some((there, *self.held.get(&key).or_else(named)?))
+        });
         let Some((there, other)) = held else {
             return (There::Nobody, false);
         };
@@ -552,12 +584,19 @@ impl Places {
         }
         let there = self.there(target, place.entry);
         let there = there.filter(|there| !there.is_dir);
-        if there.is_none_or(|there| there.links > 1) {
+        let is_named = |there| place.entry.is_some() && self.volumes.is_told_by_name(&there);
+        let is_named = there.is_some_and(is_named);
+        if is_named || there.is_none_or(|there| there.links > 1) {
             self.hold_entry(place, false);
         }
         if let Some(there) = there {
             _ = self.left.remove(&there.key());
-            _ = self.held.entry(there.key()).or_insert(place.source);
+            let held = if is_named {
+                &mut self.named
+            } else {
+                &mut self.held
+            };
+            _ = held.entry(there.key()).or_insert(place.source);
             if there.mounted {
                 _ = self.mounted.insert(there.key());
             }
@@ -833,11 +872,10 @@ impl Places {
     }
 
     /// The key of the directory `there`, at `dir`, which stays the same
-    /// whatever the restore does in it: its inode's, or its path's in its
-    /// file system, where that may change ([`Inode::may_change`]).
+    /// whatever the restore does in it: its inode's, or on an overlay
+    /// ([`Mounts::is_overlay`]) its path's in that.
     fn dir_key(&self, dir: &Path, there: &Inode) -> u64 {
-        let mounts = self.volumes.mounts.as_ref();
-        let mounts = mounts.filter(|_| there.may_change(dir));
+        let mounts = Some(&self.volumes.mounts).filter(|mounts| mounts.is_overlay(there));
         let path = mounts.and_then(|mounts| mounts.path_in(there, dir));
         path.map_or_else(|| there.key(), |path| hash_of(&path))
     }

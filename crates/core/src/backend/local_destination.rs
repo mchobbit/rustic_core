@@ -1257,8 +1257,7 @@ fn link_over_existing(source: &Path, filename: &Path) -> std::io::Result<()> {
             let is_symlink = fs::symlink_metadata(filename)?.is_symlink();
             // BackOtter: not by the device and inode numbers alone, which
             // two files of an overlay can share.
-            let there = Inode::at(source).zip(Inode::at(filename));
-            let is_other = there.is_some_and(|(source, there)| source.key() != there.key());
+            let is_other = Inode::is_one(source, filename) == Some(false);
             if !is_symlink && !is_other && is_same_file(source, filename)? {
                 return Ok(());
             }

@@ -27,6 +27,8 @@ struct Mount {
     at: PathBuf,
     /// Whether it is mounted read-only.
     read_only: bool,
+    /// Whether it is an overlay, of a file system type of that name.
+    overlay: bool,
 }
 
 impl Mounts {
@@ -53,6 +55,8 @@ impl Mounts {
                 root: unescaped(fields.next()?),
                 at: unescaped(fields.next()?),
                 read_only: (fields.next()?.split(|byte| *byte == b',')).any(|opt| opt == b"ro"),
+                // After what it shares with others, any number of fields.
+                overlay: fields.skip_while(|field| field != b"-").nth(1) == Some(b"overlay"),
             };
             Some((id, mount))
         });
@@ -77,6 +81,14 @@ impl Mounts {
         let dir = dir.canonicalize().ok()?;
         let below = dir.strip_prefix(&mount.at).ok()?;
         Some((&mount.device, mount.root.join(below)))
+    }
+
+    /// Whether `there` is on an overlay (Linux 5.8): what it is known by there
+    /// changes as the first write to it, or the first change in a directory,
+    /// copies it from a lower layer to the upper one, and it can have the
+    /// numbers of another file.
+    pub(crate) fn is_overlay(&self, there: &Inode) -> bool {
+        (self.0.get(&there.mount)).is_some_and(|mount| mount.overlay)
     }
 
     /// Whether `there` can't be written by the path that leads to it here, as
@@ -141,26 +153,32 @@ fn unescaped(mut text: &[u8]) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// QA 32: what is mounted where, and read-only or not, by the mount's own
-    /// options, not its file system's.
+    /// QA 32: what is mounted where, read-only or not, by the mount's own
+    /// options, not its file system's, and what is an overlay, whatever else
+    /// is said of it.
     #[test]
     fn mountinfo_read() {
         let mounts = Mounts::parse(
             b"36 1 8:1 / / rw,noatime shared:1 - ext4 /dev/sda1 rw\n\
               40 36 8:1 /usr /srv/a\\040root/usr ro,noatime master:2 - ext4 /dev/sda1 rw\n\
               41 36 8:1 /etc/hosts//deleted /srv/hosts rw,relatime - ext4 /dev/sda1 ro\n\
+              42 36 0:9 / /ov rw shared:3 master:1 - overlay none rw,lowerdir=/a\n\
+              43 36 0:8 /overlay /ov/d rw - fuse.x overlay rw\n\
               no mount\n",
         );
-        let mount = |root: &str, at: &str, read_only| Mount {
-            device: b"8:1".to_vec(),
+        let mount = |device: &str, root: &str, at: &str| Mount {
+            device: device.into(),
             root: root.into(),
             at: at.into(),
-            read_only,
+            read_only: at.ends_with("usr"),
+            overlay: at == "/ov",
         };
         let expected = [
-            (36, mount("/", "/", false)),
-            (40, mount("/usr", "/srv/a root/usr", true)),
-            (41, mount("/etc/hosts//deleted", "/srv/hosts", false)),
+            (36, mount("8:1", "/", "/")),
+            (40, mount("8:1", "/usr", "/srv/a root/usr")),
+            (41, mount("8:1", "/etc/hosts//deleted", "/srv/hosts")),
+            (42, mount("0:9", "/", "/ov")),
+            (43, mount("0:8", "/overlay", "/ov/d")),
         ];
         assert_eq!(mounts.0, BTreeMap::from(expected));
         for (text, path) in [
@@ -201,6 +219,7 @@ mod tests {
             root: root.into(),
             at: "/m".into(),
             read_only,
+            overlay: false,
         };
         let shows = mount("8:1", "/usr/share", true);
         for (other, at) in [

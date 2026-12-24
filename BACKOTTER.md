@@ -1460,18 +1460,24 @@ that either program restores what the other backed up.
   began (`RestoreOptions::for_snapshot`): a log written to between the reads
   by each path. So it is where they were one file of one size and time, its
   blobs cut otherwise for one path: nothing is lost. The plan knows what is
-  where by device and inode, and where the system says which subvolume a
-  file is in (btrfs, bcachefs, an overlay with a layer on either), by that
-  and its birth time (`osattrs::Inode`, `restore/places.rs`); a directory of
-  such an overlay by its path there, as the first change in it gives it
-  another of both. And the writer asks again for each file it opens
-  (`FilesWriter::claim`), so also where the names differ by case and nothing
-  was there: then the one whose blob is written first has the place. A file
-  whose contents can't be read is never opened: it is left out where another
-  has its place by the end (`FilesWriter::finish`). What comes there later,
-  with the metadata (another file's hard link, a symlink), gets none of its
-  owner, mode or attributes, nor what the symlink points to, and its other
-  names aren't linked to it (`is_gone` in `restore_metadata`).
+  where by device and inode, and where the system says them by the subvolume
+  (btrfs, bcachefs) and a file's birth time (`osattrs::Inode`,
+  `restore/places.rs`). That isn't enough on an overlay (by the mount's
+  type, whatever its layers are on): the first change to what is in a lower
+  layer gives it another subvolume and birth time, but not always another
+  inode number, and files of two subvolumes can then agree in all of it. So
+  a directory there is told by its path in the overlay, and a file that has
+  one name by that name; one that has more is compared with the contents of
+  each, and is linked already only where nothing else tells the two names
+  apart either (`Inode::is_one`: times, size, owner, mode). And the writer
+  asks again for each file it opens (`FilesWriter::claim`), so also where
+  the names differ by case and nothing was there: then the one whose blob is
+  written first has the place. A file whose contents can't be read is never
+  opened: it is left out where another has its place by the end
+  (`FilesWriter::finish`). What comes there later, with the metadata (another
+  file's hard link, a symlink), gets none of its owner, mode or attributes,
+  nor what the symlink points to, and its other names aren't linked to it
+  (`is_gone` in `restore_metadata`).
   `--delete` and `--exact` leave what the snapshot has by another path;
   where that is below a directory that the snapshot hasn't got, this one
   can't go, an error.
@@ -1514,10 +1520,14 @@ that either program restores what the other backed up.
   a device number of their own), so written to as before, nor, but on Linux,
   that a single file is mounted: under `--exact` its hard links can't be
   broken then, an error; nor that a path is mounted read-only.
-  Files that share their numbers without being one are taken for one place:
-  a bcachefs snapshot's and its origin's before Linux 6.10 (no
-  `stx_subvol`), and those of two file systems behind one virtiofs, 9p or
-  NFS mount; the later is left out with an error where the contents differ.
+  Files that share their numbers without being one are taken for one place
+  where the system gives no birth time, or the same one: a bcachefs
+  snapshot's and its origin's before Linux 6.10 (no `stx_subvol`), and those
+  of two file systems behind one virtiofs, 9p or NFS mount; the later is
+  left out with an error where the contents differ. So are, before Linux
+  5.8, which doesn't say what mount a file is on, those of two subvolumes in
+  an overlay's lower layer, once the restore has written to both in one tick
+  of the clock.
   And two directories, or files, that had one inode number at backup without
   being one (on two file systems, or a snapshot's and its origin's), and are
   one place in the destination, are taken for one at backup: if either
