@@ -888,9 +888,11 @@ fn restore_metadata(
     let inode_of = |path: &Path| Inode::at(&dest.path(path).ok()?);
     // BackOtter (QA 32): whether the name `path` of the file `node` is left
     // as it is, by this path or another: what is there is nobody's, or
-    // another file's.
-    let is_left = |path: &Path, node: &Node| {
-        if written.left_alone.is_empty() {
+    // another file's. That can only be where the plan or the writer left
+    // something, or (QA 32+62) a file couldn't be restored, or a link not
+    // made (`not_linked`), and what was at its place stays.
+    let is_left = |path: &Path, node: &Node, not_linked: &BTreeSet<u64>| {
+        if written.left_alone.is_empty() && written.failed.is_empty() && not_linked.is_empty() {
             return false;
         }
         let there = inode_of(path).map(|there| there.key());
@@ -1041,16 +1043,16 @@ fn restore_metadata(
             && let Some(canonical) = hardlink_candidates.get(&key)
             && canonical != &path
         {
-            let left = is_left(canonical, &node);
-            if left || is_gone(canonical) {
+            let gone = is_gone(canonical);
+            if gone || is_left(canonical, &node, &not_linked) {
                 error!(
                     "restore {}: not linked to {}, which {}",
                     path.display(),
                     canonical.display(),
-                    if left {
-                        "was left as it is"
-                    } else {
+                    if gone {
                         "couldn't be restored"
+                    } else {
+                        "was left as it is"
                     }
                 );
                 pass.tally.always();
@@ -1087,7 +1089,7 @@ fn restore_metadata(
                     continue;
                 }
             }
-        } else if node.is_file() && is_left(&path, &node) {
+        } else if node.is_file() && is_left(&path, &node, &not_linked) {
             // BackOtter (QA 32): nor does a name get anything that leads to
             // such a file by another path.
             error!(

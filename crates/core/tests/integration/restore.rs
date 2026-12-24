@@ -2304,9 +2304,7 @@ fn test_restore_unread_file_at_another_files_place(set_up_repo: Result<RepoOpen>
 /// outside the destination its mode. And no name is linked to them.
 #[rstest]
 #[cfg(not(windows))]
-fn test_restore_link_at_the_place_of_an_unread_file(
-    set_up_repo: Result<RepoOpen>,
-) -> Result<()> {
+fn test_restore_link_at_the_place_of_an_unread_file(set_up_repo: Result<RepoOpen>) -> Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let (source, target) = (tempdir()?, tempdir()?);
@@ -2358,7 +2356,8 @@ fn test_restore_link_at_the_place_of_an_unread_file(
     assert_eq!(fs::read_to_string(t.join("late-d/x"))?, "another file");
     assert_eq!(fs::read_link(t.join("late-d/y"))?, outside);
     for name in ["late-f", "late-g"] {
-        assert!(!t.join(name).is_symlink() && !t.join(name).exists(), "{name}");
+        let there = fs::symlink_metadata(t.join(name));
+        assert!(there.is_err(), "{name}: {there:?}");
     }
     assert!(err.contains("`2` files could not be restored"), "{err}");
     let mut said = test_log::lines("restore test/late-");
@@ -2370,10 +2369,70 @@ fn test_restore_link_at_the_place_of_an_unread_file(
         "restore test/late-f: not linked to test/late-e/x, which couldn't be restored",
         "restore test/late-g: not linked to test/late-e/y, which couldn't be restored",
     ];
-    assert!(
-        said.len() == want.len() && said.iter().zip(want).all(|(line, want)| line.starts_with(want)),
-        "{said:?}"
-    );
+    let mut both = said.iter().zip(want);
+    let as_wanted = both.all(|(line, want)| line.starts_with(want));
+    assert!(said.len() == want.len() && as_wanted, "{said:?}");
+    Ok(())
+}
+
+/// BackOtter (QA 32+62): a hard link that isn't made, as the file's first
+/// name couldn't be restored, leaves what is at its place: here another file
+/// of the snapshot's, as if an earlier version had linked them. So does a
+/// name of the file that leads there by another path (`m` is `d`, mounted),
+/// an error too: it set its mode and times on the other file.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_by_another_path_to_a_link_not_made(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let name = "test_restore_by_another_path_to_a_link_not_made";
+    let make = |dir: &Path| -> Result<()> {
+        let t = dir.join("test");
+        fs::create_dir_all(t.join("d"))?;
+        fs::write(t.join("a"), "another file")?;
+        fs::hard_link(t.join("a"), t.join("b"))?;
+        fs::hard_link(t.join("a"), t.join("d/x"))?;
+        Ok(fs::write(t.join("from"), "the same")?)
+    };
+    let Some(dir) = in_bind_mounts(name, make, &[("test/d", "test/m")])? else {
+        return Ok(());
+    };
+    let (source, t) = (tempdir()?, dir.join("test"));
+    let s = source.path();
+    for (name, data, mode) in [
+        ("a", "another file", 0o600),
+        ("b", "the same", 0o666),
+        ("from", "the same", 0o644),
+    ] {
+        fs::write(s.join(name), data)?;
+        fs::set_permissions(s.join(name), fs::Permissions::from_mode(mode))?;
+    }
+    for name in ["d", "m"] {
+        fs::create_dir(s.join(name))?;
+        fs::hard_link(s.join("b"), s.join(name).join("x"))?;
+    }
+    let repo = backed_up(set_up_repo?, s)?;
+
+    // b's contents are to come from `from`, which has others by then.
+    let opts = RestoreOptions::default();
+    let nodes = latest_nodes(&repo)?;
+    let ls = nodes.iter().cloned().map(Ok);
+    let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    fs::write(t.join("from"), "not same")?;
+    test_log::capture();
+    let err = repo.restore(plan, &opts, ls, &dest);
+    let err = err.expect_err("b not restored").to_string();
+
+    assert!(err.contains("`1` files could not be restored"), "{err}");
+    let a = fs::metadata(t.join("a"))?;
+    assert_eq!(a.mode() & 0o7777, 0o600, "another file's mode");
+    assert_eq!(a.modified()?, fs::metadata(s.join("a"))?.modified()?);
+    assert_eq!(fs::read_to_string(t.join("a"))?, "another file");
+    for name in ["b", "d/x", "m/x"] {
+        let said = test_log::lines(&format!("restore test/{name}: "));
+        assert!(!said.is_empty(), "{name} without a word");
+    }
     Ok(())
 }
 
