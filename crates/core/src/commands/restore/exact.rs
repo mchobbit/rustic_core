@@ -335,6 +335,8 @@ fn break_link_with(
 /// * If the other name went with it: both are one entry then, by a bind
 ///   mount or as the directory takes names for one that differ by case. It
 ///   is there again.
+/// * If it couldn't be removed. What is left under a temporary name is
+///   named.
 pub(super) fn part<'a>(
     path: &Path,
     mut others: impl Iterator<Item = &'a PathBuf>,
@@ -344,23 +346,39 @@ pub(super) fn part<'a>(
     let Some(other) = other else {
         return Ok(false);
     };
-    // BackOtter: past PATH_MAX, through a short path to it.
-    let path = &*walkdir::short_path(path);
+    // BackOtter: past PATH_MAX, through a short path to it; the errors name
+    // `path`, and `left`, the temporary file beside it.
+    let sys = &*walkdir::short_path(path);
     // BackOtter: waits for the exit once XFS options are put back for it.
     let _making = super::making_entries();
-    let (tmp, _) = create_temp(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    if let Err(err) = std::fs::rename(path, &tmp) {
-        _ = std::fs::remove_file(&tmp);
-        return Err(err);
+    let (tmp, _) = create_temp(sys.parent().unwrap_or_else(|| Path::new(".")))?;
+    let left = path.with_file_name(tmp.file_name().unwrap_or_default());
+    if let Err(err) = std::fs::rename(sys, &tmp) {
+        return Err(match std::fs::remove_file(&tmp) {
+            // An append-only directory takes a new name, and gives none up.
+            Err(remove) if remove.kind() != io::ErrorKind::NotFound => {
+                let tmp = left;
+                CloneFailed::TempLeft { err, tmp, remove }.into()
+            }
+            _ => err,
+        });
     }
-    if same_file(&tmp, &other) {
-        return std::fs::remove_file(&tmp).map(|()| true);
-    }
-    std::fs::rename(&tmp, path)?;
-    Err(io::Error::other(format!(
-        "it is {} by another path, another file of the snapshot's",
-        other.display()
-    )))
+    let err = match same_file(&tmp, &other).then(|| std::fs::remove_file(&tmp)) {
+        None => io::Error::other(format!(
+            "it is {} by another path, another file of the snapshot's",
+            other.display()
+        )),
+        Some(Err(err)) if err.kind() != io::ErrorKind::NotFound => err,
+        Some(_) => return Ok(true),
+    };
+    Err(match std::fs::rename(&tmp, sys) {
+        Ok(()) => err,
+        Err(back) => io::Error::other(format!(
+            "{err}, and {} is {} now, not renamed back: {back}",
+            path.display(),
+            left.display()
+        )),
+    })
 }
 
 /// Whether the regular file at `path` has other names.
@@ -1226,6 +1244,37 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read(&entry).unwrap(), b"a snapshot entry");
         assert!(temps(dir.path()).iter().all(|n| n == ".bko-exact-bar"));
+    }
+
+    /// QA 32: in an append-only directory, which takes a new name and gives
+    /// none up, the file stays as it is, and the error names the temporary
+    /// file left there. As root, where the file system has the flag.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn part_names_a_temporary_file_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, d) = (dir.path().join("a"), dir.path().join("d"));
+        std::fs::write(&a, b"shared").unwrap();
+        std::fs::create_dir(&d).unwrap();
+        std::fs::hard_link(&a, d.join("b")).unwrap();
+        let dest = LocalDestination::new(dir.path().to_str().unwrap(), false, false).unwrap();
+        let chattr = |flag: &str| {
+            let run = std::process::Command::new("chattr")
+                .arg(flag)
+                .arg(&d)
+                .output();
+            run.is_ok_and(|out| out.status.success())
+        };
+        if !chattr("+a") {
+            eprintln!("skipped: no append-only directory (not root?)");
+            return;
+        }
+        let parted = part(&d.join("b"), std::iter::once(&PathBuf::from("a")), &dest);
+        assert!(chattr("-a"));
+        let (err, left) = (parted.unwrap_err().to_string(), temps(&d));
+        assert_eq!(left.len(), 1, "{err}");
+        assert!(err.contains(&*d.join(&left[0]).to_string_lossy()), "{err}");
+        assert!(same_file(&a, &d.join("b")), "left as it is");
     }
 
     /// A file is never cloned onto itself, or onto another of its names:
