@@ -2233,6 +2233,65 @@ fn test_restore_a_name_linked_since_the_plan(set_up_repo: Result<RepoOpen>) -> R
     Ok(())
 }
 
+/// BackOtter (QA 32+62): a file whose data can't be had is never opened, so
+/// the writer doesn't see that its place is another file's by then (here by a
+/// hard link made since the plan; in a case-insensitive directory by its name
+/// alone). It is left out all the same: the other file is restored whole, and
+/// no error; it got this one's mode, and was taken for lost, without its own
+/// times. And the names linked to this one aren't linked to the other.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_unread_file_at_another_files_place(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = tempdir()?;
+    let s = source.path();
+    for (name, data, mode) in [
+        ("unread-a", "another file", 0o600),
+        ("unread-b", "the same", 0o755),
+        ("unread-x", "the same", 0o644),
+    ] {
+        fs::write(s.join(name), data)?;
+        fs::set_permissions(s.join(name), fs::Permissions::from_mode(mode))?;
+    }
+    fs::hard_link(s.join("unread-b"), s.join("unread-c"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let target = tempdir()?;
+    let t = target.path().join("test");
+    fs::create_dir(&t)?;
+    fs::write(t.join("unread-x"), "the same")?;
+
+    // b's contents are to come from x, which has others by then.
+    let opts = RestoreOptions::default();
+    let nodes = latest_nodes(&repo)?;
+    let ls = nodes.iter().cloned().map(Ok);
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    fs::write(t.join("unread-x"), "not same")?;
+    fs::write(t.join("unread-a"), "")?;
+    fs::hard_link(t.join("unread-a"), t.join("unread-b"))?;
+    test_log::capture();
+    let err = repo.restore(plan, &opts, ls, &dest);
+    let err = err.expect_err("b not restored").to_string();
+
+    let said = test_log::lines("restore test/unread-");
+    let said: Vec<_> = said.iter().map(|(_, line)| line.as_str()).collect();
+    assert!(
+        said.len() == 2
+            && said[0].starts_with("restore test/unread-b: contents not restored: blob ")
+            && said[1].starts_with("restore test/unread-c: not linked to test/unread-b"),
+        "{said:?}"
+    );
+    assert!(err.contains("`1` files could not be restored"), "{err}");
+    let a = fs::metadata(t.join("unread-a"))?;
+    assert_eq!(fs::read_to_string(t.join("unread-a"))?, "another file");
+    assert_eq!(a.mode() & 0o7777, 0o600, "another file's mode");
+    let mtime = fs::metadata(s.join("unread-a"))?.modified()?;
+    assert_eq!(a.modified()?, mtime, "no times");
+    assert!(!t.join("unread-c").exists(), "a link to another file");
+    Ok(())
+}
+
 /// BackOtter (QA 32): a bcachefs snapshot's files and directories have the
 /// device and inode numbers of its origin's. Restored over both, what is
 /// right is left as it is, and keeps its links, also where one of its names

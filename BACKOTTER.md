@@ -1466,7 +1466,9 @@ that either program restores what the other backed up.
   such an overlay by its path there, as the first change in it gives it
   another of both. And the writer asks again for each file it opens
   (`FilesWriter::claim`), so also where the names differ by case and nothing
-  was there: then the one whose blob is written first has the place.
+  was there: then the one whose blob is written first has the place. A file
+  whose contents can't be read is never opened: it is left out where another
+  has its place by the end (`FilesWriter::finish`).
   `--delete` and `--exact` leave what the snapshot has by another path;
   where that is below a directory that the snapshot hasn't got, this one
   can't go, an error.

@@ -422,7 +422,9 @@ impl<'a> FilesWriter<'a> {
     /// the files that couldn't be written, by index: the restore's error
     /// counts them, and its metadata pass leaves them without the
     /// snapshot's times; those of them whose place is another file's, which
-    /// it leaves alone; and which contents each inode has now.
+    /// it leaves alone, also where [`Self::claim`] never asked, as a file
+    /// whose data couldn't be had was never opened; and which contents each
+    /// inode has now.
     pub(super) fn finish(self) -> (BTreeSet<usize>, BTreeSet<usize>, Held) {
         debug!(
             "restore: {} files sized, {} handles opened again after their eviction",
@@ -435,7 +437,14 @@ impl<'a> FilesWriter<'a> {
         }
         let mut held = self.held;
         held.extend(unlocked(self.opened));
-        (unlocked(self.failed), unlocked(self.left_out), held)
+        let (failed, mut left_out) = (unlocked(self.failed), unlocked(self.left_out));
+        left_out.extend(failed.iter().copied().filter(|&file_idx| {
+            let there = self.dest.path(&self.filenames[file_idx]).ok();
+            let there = there.and_then(|path| Inode::at(&path));
+            let there = there.and_then(|there| held.get(&there.key()));
+            there.is_some_and(|there| *there != self.files[file_idx].contents)
+        }));
+        (failed, left_out, held)
     }
 }
 
