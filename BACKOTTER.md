@@ -1418,6 +1418,18 @@ that either program restores what the other backed up.
   next backup. Restores use it as before: only for nodes with more than
   one link, so snapshots that have it on every node (stock restic's,
   BackOtter's restic's before) restore as they did.
+- A restore takes names for one hard-linked file only where their size and
+  contents agree, not their device and inode numbers alone, as stock
+  rustic does: different files of a snapshot can have the same numbers (a
+  bcachefs snapshot's and its origin's, or two that had one inode in turn
+  while a live system was backed up), and the second came back as a link
+  to the first, its own contents lost. Each is a file of its own now, over
+  a tree in which an older restore linked them too. So a file written to
+  between the reads of its names, or whose names were cut otherwise
+  (`--set-chunk-size`), comes back as separate files. Two paths to one
+  place in the destination (a bind mount, names that differ by case) are
+  as in stock rustic, but that a name which would replace another such
+  file is an error, and left as it is.
 - Sockets are skipped, as restic skips them: a backup leaves them out
   (stock rustic stored them), and a restore leaves out the socket nodes
   of older snapshots (stock rustic made them with `mknod`, which works on
@@ -1857,7 +1869,7 @@ that either program restores what the other backed up.
   that name is gone (an error then). A file with other names that a
   restore without `--exact` rewrites is written in place, as in stock
   rustic, and its other names see it (BackOtter's restic writes a new
-  file).
+  file), but for names linked by their inode numbers alone (above).
 
   Known limits found by the review of 0.13.0+backotter.13, not fixed: a
   directory in the way of a snapshot file or special file is removed

@@ -620,8 +620,8 @@ pub(super) struct Prepare<'a> {
     pub(super) dirs: DirChanges,
     /// The files with other names a name of which the restore removed.
     replaced: Replaced,
-    /// The files left shared whose hard link `--exact` couldn't break, by
-    /// their paths in the snapshot.
+    /// The files left shared whose hard link couldn't be broken, by their
+    /// paths in the snapshot.
     unbroken: BTreeSet<PathBuf>,
     /// The failures restic counts as errors (`RestoreStats::errors`).
     errors: u64,
@@ -644,7 +644,7 @@ pub(super) struct Prepare<'a> {
     aliases: Aliases,
     /// Under `--exact`, the hard-linked files whose first name is a file
     /// with other names, decided once the walk has seen all their names
-    /// ([`LinkGroup`]), by the device and inode in the snapshot.
+    /// ([`LinkGroup`]), by what those have in common ([`HardlinkKey`]).
     groups: Vec<LinkGroup>,
     group_of: BTreeMap<HardlinkKey, usize>,
     /// Under `--delete`, the later names of hard-linked files in the way of
@@ -995,16 +995,51 @@ impl<'a> Prepare<'a> {
                 });
                 return Ok(());
             }
-            if !self.break_shared(path, node, target) {
+            if !self.break_shared(path, node, target, &[]) {
                 return Ok(());
             }
+        }
+        if !self.own_file(plan, path, node, target) {
+            return Ok(());
         }
         self.plan_file(plan, repo, path, node, target, exists)
     }
 
+    /// Whether the first name `target` of the hard-linked file `node` has a
+    /// file of its own, or none yet (QA 32): one with an earlier file of the
+    /// snapshot's that has its numbers ([`HardlinkKey`]), it would get the
+    /// contents of both. A link to that one is broken here ([`exact::part`]).
+    /// Where both are one entry (a bind mount), there or still to be made,
+    /// this one is an error, and left as it is.
+    fn own_file(&mut self, plan: &RestorePlan, path: &Path, node: &Node, target: &Path) -> bool {
+        let Some(key) = super::hardlink_key(node).filter(|_| !self.dry_run) else {
+            return true;
+        };
+        let others: Vec<_> = (key.others(&plan.hardlink_candidates))
+            .filter(|other| other.as_path() < path)
+            .collect();
+        if others.is_empty() {
+            return true;
+        }
+        // Where nothing is there yet, a file made for this tells.
+        let sys = &*walkdir::short_path(target);
+        let made = std::fs::symlink_metadata(sys).is_err() && {
+            self.dirs.change_parent(target);
+            std::fs::File::create_new(sys).is_ok()
+        };
+        let one =
+            |other: &&PathBuf| (self.dest.path(other)).is_ok_and(|o| exact::same_file(&o, target));
+        let own = !others.iter().any(one) || self.break_shared(path, node, target, &others);
+        if made && let Err(err) = std::fs::remove_file(sys) {
+            warn!("restore {}: {err}", path.display());
+        }
+        own
+    }
+
     /// Under `--exact`, the existing file `target`, which has other names,
     /// gets a name of its own before the restore writes to it or sets its
-    /// metadata, so that nothing reaches them (`exact::break_link`). Its
+    /// metadata, so that nothing reaches them (`exact::break_link`); without
+    /// it, only a file that is one of `others` ([`Self::own_file`]). Its
     /// restricting flags come off first, where its node says what they
     /// are, for the rename or removal, and go back on the file it was,
     /// which its other names still are, through a descriptor held open
@@ -1012,10 +1047,19 @@ impl<'a> Prepare<'a> {
     /// is left exactly as it is (`unbroken`): no contents, no holes filled,
     /// no metadata, nor any of the snapshot's other names for it linked to
     /// it. True if it was broken.
-    fn break_shared(&mut self, path: &Path, node: &Node, target: &Path) -> bool {
+    fn break_shared(
+        &mut self,
+        path: &Path,
+        node: &Node,
+        target: &Path,
+        others: &[&PathBuf],
+    ) -> bool {
         self.dirs.change_parent(target);
         let sets = osattrs::node_sets_flags(node, self.known_bko());
         let (broken, put_back) = remove_held(target, sets, &mut self.replaced, |target, _| {
+            if exact::part(target, others.iter().copied(), self.dest)? {
+                return Ok(());
+            }
             exact::break_link(target).map(|cloned| {
                 debug!("hard link of {} broken, cloned: {cloned}", target.display());
             })
@@ -1246,7 +1290,12 @@ impl<'a> Prepare<'a> {
         extra: Vec<(PathBuf, bool)>,
     ) -> RusticResult<()> {
         for group in std::mem::take(&mut self.groups) {
-            if !group.kept() && !self.break_shared(&group.path, &group.node, &group.target) {
+            let (path, node, target) = (&group.path, &group.node, &group.target);
+            if !self.own_file(plan, path, node, target)
+                || exact::has_other_names(target)
+                    && !group.kept()
+                    && !self.break_shared(path, node, target, &[])
+            {
                 continue;
             }
             self.plan_file(plan, repo, &group.path, &group.node, &group.target, true)?;
@@ -1266,6 +1315,9 @@ impl<'a> Prepare<'a> {
             }
             self.dirs.change_parent(&target);
             let removal = remove_held(&target, true, &mut self.replaced, |t, _| {
+                if exact::part(t, key.others(&plan.hardlink_candidates), self.dest)? {
+                    return Ok(());
+                }
                 std::fs::remove_file(walkdir::short_path(t))
             });
             report_early_removal(&target, removal, |path, err| {

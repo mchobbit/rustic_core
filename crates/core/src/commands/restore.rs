@@ -10,6 +10,7 @@ use std::{
     cell::Cell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -367,10 +368,36 @@ impl RestoreTally {
     }
 }
 
+/// BackOtter: what the names of one hard-linked file have in common: its
+/// size and contents too, as different files of a snapshot can have the same
+/// device and inode numbers (QA 32: a bcachefs snapshot's and its origin's,
+/// or two that had one inode in turn while a live system was backed up). By
+/// the numbers alone, as in stock rustic, the second came back as a link to
+/// the first, its own contents lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct HardlinkKey {
     device_id: u64,
     inode: u64,
+    size: u64,
+    /// A hash of its list of blobs, not the list: a snapshot can have
+    /// millions of hard-linked files.
+    content: u64,
+}
+
+impl HardlinkKey {
+    /// The first names, of those in `names`, of the other files that have
+    /// this one's numbers.
+    fn others(self, names: &BTreeMap<Self, PathBuf>) -> impl Iterator<Item = &PathBuf> {
+        let lowest = Self {
+            size: 0,
+            content: 0,
+            ..self
+        };
+        (names.range(lowest..))
+            .take_while(move |(key, _)| (key.device_id, key.inode) == (self.device_id, self.inode))
+            .filter(move |(key, _)| **key != self)
+            .map(|(_, name)| name)
+    }
 }
 
 /// Restore the repository to the given destination.
@@ -841,7 +868,7 @@ fn restore_metadata(
                 break;
             }
         };
-        // BackOtter: a file whose hard link --exact couldn't break is left
+        // BackOtter: a file whose hard link couldn't be broken is left
         // exactly as it is, and the snapshot's other names for it aren't
         // linked to it: an error each.
         if unbroken.contains(&path) {
@@ -874,7 +901,15 @@ fn restore_metadata(
                 // and the restore goes on: the rest gets its metadata, and
                 // the late flags pass puts back what came off (E1).
                 let sets = osattrs::node_sets_flags(&node, known_bko);
-                let linked = link_name(dest, canonical, &path, &node, key, sets, &mut pass);
+                let linked = link_name(
+                    dest,
+                    hardlink_candidates,
+                    &path,
+                    &node,
+                    key,
+                    sets,
+                    &mut pass,
+                );
                 if let Err(err) = linked {
                     error!(
                         "restore {}: hard link to {} not made: {err}",
@@ -983,7 +1018,7 @@ struct MetadataPass {
 }
 
 /// BackOtter: links the name `path` of the hard-linked file `node` (`key`)
-/// to its first name, `canonical`, as the metadata pass does
+/// to its first name (`names`), as the metadata pass does
 /// (`LocalDestination::hard_link`): an entry made in its directory
 /// ([`DirChanges`]). Where its node says which flags it had, the file loses
 /// those that would refuse a link to it (immutable, append-only), which the
@@ -993,10 +1028,11 @@ struct MetadataPass {
 ///
 /// # Errors
 ///
-/// * If the link couldn't be made.
+/// * If the link couldn't be made, or would replace another file that has
+///   its numbers ([`exact::part`]).
 fn link_name(
     dest: &LocalDestination,
-    canonical: &Path,
+    names: &BTreeMap<HardlinkKey, PathBuf>,
     path: &Path,
     node: &Node,
     key: HardlinkKey,
@@ -1004,6 +1040,7 @@ fn link_name(
     pass: &mut MetadataPass,
 ) -> std::io::Result<()> {
     let MetadataPass { dirs, late, tally } = pass;
+    let canonical = &names[&key];
     let (Ok(first), Ok(target)) = (dest.path(canonical), dest.path(path)) else {
         return dest
             .hard_link(canonical, path)
@@ -1014,7 +1051,7 @@ fn link_name(
         osattrs::clear_restricting_flags(&first);
         if osattrs::file_flags(node).is_some() && late.flags_linked.insert(key) {
             late.file_flags.push((
-                canonical.to_path_buf(),
+                canonical.clone(),
                 node.node_type.clone(),
                 LateAttrs {
                     flags: osattrs::file_flags(node),
@@ -1029,6 +1066,7 @@ fn link_name(
     let in_the_way = std::fs::symlink_metadata(walkdir::short_path(&target)).is_ok();
     let mut replaced = Replaced::default();
     let (linked, put_back) = remove_held(&target, sets && in_the_way, &mut replaced, |_, _| {
+        _ = exact::part(&target, key.others(names), dest)?;
         dest.hard_link(canonical, path)
             .map_err(std::io::Error::other)
     });
@@ -1146,9 +1184,17 @@ fn hardlink_key(node: &Node) -> Option<HardlinkKey> {
         && node.meta.links > 1
         && node.meta.device_id != 0
         && node.meta.inode != 0)
-        .then_some(HardlinkKey {
-            device_id: node.meta.device_id,
-            inode: node.meta.inode,
+        .then(|| {
+            let mut content = DefaultHasher::new();
+            for id in node.content.iter().flatten() {
+                id.hash(&mut content);
+            }
+            HardlinkKey {
+                device_id: node.meta.device_id,
+                inode: node.meta.inode,
+                size: node.meta.size,
+                content: content.finish(),
+            }
         })
 }
 
@@ -1639,9 +1685,9 @@ pub struct RestorePlan {
     /// restored) puts them all back.
     dirs: DirChanges,
     /// BackOtter: the files, by their paths in the snapshot, whose hard
-    /// link `--exact` couldn't break, left exactly as they are: no
-    /// contents, no metadata, and the snapshot's other names for them not
-    /// linked to them.
+    /// link couldn't be broken, left exactly as they are: no contents, no
+    /// metadata, and the snapshot's other names for them not linked to
+    /// them.
     unbroken: BTreeSet<PathBuf>,
     /// The total restore size
     pub restore_size: u64,

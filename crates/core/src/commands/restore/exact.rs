@@ -19,6 +19,7 @@ use std::{
 use jiff::Timestamp;
 
 use crate::{
+    LocalDestination,
     backend::{
         ignore::{Incomplete, mapper::LocalSourceSaveOptions},
         node::{
@@ -322,6 +323,44 @@ fn break_link_with(
     }
     std::fs::remove_file(sys)?;
     Ok(false)
+}
+
+/// Removes the name `path` where its file is that of one of `others`, names
+/// in `dest` of other files of the snapshot, as a restore by the inode
+/// numbers alone linked them (QA 32): the restore makes it anew. Whether it
+/// was removed.
+///
+/// # Errors
+///
+/// * If the other name went with it: both are one entry then, by a bind
+///   mount or as the directory takes names for one that differ by case. It
+///   is there again.
+pub(super) fn part<'a>(
+    path: &Path,
+    mut others: impl Iterator<Item = &'a PathBuf>,
+    dest: &LocalDestination,
+) -> io::Result<bool> {
+    let other = others.find_map(|other| dest.path(other).ok().filter(|o| same_file(o, path)));
+    let Some(other) = other else {
+        return Ok(false);
+    };
+    // BackOtter: past PATH_MAX, through a short path to it.
+    let path = &*walkdir::short_path(path);
+    // BackOtter: waits for the exit once XFS options are put back for it.
+    let _making = super::making_entries();
+    let (tmp, _) = create_temp(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    if let Err(err) = std::fs::rename(path, &tmp) {
+        _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if same_file(&tmp, &other) {
+        return std::fs::remove_file(&tmp).map(|()| true);
+    }
+    std::fs::rename(&tmp, path)?;
+    Err(io::Error::other(format!(
+        "it is {} by another path, another file of the snapshot's",
+        other.display()
+    )))
 }
 
 /// Whether the regular file at `path` has other names.
