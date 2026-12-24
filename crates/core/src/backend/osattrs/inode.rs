@@ -101,17 +101,24 @@ impl Inode {
 
     /// The [`Self::entry`] of what has the name `path` in its directory,
     /// beneath what is mounted there.
-    #[cfg(unix)]
     pub(crate) fn entry_beneath(path: &Path) -> Option<(u64, u64, u64)> {
-        use std::os::unix::fs::DirEntryExt;
-        let dir = path.parent()?;
-        let mut entries = std::fs::read_dir(walkdir::short_path(dir)).ok()?;
-        let entry = entries.find_map(|entry| {
-            let entry = entry.ok()?;
-            (path.file_name() == Some(&entry.file_name())).then_some(entry)
-        })?;
-        let (device, subvolume, _) = Self::behind(dir)?.entry();
-        Some((device, subvolume, entry.ino()))
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirEntryExt;
+            let dir = path.parent()?;
+            let mut entries = std::fs::read_dir(walkdir::short_path(dir)).ok()?;
+            let entry = entries.find_map(|entry| {
+                let entry = entry.ok()?;
+                (path.file_name() == Some(&entry.file_name())).then_some(entry)
+            })?;
+            let (device, subvolume, _) = Self::behind(dir)?.entry();
+            Some((device, subvolume, entry.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            _ = path;
+            None
+        }
     }
 
     /// What a directory on its file system and in its subvolume says of it.

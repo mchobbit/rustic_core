@@ -1043,12 +1043,11 @@ impl<'a> Prepare<'a> {
     /// known.
     ///
     /// Another name, read with other contents, may have that place. This one
-    /// is left out then: an
-    /// error, or a warning where the snapshot says that they had one place
-    /// at backup too (a bind mount), and that what is there was written to,
-    /// or replaced, while the backup ran; or that they were one file of one
-    /// size and time, cut into other blobs for one path (a new one, after
-    /// `--set-chunk-size`).
+    /// is left out then: an error, or a warning where the snapshot says that
+    /// they had one place at backup too (a bind mount), and that what is
+    /// there was written to, or replaced, while the backup ran; or that they
+    /// were one file of one size and time, cut into other blobs for one path
+    /// (a new one, after `--set-chunk-size`).
     pub(super) fn place(
         &mut self,
         path: &Path,
