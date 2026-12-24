@@ -1871,7 +1871,12 @@ that either program restores what the other backed up.
     the break go back on), and the snapshot's other names for it aren't
     linked to it (an error each). A clone that fails and can't remove its
     temporary file leaves the file as it is too, with an error naming the
-    temporary file;
+    temporary file. So it is whatever is restored to (QA 32): a single file
+    as the destination, a directory that may be entered but not listed.
+    Where a symlink leads to that file, it is the destination, with
+    `--exact` or without: it alone gets the contents, owner, mode and times
+    (stock rustic sets the owner and times on the symlink), and the symlink
+    stays;
   - an entry whose metadata already matches is left untouched: what a
     backup with real atimes would record for it now is its node, but for
     what a restore doesn't set (change time, inode, device, link count,

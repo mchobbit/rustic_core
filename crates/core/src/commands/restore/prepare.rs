@@ -739,7 +739,12 @@ impl<'a> Prepare<'a> {
         }
         let how = super::compared(opts);
         let root = osattrs::is_root();
-        let filled = std::fs::read_dir(dest_path).is_ok_and(|mut d| d.next().is_some());
+        // What can't be listed can have something in it: a directory that may
+        // only be entered. And a file is something.
+        let filled = std::fs::read_dir(dest_path).map_or_else(
+            |err| err.kind() != std::io::ErrorKind::NotFound,
+            |mut dir| dir.next().is_some(),
+        );
         let may_alias = filled;
         let canonical_dest = may_alias.then(|| dest_path.canonicalize().ok()).flatten();
         Self {
@@ -1230,7 +1235,7 @@ impl<'a> Prepare<'a> {
         }
         let others = match place.mounted {
             Some(file) => self.outside.contains(&file),
-            None => place.exists && place.is_shared(),
+            None => place.is_shared(),
         };
         if self.opts.exact && others {
             if let Some(key) = super::hardlink_key(node, &self.places.contents, 0)

@@ -871,6 +871,78 @@ fn test_restore_exact_over_a_mounted_file_linked_since(
     Ok(())
 }
 
+/// BackOtter (QA 32): with `--exact`, what the destination has under a name
+/// of the snapshot's, and by another outside, stays as it is there, contents,
+/// mode and times, whatever is restored to: a file, by a symlink that leads
+/// to it too, or a directory, one that can't be listed too. Over a file, and
+/// into such a directory, the restore wrote to both names, without a word.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_exact_into_each_kind_of_destination(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let chmod = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    let source = tempdir()?;
+    for name in ["linked", "single"] {
+        let file = source.path().join(name);
+        fs::write(&file, "as backed up")?;
+        chmod(&file, 0o640)?;
+        filetime::set_file_mtime(&file, filetime::FileTime::from_unix_time(2000, 0))?;
+    }
+    let [linked, other] = ["linked", "other"].map(|name| source.path().join(name));
+    fs::hard_link(linked, other)?;
+    let repo = backed_up(set_up_repo?, source.path())?;
+
+    let opts = RestoreOptions::default().exact(true);
+    for kind in ["file", "symlink", "missing", "unlisted", "empty", "filled"] {
+        for (name, data) in ["linked", "single"]
+            .into_iter()
+            .flat_map(|name| [(name, "written to since"), (name, "as backed up")])
+        {
+            let case = format!("{kind}, {name}, {data}");
+            let top = tempdir()?;
+            let [outside, live, real] = ["outside", "live", "real"].map(|n| top.path().join(n));
+            fs::write(&outside, data)?;
+            chmod(&outside, 0o600)?;
+            filetime::set_file_mtime(&outside, filetime::FileTime::from_unix_time(1000, 0))?;
+            fs::create_dir(&live)?;
+            let file = live.join(name);
+            match kind {
+                "missing" | "empty" => {}
+                "symlink" => {
+                    fs::hard_link(&outside, &real)?;
+                    symlink(&real, &file)?;
+                }
+                _ => fs::hard_link(&outside, &file)?,
+            }
+            let (path, dest) = match kind {
+                "unlisted" | "empty" | "filled" => ("latest:test".to_string(), &live),
+                _ => (format!("latest:test/{name}"), &file),
+            };
+            let node = repo.node_from_snapshot_path(&path, |_| true)?;
+            let nodes: rustic_core::RusticResult<Vec<_>> =
+                repo.ls(&node, &LsOptions::default())?.collect();
+            chmod(&live, if kind == "unlisted" { 0o311 } else { 0o755 })?;
+            let restored = restore_nodes(&repo, dest, opts, false, &nodes?);
+            let listed = fs::read_dir(&live).is_ok();
+            chmod(&live, 0o755)?;
+            assert_eq!(restored?[3], u64::from(!listed), "{case}");
+
+            for (path, data, mode, mtime) in [
+                (&outside, data, 0o600, 1000),
+                (&file, "as backed up", 0o640, 2000),
+            ] {
+                assert_eq!(fs::read_to_string(path)?, data, "{case}");
+                let m = fs::metadata(path)?;
+                assert_eq!((m.mode() & 0o777, m.mtime()), (mode, mtime), "{case}");
+            }
+            assert_eq!(fs::metadata(&outside)?.nlink(), 1, "{case}");
+            assert_eq!(file.is_symlink(), kind == "symlink", "{case}");
+        }
+    }
+    Ok(())
+}
+
 /// BackOtter (QA 32): with `--exact`, a file that is mounted at names of
 /// the snapshot's, and has all of its own outside the destination, is left
 /// as it is, an error for each name: nothing can take its place, and the
@@ -899,6 +971,11 @@ fn test_restore_exact_over_a_file_from_outside(set_up_repo: Result<RepoOpen>) ->
     let opts = RestoreOptions::default().exact(true);
     let restored = restore_nodes(&repo, &dest, opts, false, &nodes)?;
     assert_eq!(restored[3], 2);
+    // And where one of them is all there is to restore to.
+    let x = repo.node_from_snapshot_path("latest:test/x", |_| true)?;
+    let one = [(PathBuf::new(), x)];
+    let restored = restore_nodes(&repo, &source.join("x"), opts, false, &one)?;
+    assert_eq!(restored, [0, 0, 0, 1]);
     assert_eq!(fs::read_to_string(dir.join("a"))?, "written to since");
     Ok(())
 }
@@ -2980,7 +3057,8 @@ fn restore_or_fail(
     dry_run: bool,
     nodes: &[(PathBuf, rustic_core::repofile::Node)],
 ) -> Result<([u64; 4], u64)> {
-    let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
+    let one_file = matches!(nodes, [(_, node)] if node.is_file());
+    let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, one_file)?;
     let ls = nodes.iter().cloned().map(Ok);
     let there = entries(dir)?;
     let mut plan = repo.prepare_restore(&opts, ls.clone(), &dest, true)?;

@@ -196,6 +196,8 @@ impl LocalDestination {
         let is_dir = path.ends_with('/');
         let path: PathBuf = path.into();
         let is_file = path.is_file() || (!path.is_dir() && !is_dir && expect_file);
+        // BackOtter
+        let path = if is_file { file_path(path) } else { path };
 
         // FIXME: Refactor logic to avoid duplication
         if create {
@@ -1225,6 +1227,20 @@ pub(crate) fn close_file(file: File) -> std::io::Result<()> {
     Ok(())
 }
 
+/// BackOtter: the path that the restore goes by for the file `path`, its
+/// destination: the file's own where a symlink leads to it, so that all it
+/// looks at, replaces (`--exact`) and sets is the file, and one that says
+/// which directory it is in (`./NAME`), as it looks at that too.
+fn file_path(path: PathBuf) -> PathBuf {
+    if path.is_symlink() && path.is_file() {
+        return path.canonicalize().unwrap_or(path);
+    }
+    if path.parent() == Some(Path::new("")) {
+        return Path::new(".").join(path);
+    }
+    path
+}
+
 /// Hardlink `filename` to `source`, replacing a different entry that sits at `filename`.
 ///
 /// # Arguments
@@ -1357,6 +1373,31 @@ mod tests {
             fs::read_to_string(temp.path().join("real/canonical"))?,
             "restored"
         );
+        Ok(())
+    }
+
+    /// BackOtter (QA 32): a file is restored to by the path that it has
+    /// itself, which says what directory it is in.
+    #[test]
+    #[cfg(not(windows))]
+    fn path_of_a_file() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let top = temp.path().canonicalize()?;
+        let [file, link, none, dir] = ["file", "link", "none", "dir"].map(|name| top.join(name));
+        fs::write(&file, "")?;
+        fs::create_dir(&dir)?;
+        symlink("file", &link)?;
+        let (bare, there) = (Path::new("no such file"), Path::new("./no such file"));
+        for (dest, path) in [
+            (&*file, &*file),
+            (&link, &file),
+            (&none, &none),
+            (&dir, &dir),
+            (bare, there),
+        ] {
+            let dest = LocalDestination::new(dest.to_str().unwrap(), false, true)?;
+            assert_eq!(dest.path("")?, path);
+        }
         Ok(())
     }
 
