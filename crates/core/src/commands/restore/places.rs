@@ -283,6 +283,12 @@ impl Place {
         }
     }
 
+    /// Whether what is there comes with the link of another name, a later one
+    /// of a hard-linked file with the same contents, or stays as it is.
+    pub(super) fn gets_link(self) -> bool {
+        self.is_right() && self.linked
+    }
+
     /// Whether the file that it is a name of is there by a name that isn't
     /// linked to another: the first on another volume. [`Self::others`] has
     /// none.

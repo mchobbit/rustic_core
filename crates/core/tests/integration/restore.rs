@@ -2375,6 +2375,174 @@ fn test_restore_link_at_the_place_of_an_unread_file(set_up_repo: Result<RepoOpen
     Ok(())
 }
 
+/// BackOtter (QA 32+62): a file that couldn't be restored doesn't take the
+/// place of one that was. `a` and `b` have the same contents, `b` can't be
+/// written, and `d/x`, linked to `a`, and `e/x`, a name of `b`, lead to one
+/// place, which the plan doesn't know (here `e` is a symlink to `d` since; a
+/// case-insensitive directory does it too). The link to `b` came last, and
+/// `d/x` had what `b` has, without a word. Not as root, who may write `b`.
+#[rstest]
+#[cfg(not(windows))]
+fn test_restore_no_link_to_an_unwritten_file_over_a_right_one(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let (source, target) = (tempdir()?, tempdir()?);
+    let (s, t) = (source.path(), target.path().join("test"));
+    for (name, dir, mode) in [("a", "d", 0o600), ("b", "e", 0o644)] {
+        fs::write(s.join(name), "the same")?;
+        fs::set_permissions(s.join(name), fs::Permissions::from_mode(mode))?;
+        fs::create_dir(s.join(dir))?;
+        fs::hard_link(s.join(name), s.join(dir).join("x"))?;
+    }
+    let repo = backed_up(set_up_repo?, s)?;
+    fs::create_dir(&t)?;
+    fs::write(t.join("b"), "read-only")?;
+    fs::set_permissions(t.join("b"), fs::Permissions::from_mode(0o444))?;
+
+    let opts = RestoreOptions::default();
+    let nodes = latest_nodes(&repo)?;
+    let ls = nodes.iter().cloned().map(Ok);
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    fs::remove_dir(t.join("e"))?;
+    symlink("d", t.join("e"))?;
+    test_log::capture();
+    let err = repo.restore(plan, &opts, ls, &dest);
+    let err = err.expect_err("b not restored").to_string();
+
+    assert!(err.contains("`1` files could not be restored"), "{err}");
+    let [a, x] = ["a", "d/x"].map(|name| fs::metadata(t.join(name)));
+    let (a, x) = (a?, x?);
+    assert_eq!(fs::read_to_string(t.join("d/x"))?, "the same");
+    assert_eq!((x.ino(), a.mode() & 0o7777), (a.ino(), 0o600));
+    assert_eq!(a.modified()?, fs::metadata(s.join("a"))?.modified()?);
+    let said = test_log::lines("restore test/e/x: ");
+    let said: Vec<_> = said.iter().map(|(_, line)| line.as_str()).collect();
+    let want = "restore test/e/x: not linked to test/b, which couldn't be restored";
+    assert_eq!(said, [want]);
+    Ok(())
+}
+
+/// BackOtter (QA 32+62): a file whose contents were to come to its place with
+/// the hard link of another name, by another path (`m` is `d`, mounted, and
+/// `o` is `n`), is an error where that link isn't made, and gets no times: it
+/// had them on the wrong contents, without a word, and the next restore took
+/// it for right. Nor is another name linked to it. No link is made to `b`,
+/// which can't be read, nor to `e/c`, whose place is `a/c`'s since the plan.
+/// One with the right contents there already (`m/v`) gets its metadata.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_contents_that_come_with_a_link_not_made(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let name = "test_restore_contents_that_come_with_a_link_not_made";
+    let make = |dir: &Path| -> Result<()> {
+        let t = dir.join("test");
+        for (name, data) in [
+            ("a/c", "of a"),
+            ("d/v", "the same"),
+            ("d/x", "too old!"),
+            ("from-b", "the same"),
+            ("from-e", "of e"),
+            ("n/w", "old"),
+        ] {
+            fs::create_dir_all(t.join(name).parent().expect("in a directory"))?;
+            fs::write(t.join(name), data)?;
+        }
+        Ok(())
+    };
+    let mounts = [("test/d", "test/m"), ("test/n", "test/o")];
+    let Some(dir) = in_bind_mounts(name, make, &mounts)? else {
+        return Ok(());
+    };
+    let (source, t) = (tempdir()?, dir.join("test"));
+    let s = source.path();
+    for name in ["a", "d", "e", "m", "n", "o"] {
+        fs::create_dir(s.join(name))?;
+    }
+    for (name, data) in [
+        ("a/c", "of a"),
+        ("b", "the same"),
+        ("e/c", "of e"),
+        ("from-b", "the same"),
+        ("from-e", "of e"),
+        ("m/v", "the same"),
+        ("m/x", "the same"),
+        ("o/w", "of e"),
+    ] {
+        fs::write(s.join(name), data)?;
+    }
+    for (name, other) in [
+        ("b", "d/v"),
+        ("b", "d/x"),
+        ("e/c", "n/w"),
+        ("m/v", "m/w"),
+        ("m/x", "m/y"),
+        ("o/w", "o/z"),
+    ] {
+        fs::hard_link(s.join(name), s.join(other))?;
+    }
+    fs::set_permissions(s.join("m/v"), fs::Permissions::from_mode(0o600))?;
+    let repo = backed_up(set_up_repo?, s)?;
+
+    // b's contents are to come from `from-b`, which has others by then.
+    let opts = RestoreOptions::default();
+    let nodes = latest_nodes(&repo)?;
+    let ls = nodes.iter().cloned().map(Ok);
+    let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    fs::write(t.join("from-b"), "not same")?;
+    fs::remove_dir(t.join("e"))?;
+    std::os::unix::fs::symlink("a", t.join("e"))?;
+    test_log::capture();
+    let err = repo.restore(plan, &opts, ls, &dest);
+    let err = err.expect_err("b and e/c not restored").to_string();
+
+    assert!(err.contains("`2` files could not be restored"), "{err}");
+    let lost = "contents not restored by another path to it";
+    for (name, want) in [
+        ("d/v", "not linked to test/b, which couldn't be restored"),
+        ("d/x", "not linked to test/b, which couldn't be restored"),
+        ("m/x", lost),
+        ("m/y", "not linked to test/m/x, which couldn't be restored"),
+        ("n/w", "not linked to test/e/c, which couldn't be restored"),
+        ("o/w", lost),
+        ("o/z", "not linked to test/o/w, which couldn't be restored"),
+    ] {
+        let said = test_log::lines(&format!("restore test/{name}: "));
+        assert!(
+            said.len() == 1 && said[0].1.contains(want),
+            "{name}: {said:?}"
+        );
+    }
+    for (name, old) in [("m/x", "too old!"), ("o/w", "old")] {
+        assert_eq!(fs::read_to_string(t.join(name))?, old);
+        let [there, want] = [&t, s].map(|dir| fs::metadata(dir.join(name)));
+        assert_ne!(there?.modified()?, want?.modified()?, "{name}");
+    }
+    for name in ["m/y", "o/z"] {
+        assert!(!t.join(name).exists(), "{name}: a link to old contents");
+    }
+    let [there, want] = [&t, s].map(|dir| fs::metadata(dir.join("m/w")));
+    let (there, want) = (there?, want?);
+    assert_eq!(fs::read_to_string(t.join("m/v"))?, "the same");
+    assert_eq!(there.modified()?, want.modified()?);
+    assert_eq!(there.mode() & 0o7777, 0o600);
+    assert_eq!(there.ino(), fs::metadata(t.join("m/v"))?.ino());
+    for name in ["m/v", "m/w"] {
+        let said = test_log::lines(&format!("restore test/{name}: "));
+        assert!(said.is_empty(), "{said:?}");
+    }
+    Ok(())
+}
+
 /// BackOtter (QA 32+62): a hard link that isn't made, as the file's first
 /// name couldn't be restored, leaves what is at its place: here another file
 /// of the snapshot's, as if an earlier version had linked them. So does a

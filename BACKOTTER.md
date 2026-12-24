@@ -1492,7 +1492,11 @@ that either program restores what the other backed up.
   link that can't be broken under `--exact`, or made, as something is
   mounted on the entry by another path) is an error by each path to it, and
   none sets the snapshot's times there, by which the next restore would take
-  it for right (QA 32). The later names of a hard-linked file whose contents
+  it for right (QA 32); a file whose contents were to come there with the
+  link of another name neither, where that isn't made as its first name
+  couldn't be restored. And no name is linked to such a file where another
+  file of the snapshot's, with the same contents, has the place and was
+  restored (QA 32+62). The later names of a hard-linked file whose contents
   can't be written say nothing, as before.
 - `--dry-run` says what the restore does then, with its figures and errors
   (QA 32): what that has removed by the time it comes to a name (a symlink

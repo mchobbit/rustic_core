@@ -1183,6 +1183,17 @@ impl<'a> Prepare<'a> {
             // below.
             let own = matches!(place.there, There::Mounted(_) | There::Same(_));
             if own || !self.opts.exact {
+                // Where the link isn't made, the metadata pass has to know
+                // whether what is there is right already. A name on a
+                // read-only mount may come before the link, and nothing can
+                // be set on it by this path.
+                if place.gets_link()
+                    && !self.dry_run
+                    && !self.places.volumes.is_read_only(path)
+                    && !plan.is_there(self.dest, node, path, repo, self.opts)?
+                {
+                    _ = self.linked_elsewhere.insert(path.to_path_buf());
+                }
                 self.places.hold(target, place);
                 return Ok(());
             }

@@ -919,6 +919,22 @@ fn restore_metadata(
         let own = |there: Inode| written.failed_inodes.contains(&there.key());
         written.failed.contains(path) && !inode_of(path).map_or(cfg!(not(unix)), own)
     };
+    // BackOtter (QA 32+62): whether what is at the name `path` of the file
+    // `node` has its contents: a file of the snapshot's that was restored.
+    let is_right = |path: &Path, node: &Node| {
+        inode_of(path).is_some_and(|there| {
+            let held = written.held.get(&there.key());
+            held.is_some_and(|held| written.contents.may_be(*held, node))
+                && !written.failed_inodes.contains(&there.key())
+        })
+    };
+    // BackOtter (QA 32+62): whether the contents of the file `path` were to
+    // come with the link of another name to its place, which wasn't made.
+    let has_no_link = |path: &Path, node: &Node, not_linked: &BTreeSet<u64>| {
+        written.linked_elsewhere.contains(path)
+            && !is_right(path, node)
+            && inode_of(path).is_none_or(|there| not_linked.contains(&there.key()))
+    };
     // BackOtter (QA 32): the later names of hard-linked files that are linked
     // by another path to their place, with the first, and the inodes that are
     // at places where no link could be made.
@@ -1043,7 +1059,12 @@ fn restore_metadata(
             && let Some(canonical) = hardlink_candidates.get(&key)
             && canonical != &path
         {
-            let gone = is_gone(canonical);
+            // BackOtter (QA 32+62): nor does a link to a file that couldn't
+            // be restored take the place of one that was, by another name
+            // that leads there.
+            let gone = is_gone(canonical)
+                || has_no_link(canonical, &node, &not_linked)
+                || is_lost(canonical) && is_right(&path, &node);
             if gone || is_left(canonical, &node, &not_linked) {
                 error!(
                     "restore {}: not linked to {}, which {}",
@@ -1097,6 +1118,11 @@ fn restore_metadata(
                 path.display()
             );
             pass.tally.always();
+            continue;
+        } else if node.is_file() && has_no_link(&path, &node, &not_linked) {
+            // BackOtter (QA 32+62): what is there is an old file, and gets no
+            // times by which the next restore would take it for this one.
+            lost_elsewhere(&path, &mut pass.tally);
             continue;
         }
 
@@ -2032,8 +2058,10 @@ pub struct RestorePlan {
     /// BackOtter: how many of them have another file's contents, as their
     /// place is that one's: the restore fails for them.
     left_out: usize,
-    /// BackOtter: the later names of hard-linked files whose place another
-    /// name leads to by another path, and is linked to the first there.
+    /// BackOtter: the names whose place another name leads to by another
+    /// path, a later one of a hard-linked file with the same contents, which
+    /// is linked to its first name there. A name that isn't a later one
+    /// itself only where it isn't there with its contents yet.
     linked_elsewhere: BTreeSet<PathBuf>,
     /// BackOtter: what the files were read with.
     contents: Contents,
@@ -2203,6 +2231,26 @@ impl RestorePlan {
             has_unmatched,
             open: open_file.is_some(),
         }))
+    }
+
+    /// BackOtter: whether the file `file` is there with its contents, at
+    /// `name`, by [`Self::match_file`]: it is neither planned nor counted.
+    fn is_there<S: IndexedFull>(
+        &mut self,
+        dest: &LocalDestination,
+        file: &Node,
+        name: &Path,
+        repo: &Repository<S>,
+        opts: RestoreOptions,
+    ) -> RusticResult<bool> {
+        let counted = self.matched_size;
+        let name = name.to_path_buf();
+        let matched = self.match_file(Some(dest), file, name, repo, opts.verify_existing)?;
+        self.matched_size = counted;
+        Ok(match matched {
+            FileMatch::Existing => true,
+            FileMatch::Blobs(matched) => !matched.changes(),
+        })
     }
 
     /// Adds the file `file`, matched by [`Self::match_file`], to
