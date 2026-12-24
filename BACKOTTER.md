@@ -1462,12 +1462,14 @@ that either program restores what the other backed up.
   blobs cut otherwise for one path: nothing is lost. The plan knows what is
   where by device and inode, and where the system says which subvolume a
   file is in (btrfs, bcachefs, an overlay with a layer on either), by that
-  and its birth time (`osattrs::Inode`, `restore/places.rs`), and the writer
-  asks again for each file it opens (`FilesWriter::claim`), so also where
-  the names differ by case and nothing was there: then the one whose blob is
-  written first has the place. `--delete` and `--exact` leave what the
-  snapshot has by another path; where that is below a directory that the
-  snapshot hasn't got, this one can't go, an error.
+  and its birth time (`osattrs::Inode`, `restore/places.rs`); a directory of
+  such an overlay by its path there, as the first change in it gives it
+  another of both. And the writer asks again for each file it opens
+  (`FilesWriter::claim`), so also where the names differ by case and nothing
+  was there: then the one whose blob is written first has the place.
+  `--delete` and `--exact` leave what the snapshot has by another path;
+  where that is below a directory that the snapshot hasn't got, this one
+  can't go, an error.
 - A hard link that can't be made, as the name is on another file system,
   subvolume or mount in the destination than the first, or as the system
   refuses it (into a directory with another project ID or encryption policy,
@@ -1495,9 +1497,10 @@ that either program restores what the other backed up.
   a file can be cloned. Under `--exact` a file with other names is taken to
   be cloned on btrfs, bcachefs and XFS, and written whole elsewhere, where
   one that can't be on those (an XFS without reflinks, a no-copy-on-write
-  file), or can on others (ZFS), has other figures; and what `--clone-from`
-  clones counts as written. Nor that an overlay gives a file with other
-  names in a lower layer an inode of its own.
+  file), or can on others (ZFS, an overlay over one of them), has other
+  figures; and what `--clone-from` clones counts as written. Nor that an
+  overlay gives a file with other names in a lower layer an inode of its
+  own.
 - Limits of all this: FreeBSD's nullfs mounts aren't seen (their files have
   a device number of their own), so written to as before, nor, but on Linux,
   that a single file is mounted: under `--exact` its hard links can't be

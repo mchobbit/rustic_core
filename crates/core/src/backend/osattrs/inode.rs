@@ -177,6 +177,23 @@ impl Inode {
         (device, mount, subvolume).hash(&mut hasher);
         hasher.finish()
     }
+
+    /// Whether [`Self::key`] doesn't tell it, a directory at `path`, for
+    /// long: on an overlay whose layers' subvolumes show, the first change in
+    /// a directory of a lower one gives it another, as it is copied to the
+    /// upper one. Its numbers alone stay, but others there can have them too.
+    pub(crate) fn may_change(&self, path: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            const OVERLAYFS_SUPER_MAGIC: u32 = 0x794c_7630;
+            self.subvolume != 0 && fs_type(path) == Some(OVERLAYFS_SUPER_MAGIC)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            _ = path;
+            false
+        }
+    }
 }
 
 /// The type of the file system `path` is on (`statfs(2)`'s `f_type`).

@@ -620,7 +620,7 @@ impl Places {
             return !self.has_dir(path);
         };
         if there.is_dir {
-            return !self.dirs.contains_key(&there.key());
+            return !self.dirs.contains_key(&self.dir_key(path, &there));
         }
         let is = self.look(Some(there), entry, None).0;
         if matches!(is, There::Same(_) | There::Mounted(_)) {
@@ -820,10 +820,20 @@ impl Places {
             }
         }
         if let Some(there) = Inode::behind(dir).filter(|there| there.is_dir) {
-            return (there.key(), true);
+            return (self.dir_key(dir, &there), true);
         }
         let key = known.or_else(above).map_or_else(|| hash_of(&dir), entry);
         (key, false)
+    }
+
+    /// The key of the directory `there`, at `dir`, which stays the same
+    /// whatever the restore does in it: its inode's, or its path's in its
+    /// file system, where that may change ([`Inode::may_change`]).
+    fn dir_key(&self, dir: &Path, there: &Inode) -> u64 {
+        let mounts = self.volumes.mounts.as_ref();
+        let mounts = mounts.filter(|_| there.may_change(dir));
+        let path = mounts.and_then(|mounts| mounts.path_in(there, dir));
+        path.map_or_else(|| there.key(), |path| hash_of(&path))
     }
 }
 

@@ -69,6 +69,16 @@ impl Mounts {
         })
     }
 
+    /// What tells the directory `there`, at `dir`, or where a symlink there
+    /// leads to, from any other as long as none is renamed: its file system's
+    /// device number, and its path in that. `None` if its mount isn't known.
+    pub(crate) fn path_in(&self, there: &Inode, dir: &Path) -> Option<(&[u8], PathBuf)> {
+        let mount = self.0.get(&there.mount)?;
+        let dir = dir.canonicalize().ok()?;
+        let below = dir.strip_prefix(&mount.at).ok()?;
+        Some((&mount.device, mount.root.join(below)))
+    }
+
     /// Whether `there` can't be written by the path that leads to it here, as
     /// that is mounted read-only.
     pub(crate) fn is_read_only(&self, there: &Inode) -> bool {
@@ -160,6 +170,26 @@ mod tests {
         ] {
             assert_eq!(unescaped(text.as_bytes()), Path::new(path));
         }
+    }
+
+    /// QA 32: a directory is told from others by its path in its file system,
+    /// whatever path leads to it here.
+    #[test]
+    fn directories_by_their_paths() {
+        let scratch = tempfile::tempdir().unwrap();
+        let [below, link] = ["a/b", "link"].map(|name| scratch.path().join(name));
+        std::fs::create_dir_all(&below).unwrap();
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        let mounts = Mounts::read();
+        let path_in = |dir: &Path| mounts.path_in(&Inode::behind(dir)?, dir);
+        // Before Linux 5.8 a directory doesn't say on which mount it is.
+        let Some((device, top)) = path_in(scratch.path()) else {
+            assert_eq!(Inode::at(&below).unwrap().mount, 0);
+            return;
+        };
+        let expected = Some((device, top.join("a/b")));
+        assert_eq!(path_in(&below), expected);
+        assert_eq!(path_in(&link.join("b")), expected);
     }
 
     /// QA 32: where one mount has what another shows: the same, what is
