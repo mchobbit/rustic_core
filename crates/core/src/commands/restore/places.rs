@@ -27,13 +27,19 @@ use walkdir::WalkDir;
 use super::RestoreOptions;
 use crate::backend::{
     node::{Node, generic_attributes::UNIX_BIRTHTIME},
-    osattrs::{self, Inode},
+    osattrs::{self, Inode, may_clone},
 };
 
 fn hash_of(value: &impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+/// BackOtter: the key of the entry `name` in the directory with the key
+/// `dir`.
+fn entry_in(dir: u64, name: &OsStr) -> u64 {
+    hash_of(&(dir, name))
 }
 
 /// BackOtter: what stands for the path `path` in the snapshot in
@@ -230,6 +236,19 @@ impl Place {
     }
 }
 
+/// BackOtter: what a restore would have removed from the destination by now,
+/// to put something of the snapshot's there, but with `--dry-run` hasn't.
+#[derive(Debug, Default)]
+struct Gone {
+    /// The entries, by their keys; and whether a clone of the file that was
+    /// there is in its place (a hard link broken).
+    entries: BTreeMap<u64, bool>,
+    /// How many names each file lost so, by [`Inode::key`].
+    names: BTreeMap<u64, u64>,
+    /// Whether the files on a volume can be cloned, by [`Inode::on`].
+    clones: BTreeMap<(u64, u64, u64), bool>,
+}
+
 /// BackOtter: the places of the destination that names of the snapshot came
 /// to so far, in the plan's walk ([`self`]).
 #[derive(Debug, Default)]
@@ -239,9 +258,14 @@ pub(super) struct Places {
     /// file is there before the writer makes it, which is left to see that a
     /// case-insensitive directory takes two names for one.
     on: bool,
-    /// The directory of the last name, and its key ([`Self::dir_key`]): the
-    /// next name is mostly in it too.
-    last: (PathBuf, u64),
+    /// The destination's own path.
+    dest: PathBuf,
+    /// The directory of the last name, and what [`Self::dir_at`] says of it:
+    /// the next name is mostly in it too.
+    last: (PathBuf, (u64, bool)),
+    /// With `--dry-run`, what would be gone: what is there is taken for what
+    /// the restore would find ([`Self::by_now`]).
+    gone: Option<Gone>,
     /// When the backup began, if known.
     start: Option<Timestamp>,
     pub(super) contents: Contents,
@@ -278,16 +302,18 @@ type Listed = (PathBuf, BTreeMap<String, Vec<OsString>>);
 impl Places {
     /// For a restore with `opts` into the destination `dest`, which has files
     /// before the writer makes any (`filled`) or hasn't.
-    pub(super) fn new(dest: &Path, filled: bool, opts: RestoreOptions) -> Self {
+    pub(super) fn new(dest: &Path, filled: bool, opts: RestoreOptions, dry_run: bool) -> Self {
         let mut places = Self {
             on: filled && cfg!(unix),
+            dest: dest.to_path_buf(),
+            gone: dry_run.then(Gone::default),
             start: opts.backup_start,
             names: opts.exact.then(BTreeMap::new),
             ..Self::default()
         };
         if places.on {
             places.volumes.begin_at(Path::new(""), dest);
-            places.last = (dest.to_path_buf(), places.dir_key(dest));
+            places.last = (dest.to_path_buf(), places.dir_at(dest));
         }
         places
     }
@@ -299,9 +325,12 @@ impl Places {
         if !self.on {
             return;
         }
-        self.volumes.begin_at(path, target);
+        let (key, is_there) = self.dir_at(target);
+        if is_there {
+            self.volumes.begin_at(path, target);
+        }
         let inode = node.meta.inode;
-        _ = (self.dirs.entry(self.dir_key(target)))
+        _ = (self.dirs.entry(key))
             .and_modify(|(first, one)| {
                 *one = Some(one.unwrap_or(true) && inode != 0 && inode == *first);
             })
@@ -312,7 +341,7 @@ impl Places {
     /// destination, and had it at backup: what the snapshot has below both
     /// by one name was one entry then too.
     pub(super) fn was_one(&self, target: &Path) -> bool {
-        let dirs = target.ancestors().skip(1).map(|dir| self.dir_key(dir));
+        let dirs = target.ancestors().skip(1).map(|dir| self.dir_at(dir).0);
         let mut one = dirs.filter_map(|dir| self.dirs.get(&dir)?.1).peekable();
         one.peek().is_some() && one.all(|one| one)
     }
@@ -340,23 +369,17 @@ impl Places {
         if !self.on {
             return place;
         }
-        if let Some(dir) = target.parent().filter(|dir| *dir != self.last.0) {
-            self.last = (dir.to_path_buf(), self.dir_key(dir));
-        }
-        let there = Inode::at(target).filter(|there| !there.is_dir);
+        let there = self.enter(target).filter(|there| !there.is_dir);
         place.mounted = there.filter(|there| there.mounted).map(|there| there.key());
         if place.mounted.is_some() {
             // No link leads to it or from it.
             self.volumes.begin(path, hash_of(&path));
         } else {
-            place.entry = match there {
-                Some(there) if !seen => (self.name_there(target, there))
-                    .and_then(|name| self.entry_key(&target.with_file_name(name))),
-                _ => self.entry_key(target),
-            };
-            place.has_entry = there.is_some() && place.entry.is_some();
-            self.count_name(there, place.entry);
+            place.entry = self.find_entry(target, there, seen);
         }
+        let there = self.by_now(target, there, place.entry);
+        place.has_entry = there.is_some() && place.entry.is_some();
+        self.count_name(there, place.entry);
         (place.there, place.linked) = self.look(there, place.entry, Some(place.source));
         place
     }
@@ -387,7 +410,7 @@ impl Places {
     ) -> BTreeSet<u64> {
         // How many names of each aren't known, by its entry.
         let mut left = BTreeMap::new();
-        for there in mounted.iter().filter_map(|target| Inode::at(target)) {
+        for there in mounted.iter().filter_map(|target| self.there(target, None)) {
             let key = there.key();
             let names = match self.names.as_ref().and_then(|names| names.get(&key)) {
                 Some((names, known)) => names.saturating_sub(*known),
@@ -411,7 +434,8 @@ impl Places {
         let extra = extra.iter().flat_map(|(path, _)| WalkDir::new(path));
         let extra = extra.filter_map(|entry| {
             let path = entry.ok()?.into_path();
-            let there = Inode::at(&path).filter(|there| !there.is_dir && !there.mounted)?;
+            let there =
+                (self.there(&path, None)).filter(|there| !there.is_dir && !there.mounted)?;
             Some((path, there.entry()))
         });
         let mut seen = BTreeSet::new();
@@ -462,7 +486,8 @@ impl Places {
         if !self.on || place.linked {
             return;
         }
-        let there = Inode::at(target).filter(|there| !there.is_dir);
+        let there = self.there(target, Some(&place));
+        let there = there.filter(|there| !there.is_dir);
         if there.is_none_or(|there| there.links > 1) {
             self.hold_entry(place, false);
         }
@@ -524,13 +549,15 @@ impl Places {
         if !self.on {
             return true;
         }
-        let Some(there) = Inode::at(path) else {
-            return true;
+        let there = self.enter(path);
+        let entry = self.entry_key(path);
+        let Some(there) = self.by_now(path, there, entry) else {
+            return !self.has_dir(path);
         };
         if there.is_dir {
             return !self.dirs.contains_key(&there.key());
         }
-        let is = self.look(Some(there), self.entry_key(path), None).0;
+        let is = self.look(Some(there), entry, None).0;
         if matches!(is, There::Same(_) | There::Mounted(_)) {
             return false;
         }
@@ -541,11 +568,149 @@ impl Places {
         true
     }
 
+    /// Removes what is at `path` with `remove`, given a path to it that the
+    /// system takes. With `--dry-run` nothing is removed
+    /// ([`Self::would_remove`]).
+    ///
+    /// # Errors
+    ///
+    /// * If it couldn't be removed.
+    pub(super) fn remove(
+        &mut self,
+        path: &Path,
+        remove: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if self.gone.is_some() {
+            return self.would_remove(path, false);
+        }
+        // BackOtter: past PATH_MAX, through a short path to it.
+        remove(&walkdir::short_path(path))
+    }
+
+    /// With `--dry-run`, what is at `path` by now, if anything is, is gone
+    /// for the rest of the plan; or a clone of the file, with one name, is
+    /// there (`clone`), if it can be cloned ([`may_clone`]).
+    ///
+    /// # Errors
+    ///
+    /// * If the restore can't remove it: it is a mount point, or a directory
+    ///   with something in it.
+    pub(super) fn would_remove(&mut self, path: &Path, clone: bool) -> std::io::Result<()> {
+        use std::io::ErrorKind::{DirectoryNotEmpty, ResourceBusy};
+
+        let there = self.enter(path);
+        let entry = self.find_entry(path, there, false);
+        let there = self.by_now(path, there, entry);
+        let dir = there.filter(|there| there.is_dir);
+        let dir = dir.map(|_| self.dir_at(path).0);
+        let (Some(there), Some(entry), Some(gone)) = (there, entry, &mut self.gone) else {
+            return Ok(());
+        };
+        if there.mounted {
+            return Err(ResourceBusy.into());
+        }
+        if let Some(dir) = dir {
+            for left in std::fs::read_dir(walkdir::short_path(path))? {
+                let left = entry_in(dir, &left?.file_name());
+                if gone.entries.get(&left) != Some(&false) {
+                    return Err(DirectoryNotEmpty.into());
+                }
+            }
+        } else {
+            *gone.names.entry(there.key()).or_default() += 1;
+        }
+        let can = clone && *(gone.clones.entry(there.on())).or_insert_with(|| may_clone(path));
+        _ = gone.entries.insert(entry, can);
+        Ok(())
+    }
+
+    /// Whether something is mounted at `target` itself.
+    pub(super) fn is_mounted(&self, target: &Path) -> bool {
+        self.there(target, None).is_some_and(|there| there.mounted)
+    }
+
+    /// Whether what the walk saw at `target`, or finds there now, is there
+    /// by now.
+    pub(super) fn is_left(&mut self, target: &Path) -> bool {
+        if (self.gone.as_ref()).is_none_or(|gone| gone.entries.is_empty()) {
+            return true;
+        }
+        let there = self.enter(target);
+        let entry = self.find_entry(target, there, false);
+        self.by_now(target, there, entry).is_some()
+    }
+
+    /// Whether the snapshot has the directory `target`, by this path or
+    /// another: with `--dry-run`, one that the restore would have made too.
+    pub(super) fn has_dir(&self, target: &Path) -> bool {
+        self.on && self.dirs.contains_key(&self.dir_at(target).0)
+    }
+
+    /// Whether something is at `target` by now, whose place is `place`. Where
+    /// this doesn't look, what the walk saw or found.
+    pub(super) fn is_there(&self, target: &Path, place: &Place) -> bool {
+        if self.on {
+            self.there(target, Some(place)).is_some()
+        } else {
+            place.exists
+        }
+    }
+
+    /// What is at `target` by now, whose place is `place`, if it has one.
+    pub(super) fn there(&self, target: &Path, place: Option<&Place>) -> Option<Inode> {
+        let entry = place.and_then(|place| place.entry);
+        self.by_now(target, Inode::at(target), entry)
+    }
+
+    /// `there`, what is at `target`, with the entry `entry`, as the restore
+    /// finds it by now. With `--dry-run`, what it would have removed is gone,
+    /// as is all below that, and each file has the fewer names.
+    fn by_now(&self, target: &Path, there: Option<Inode>, entry: Option<u64>) -> Option<Inode> {
+        let Some(gone) = self.gone.as_ref().filter(|gone| !gone.entries.is_empty()) else {
+            return there;
+        };
+        if target.parent().is_some_and(|dir| !self.dir_at(dir).1) {
+            return None;
+        }
+        if let Some(entry) = entry.or_else(|| self.entry_key(target))
+            && let Some(cloned) = gone.entries.get(&entry)
+        {
+            return cloned.then(|| Inode::made(entry));
+        }
+        let mut there = there?;
+        let lost = gone.names.get(&there.key()).copied().unwrap_or(0);
+        there.links = there.links.saturating_sub(lost);
+        Some(there)
+    }
+
+    /// What is at `target`, in a directory that the next names are mostly in
+    /// too: nothing where that isn't there, or, with `--dry-run`, by now.
+    fn enter(&mut self, target: &Path) -> Option<Inode> {
+        if let Some(dir) = target.parent().filter(|dir| *dir != self.last.0) {
+            self.last = (dir.to_path_buf(), self.dir_at(dir));
+        }
+        let (_, (_, is_there)) = self.last;
+        is_there.then(|| Inode::at(target)).flatten()
+    }
+
+    /// The key of the entry that `target` leads to, and `there` is, if
+    /// anything: by that name, as the walk saw it (`seen`), or by one that
+    /// has to be looked for ([`Self::name_there`]).
+    fn find_entry(&mut self, target: &Path, there: Option<Inode>, seen: bool) -> Option<u64> {
+        match there {
+            Some(there) if !seen => {
+                let name = self.name_there(target, there)?;
+                self.entry_key(&target.with_file_name(name))
+            }
+            _ => self.entry_key(target),
+        }
+    }
+
     /// The key of the entry `target`, there or not by that name: its
     /// directory's, and the name.
     fn entry_key(&self, target: &Path) -> Option<u64> {
         let name = target.file_name()?;
-        Some(hash_of(&(self.dir_key(target.parent()?), name)))
+        Some(entry_in(self.dir_at(target.parent()?).0, name))
     }
 
     /// The name in its directory of `there`, what `target` leads to:
@@ -575,16 +740,31 @@ impl Places {
     }
 
     /// A key for the directory `dir`, or the one that a symlink there leads
-    /// to: its inode's, or, while nothing is there (`--dry-run`), its name's
-    /// in the directory above.
-    fn dir_key(&self, dir: &Path) -> u64 {
+    /// to: its inode's, or, while nothing is there (with `--dry-run`, by
+    /// now), its entry's. And whether it is there.
+    fn dir_at(&self, dir: &Path) -> (u64, bool) {
         if dir == self.last.0 {
             return self.last.1;
         }
-        match Inode::behind(dir) {
-            Some(there) if there.is_dir => there.key(),
-            _ => hash_of(&(dir.parent().map(|dir| self.dir_key(dir)), dir.file_name())),
+        let above = || Some((self.dir_at(dir.parent()?), dir.file_name()?));
+        let entry = |((above, _), name)| entry_in(above, name);
+        let mut known = None;
+        if let Some(gone) = &self.gone
+            && !gone.entries.is_empty()
+            && dir != self.dest
+        {
+            known = above();
+            if let Some(known) = known
+                && (!known.0.1 || gone.entries.contains_key(&entry(known)))
+            {
+                return (entry(known), false);
+            }
         }
+        if let Some(there) = Inode::behind(dir).filter(|there| there.is_dir) {
+            return (there.key(), true);
+        }
+        let key = known.or_else(above).map_or_else(|| hash_of(&dir), entry);
+        (key, false)
     }
 }
 
@@ -741,7 +921,7 @@ mod tests {
             ([[5, 7], [6, 7], [5, 7]], false, false),
             ([[0, 0], [0, 0], [0, 0]], false, false),
         ] {
-            let mut places = Places::new(top, true, RestoreOptions::default());
+            let mut places = Places::new(top, true, RestoreOptions::default(), false);
             for (path, [d, e]) in ["", "m", "n"].iter().zip(inodes) {
                 for (name, inode) in [("d", d), ("d/e", e)] {
                     let path = Path::new(path).join(name);
@@ -771,7 +951,7 @@ mod tests {
         for link in ["g", "d/F"] {
             _ = fs::hard_link(&target, dir.path().join(link));
         }
-        let mut places = Places::new(dir.path(), true, RestoreOptions::default());
+        let mut places = Places::new(dir.path(), true, RestoreOptions::default(), false);
         let [first, mut second] = [1, 2].map(|inode| node(NodeType::File, inode));
         second.content = Some(vec![crate::blob::DataId::default()]);
         let place = places.of(Path::new("g"), &first, &dir.path().join("g"), true, true);
@@ -788,6 +968,48 @@ mod tests {
         }
     }
 
+    /// QA 32: with `--dry-run`, what the restore would have removed by now
+    /// isn't there, nor what is below it, its file has a name fewer, and one
+    /// that was cloned is a new file. And all of it is left.
+    #[test]
+    fn gone_by_now() {
+        use std::io::ErrorKind::DirectoryNotEmpty;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::create_dir(path("d")).unwrap();
+        fs::write(path("d/f"), "").unwrap();
+        fs::hard_link(path("d/f"), path("g")).unwrap();
+        symlink("d", path("s")).unwrap();
+        let mut places = Places::new(dir.path(), true, RestoreOptions::default(), true);
+        let names = ["d", "d/f", "g", "s", "s/f"];
+        let left = |places: &mut Places| names.map(|name| places.is_left(&path(name)));
+        let links = |places: &Places| places.there(&path("g"), None).unwrap().links;
+        assert_eq!((left(&mut places), links(&places)), ([true; 5], 2));
+
+        places.would_remove(&path("s"), false).unwrap();
+        assert_eq!(left(&mut places), [true, true, true, false, false]);
+        let full = places.would_remove(&path("d"), false).unwrap_err();
+        assert_eq!((full.kind(), links(&places)), (DirectoryNotEmpty, 2));
+        places.would_remove(&path("d/f"), false).unwrap();
+        assert_eq!(links(&places), 1);
+        places.would_remove(&path("d"), false).unwrap();
+        assert_eq!(left(&mut places), [false, false, true, false, false]);
+
+        let was = Inode::at(&path("g")).unwrap();
+        for clones in [true, false] {
+            let gone = places.gone.as_mut().unwrap();
+            _ = gone.clones.insert(was.on(), clones);
+            places.would_remove(&path("g"), true).unwrap();
+            let there = places.there(&path("g"), None);
+            assert_eq!(there.map(|there| there.links), clones.then_some(1));
+            assert_ne!(there.map(|there| there.key()), Some(was.key()));
+        }
+        for name in names {
+            assert!(fs::symlink_metadata(path(name)).is_ok(), "{name}");
+        }
+    }
+
     /// QA 32: a destination given by a symlink is where that leads to: its
     /// own names and those in its directories are on one volume, wherever
     /// the symlink is, and it is the same by another path. Also where the
@@ -798,7 +1020,7 @@ mod tests {
         let link = dir.path().join("link");
         // Mostly on another file system than the temporary directory.
         symlink("/dev", &link).unwrap();
-        let mut places = Places::new(&link, true, RestoreOptions::default());
+        let mut places = Places::new(&link, true, RestoreOptions::default(), false);
         let there = Inode::at(Path::new("/dev")).unwrap();
         for _ in 0..2 {
             let volume = there.volume(Path::new("/dev"));

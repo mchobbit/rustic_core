@@ -613,10 +613,13 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         entry.path().display()
                     );
                 }
-                (true, false, _) => extra.push((entry.path().to_path_buf(), is_dir)),
+                (true, false, _) => {}
                 (false, _, _) => {
                     additional_existing = true;
                 }
+            }
+            if opts.delete {
+                extra.push((entry.path().to_path_buf(), is_dir));
             }
 
             // don't descend into extra dirs

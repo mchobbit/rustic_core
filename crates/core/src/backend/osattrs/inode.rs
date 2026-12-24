@@ -70,6 +70,20 @@ impl Inode {
         Self::from_metadata(&m.ok()?)
     }
 
+    /// A new file with one name, which `key` alone tells from others, as a
+    /// restore with `--dry-run` would have made it.
+    pub(crate) const fn made(key: u64) -> Self {
+        Self {
+            numbers: (u64::MAX, key),
+            subvolume: 0,
+            born: (0, 0),
+            links: 1,
+            is_dir: false,
+            mounted: false,
+            mount: 0,
+        }
+    }
+
     /// What `file` is open on.
     pub(crate) fn of(file: &File) -> Option<Self> {
         #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
@@ -177,13 +191,37 @@ impl Inode {
     }
 }
 
+/// The type of the file system `path` is on (`statfs(2)`'s `f_type`).
+#[cfg(target_os = "linux")]
+fn fs_type(path: &Path) -> Option<u32> {
+    // BackOtter: past PATH_MAX, through a short path to it.
+    super::sparse::statfs_type_path(&walkdir::short_path(path)).ok()
+}
+
 /// Whether `path` is on bcachefs.
 fn on_bcachefs(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use super::sparse::{BCACHEFS_SUPER_MAGIC, statfs_type_path};
-        // BackOtter: past PATH_MAX, through a short path to it.
-        statfs_type_path(&walkdir::short_path(path)).is_ok_and(|on| on == BCACHEFS_SUPER_MAGIC)
+        fs_type(path) == Some(super::sparse::BCACHEFS_SUPER_MAGIC)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        _ = path;
+        false
+    }
+}
+
+/// Whether the file system `path` is on is of a type that can share a
+/// file's data with a clone of it (`FICLONE`). For all that this says, it may
+/// have been made without (XFS), or refuse it for a file; others can too, as
+/// ZFS: only trying tells, which `--dry-run` doesn't.
+pub(crate) fn may_clone(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use super::sparse::{BCACHEFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC};
+        const XFS_SUPER_MAGIC: u32 = 0x5846_5342;
+        let can = [BTRFS_SUPER_MAGIC, BCACHEFS_SUPER_MAGIC, XFS_SUPER_MAGIC];
+        fs_type(path).is_some_and(|on| can.contains(&on))
     }
     #[cfg(not(target_os = "linux"))]
     {

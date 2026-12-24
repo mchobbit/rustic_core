@@ -1442,18 +1442,18 @@ that either program restores what the other backed up.
 - Two names of a snapshot can lead to one place in the destination: through
   a directory or file mounted there twice (a bind mount), a directory that
   takes names for one that differ by case, or a hard link that an earlier
-  restore made by the numbers alone. No file there gets contents of two
-  (QA 32); stock rustic wrote both into it, a mix, without an error. A
-  place goes to the first name that leads to it, with its contents whole
-  (under `--exact`, one that something is mounted on comes after the
-  others). One that is only linked there is removed, and restored as a file
-  of its own, which `--dry-run` counts too. Any other with other contents is
-  left out: an error, and exit 1. It is a warning alone where the snapshot
-  says that they were one place at backup too (the directory, or the mounted
-  file, had one inode number by both paths), and that it changed after the
-  backup began (`RestoreOptions::for_snapshot`): a log written to between
-  the reads by each path. So it is where they were one file of one size and
-  time, its blobs cut otherwise for one path: nothing is lost.
+  restore made by the numbers alone. No file there gets contents of two (QA
+  32); stock rustic wrote both into it, a mix, without an error. A place
+  goes to the first name that leads to it, with its contents whole (under
+  `--exact`, one that something is mounted on comes after the others). One
+  that is only linked there is removed, and restored as a file of its own.
+  Any other with other contents is left out: an error, and exit 1. It is a
+  warning alone where the snapshot says that they were one place at backup
+  too (the directory, or the mounted file, had one inode number by both
+  paths), and that it changed after the backup began
+  (`RestoreOptions::for_snapshot`): a log written to between the reads by
+  each path. So it is where they were one file of one size and time, its
+  blobs cut otherwise for one path: nothing is lost.
   The plan knows what is where by device and inode, and where the system
   says which subvolume a file is in (btrfs, bcachefs, an overlay with a
   layer on either), by that and its birth time (`osattrs::Inode`,
@@ -1476,8 +1476,19 @@ that either program restores what the other backed up.
   wherever it is mounted, an error each, and its other names get a file of
   their own. A file that has one name, and is mounted from that (a
   container's `/etc/hosts`), is written in place.
-- Limits of both: FreeBSD's nullfs mounts aren't seen (their files have a
-  device number of their own), so written to as before, nor, but on Linux,
+- `--dry-run` says what the restore does then, with its figures and errors
+  (QA 32): what that has removed by the time it comes to a name (a symlink
+  in a directory's place, a hard link to another file, an entry of another
+  type) is taken for gone, with all below it. It changes nothing, and so
+  can't know everything: not what flags and permissions refuse, nor whether
+  a file can be cloned. Under `--exact` a file with other names is taken to
+  be cloned on btrfs, bcachefs and XFS, and written whole elsewhere, where
+  one that can't be on those (an XFS without reflinks, a no-copy-on-write
+  file), or can on others (ZFS), has other figures; and what `--clone-from`
+  clones counts as written. Nor that an overlay gives a file with other
+  names in a lower layer an inode of its own.
+- Limits of all this: FreeBSD's nullfs mounts aren't seen (their files have
+  a device number of their own), so written to as before, nor, but on Linux,
   that a single file is mounted: under `--exact` its hard links can't be
   broken then, an error.
   Files that share their numbers without being one are taken for one place:

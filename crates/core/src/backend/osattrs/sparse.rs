@@ -300,7 +300,7 @@ fn fills_holes_type(f_type: u32) -> bool {
 
 /// statfs(2)'s `f_type` of btrfs (`BTRFS_SUPER_MAGIC`).
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-const BTRFS_SUPER_MAGIC: u32 = 0x9123_683e;
+pub(super) const BTRFS_SUPER_MAGIC: u32 = 0x9123_683e;
 
 /// statfs(2)'s `f_type` of bcachefs (`BCACHEFS_SUPER_MAGIC`).
 #[cfg(any(test, target_os = "linux", target_os = "android"))]

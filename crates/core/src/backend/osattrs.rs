@@ -87,7 +87,7 @@ mod xattr;
 // BackOtter: the errors and the extended attributes' helpers, under the
 // names they had here.
 pub(crate) use errors::*;
-pub(crate) use inode::Inode;
+pub(crate) use inode::{Inode, may_clone};
 pub(crate) use xattr::*;
 
 #[cfg(target_os = "dragonfly")]

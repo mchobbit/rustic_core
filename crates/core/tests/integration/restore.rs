@@ -215,13 +215,12 @@ fn test_restore_files_with_the_same_inode_number(set_up_repo: Result<RepoOpen>) 
         let there = one_file(&t, "a", &others)?;
         let b_mtime = fs::metadata(s.join("b"))?.modified()?;
         filetime::set_file_mtime(t.join("a"), b_mtime.into())?;
-        let planned = restore(target.path(), opts, true)?;
         let restored = restore(target.path(), opts, false)?;
-        assert_eq!(planned, [0, 5, bytes - "firstonetwo".len() as u64, 0]);
+        let want = [0, 5, bytes - "firstonetwo".len() as u64, 0];
         // --exact breaks the first one's link to the others too, with a clone
         // or, where there are none, writing it again.
-        let first_too = [0, 6, planned[2] + "first".len() as u64, 0];
-        assert!(restored == planned || opts.exact && restored == first_too);
+        let first_too = [0, 6, want[2] + "first".len() as u64, 0];
+        assert!(restored == want || opts.exact && restored == first_too);
         assert!(
             inodes(&t)?.contains(&there) || opts.exact,
             "the first one's file"
@@ -269,12 +268,12 @@ fn test_restore_name_of_another_file_not_removed(set_up_repo: Result<RepoOpen>) 
         fs::hard_link(t.join("a"), t.join("d/b"))?;
         fs::hard_link(t.join("a"), t.join("z"))?;
         fs::set_permissions(t.join("d"), fs::Permissions::from_mode(0o555))?;
-        let restored = restore_figures(&repo, target.path(), opts, false, |mut node| {
-            if node.is_file() {
-                (node.meta.links, node.meta.device_id, node.meta.inode) = (2, 1, 42);
-            }
-            node
-        });
+        let mut nodes = latest_nodes(&repo)?;
+        for (_, node) in nodes.iter_mut().filter(|(_, node)| node.is_file()) {
+            (node.meta.links, node.meta.device_id, node.meta.inode) = (2, 1, 42);
+        }
+        // Which a dry run can't say.
+        let restored = restore_nodes_unlike_planned(&repo, target.path(), opts, &nodes);
         fs::set_permissions(t.join("d"), fs::Permissions::from_mode(0o755))?;
         let errors = restored?[3];
         assert_eq!(errors, 2, "one name not removed, the other not linked");
@@ -1084,6 +1083,8 @@ fn test_restore_links_on_an_overlay_over_btrfs(set_up_repo: Result<RepoOpen>) ->
         _scratch: scratch,
         mnt,
     };
+    // The first look at a directory of both layers sets attributes in one.
+    _ = entries(&overlay.mnt)?;
 
     let source = tempdir()?;
     let s = source.path();
@@ -1360,11 +1361,7 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
                 assert!(ok(mount.arg("--bind").arg(from).arg(at)), "{what}");
             }
 
-            let planned = restore_nodes(&repo, dest.path(), opts, true, &nodes)?;
             let restored = restore_nodes(&repo, dest.path(), opts, false, &nodes)?;
-            if mode != 'e' {
-                assert_eq!(restored[..3], planned[..3], "{what}");
-            }
             assert_eq!(restored[3], errors.parse::<u64>()?, "{what}");
             let mut inodes = std::collections::BTreeSet::new();
             for (data, names) in &then {
@@ -1399,6 +1396,161 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
                     assert_eq!(is, *data, "again {name}: {what}");
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): `--dry-run` says what the restore does then
+/// ([`restore_nodes`] compares them): what that has replaced by the time it
+/// comes to a name is taken for replaced, as a symlink in a directory's
+/// place, or a hard link to another file. On file systems that clone too, as
+/// root (a loop XFS and btrfs).
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_does_what_the_dry_run_says(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    /// Of each: what is there (`name=contents`, `name=:other`, a hard link,
+    /// `name=>target`, a symlink, `name=/`, a directory), and the snapshot's
+    /// names, each contents three bytes. `!`: something is in the way that
+    /// only `--delete` removes.
+    const CASES: &[&str] = &[
+        // Below a symlink in a directory's place all is new.
+        "a/x=old! b=>a | a/x=one b/x=two",
+        "a/x=one b=>a | a/x=one b/x=two",
+        "a/x=old! b=>a | a/x=one b/x=one",
+        "a/x=old! b/c=>../a | a/x=one b/c/x=two",
+        "usr/lib/f=one lib=>usr/lib | lib/f=one usr=/",
+        "a/x=two a/y=:a/x b=>a | a/x=one a/y=two b/x=two b/y=:b/x",
+        "a/b/x=one c=>a | a/b/x=one c/b/x=two c/b/y=one",
+        // So is a file in the place of a symlink, or of an empty directory.
+        "a=one x=>a | a=one x=one",
+        "a=one x=/ | a=one x=one",
+        "a=one x=two | a/x=one x=>a",
+        // A directory goes with all that is in it, or stays.
+        "! x/y=one | x=one",
+        "! x/y=two z=:x/y | x=one z=one",
+        "! x/y=one x/z=>y | x=>a z=one",
+        "! x/y/z=/ | x=one",
+        // One file there is two in the snapshot.
+        "x=two y=:x | x=one y=two",
+        "x=one y=:x | x=one y=two",
+        "x=six y=:x z=:x | x=one y=two z=six",
+        "x=two y=:x z=:x | x=one y=two",
+        "x=two y=:x | x=unread y=two",
+        // Or it has a name too many for the one that it is there.
+        "x=two y=:x z=:x | x=one y=:x",
+        "x=two y=:x | x=one y=:x",
+        "x=two y=one z=:x | x=one y=:x",
+        "x=two y=:x z=one | x=two y=one z=:x",
+        "x=>a y=two z=:y | x=two y=:x z=one",
+    ];
+
+    let source = tempdir()?;
+    fs::create_dir(source.path().join("dir"))?;
+    for contents in ["one", "two", "six", "unread"] {
+        fs::write(source.path().join(contents), contents)?;
+    }
+    std::os::unix::fs::symlink("a", source.path().join("link"))?;
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let backed_up = latest_nodes(&repo)?;
+    let names = |names: &'static str| -> Vec<_> {
+        let names = names.split_whitespace();
+        names.map(|name| name.split_once('=').unwrap()).collect()
+    };
+    let nodes_of = |read: &[(&'static str, &'static str)]| -> Vec<_> {
+        let mut nodes = std::collections::BTreeMap::new();
+        for (path, what) in read {
+            for dir in Path::new(path).ancestors().skip(1) {
+                _ = nodes.insert(Path::new("test").join(dir), ("dir", *path));
+            }
+            let is = what.strip_prefix(':');
+            let first = is.map_or(*what, |first| read.iter().find(|n| n.0 == first).unwrap().1);
+            let version = match first {
+                "/" => "dir",
+                link if link.starts_with('>') => "link",
+                contents => contents,
+            };
+            _ = nodes.insert(Path::new("test").join(path), (version, is.unwrap_or(path)));
+        }
+        let links = nodes.clone();
+        let nodes = nodes.into_iter().enumerate();
+        let nodes = nodes.map(|(number, (path, (version, first)))| {
+            let node = backed_up.iter().find(|(path, _)| path.ends_with(version));
+            let mut node = node.unwrap().1.clone();
+            node.name = path.file_name().unwrap().to_string_lossy().into_owned();
+            node.meta.inode = 1000 + number as u64;
+            if !["dir", "link"].contains(&version) {
+                let first = Path::new("test").join(first);
+                node.meta.inode = 1 + links.keys().position(|path| *path == first).unwrap() as u64;
+                let same = links.values().filter(|other| **other == links[&path]);
+                node.meta.links = same.count() as u64;
+                node.meta.device_id = u64::from(node.meta.links > 1);
+                node.meta.mtime = Some(jiff::Timestamp::UNIX_EPOCH);
+            }
+            if version == "unread" {
+                (node.content, node.meta.size) = (Some(Vec::new()), 0);
+                let attributes = &mut node.meta.generic_attributes;
+                attributes.set_u64("illumos.unread_size", 5);
+            }
+            (path, node)
+        });
+        nodes.collect()
+    };
+
+    let plain = RestoreOptions::default();
+    let modes = [
+        plain,
+        plain.delete(true),
+        plain.verify_existing(true),
+        plain.exact(true),
+    ];
+    for mkfs in [None, Some("mkfs.xfs"), Some("mkfs.btrfs")] {
+        let mounted = mkfs.map(loop_fs).transpose()?.flatten();
+        let top = match (mkfs, &mounted) {
+            (None, _) => std::env::temp_dir(),
+            (_, Some(mounted)) => mounted.mnt.clone(),
+            _ => continue,
+        };
+        for (case, opts) in CASES.iter().flat_map(|case| modes.map(|opts| (case, opts))) {
+            let what = format!("{mkfs:?} {case} {opts:?}");
+            let (blocked, case) = match case.strip_prefix('!') {
+                Some(case) => (!opts.delete && !opts.exact, case),
+                None => (false, *case),
+            };
+            let (there, read) = case.split_once('|').unwrap();
+            let read = names(read);
+            let nodes = nodes_of(&read);
+            let dest = tempfile::tempdir_in(&top)?;
+            let t = dest.path().join("test");
+            for (name, what) in names(there) {
+                let path = t.join(name);
+                fs::create_dir_all(path.parent().unwrap())?;
+                match what.split_at(1) {
+                    ("/", _) => fs::create_dir(path)?,
+                    (":", other) => fs::hard_link(t.join(other), path)?,
+                    (">", target) => std::os::unix::fs::symlink(target, path)?,
+                    _ => fs::write(path, what)?,
+                }
+            }
+            let restored = restore_nodes(&repo, dest.path(), opts, false, &nodes);
+            let done = restored.as_ref().is_ok_and(|figures| figures[3] == 0);
+            assert_eq!(done, !blocked, "{what}: {restored:?}");
+            if blocked {
+                continue;
+            }
+            for (name, contents) in &read {
+                let first = contents.strip_prefix(':');
+                let first = first.and_then(|first| read.iter().find(|name| name.0 == first));
+                let contents = first.map_or(*contents, |first| first.1);
+                if !contents.starts_with(['/', '>']) {
+                    let is = fs::read_to_string(t.join(name))?;
+                    assert_eq!(is, contents.replace("unread", ""), "{name}: {what}");
+                }
+            }
+            // One whose contents weren't backed up is made anew.
+            let unread = u64::from(read.iter().any(|(_, contents)| *contents == "unread"));
+            let again = restore_nodes(&repo, dest.path(), opts, false, &nodes)?;
+            assert_eq!(again, [0, unread, 0, 0], "again: {what}");
         }
     }
     Ok(())
@@ -1954,7 +2106,26 @@ fn latest_nodes(
     Ok(nodes?)
 }
 
+/// BackOtter: [`restore_nodes`] where the plan's figures aren't what a dry
+/// run says: what it can't know.
+#[cfg(not(windows))]
+fn restore_nodes_unlike_planned(
+    repo: &rustic_core::Repository<impl rustic_core::IndexedFull>,
+    dir: &Path,
+    opts: RestoreOptions,
+    nodes: &[(PathBuf, rustic_core::repofile::Node)],
+) -> Result<[u64; 4]> {
+    let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
+    let ls = nodes.iter().cloned().map(Ok);
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    let (stats, bytes) = (plan.stats, plan.restore_size);
+    let errors = stats.errors + repo.restore(plan, &opts, ls, &dest)?.errors;
+    Ok([stats.files.restore, stats.files.modify, bytes, errors])
+}
+
 /// BackOtter: [`restore_figures`] for `nodes`, in the order of their paths.
+/// The plan of a restore has the figures that one with `dry_run` has just
+/// before, which leaves all as it is.
 #[cfg(not(windows))]
 fn restore_nodes(
     repo: &rustic_core::Repository<impl rustic_core::IndexedFull>,
@@ -1965,7 +2136,18 @@ fn restore_nodes(
 ) -> Result<[u64; 4]> {
     let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
     let ls = nodes.iter().cloned().map(Ok);
-    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, dry_run)?;
+    let there = entries(dir)?;
+    let mut plan = repo.prepare_restore(&opts, ls.clone(), &dest, true)?;
+    assert_eq!(entries(dir)?, there, "after a dry run: {opts:?}");
+    if !dry_run {
+        let planned = plan;
+        plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        let figures = |plan: &rustic_core::RestorePlan| {
+            let bytes = [plan.restore_size, plan.matched_size];
+            (format!("{:?}", plan.stats), bytes)
+        };
+        assert_eq!(figures(&plan), figures(&planned), "not as said: {opts:?}");
+    }
     let (stats, bytes) = (plan.stats, plan.restore_size);
     let failed = if dry_run {
         0
@@ -1974,6 +2156,19 @@ fn restore_nodes(
     };
     let errors = stats.errors + failed;
     Ok([stats.files.restore, stats.files.modify, bytes, errors])
+}
+
+/// BackOtter: `dir` and all that can be read below it, each with what tells
+/// that it was changed, or replaced.
+#[cfg(not(windows))]
+fn entries(dir: &Path) -> Result<Vec<String>> {
+    let entries = walkdir::WalkDir::new(dir).sort_by_file_name().into_iter();
+    let entries = entries.flatten().map(|entry| {
+        let m = fs::symlink_metadata(entry.path())?;
+        let (what, since) = ([m.ino(), m.nlink(), m.len()], [m.ctime(), m.ctime_nsec()]);
+        Ok(format!("{} {what:?} {since:?}", entry.path().display()))
+    });
+    entries.collect()
 }
 
 /// BackOtter: whether the file at `path` has all its blocks.

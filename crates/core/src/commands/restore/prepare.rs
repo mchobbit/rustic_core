@@ -210,28 +210,24 @@ impl LinkGroup {
     /// file. Then nothing of the restore can reach a name the snapshot
     /// hasn't got: its contents, if they differ, are written into it, as
     /// into one file of its own.
-    fn kept(&self, first: &FirstName) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let firsts = (self.firsts.iter()).map(|first| (first.volume, &first.target));
-            let others = (self.others.iter()).map(|(volume, target)| (*volume, target));
-            let mut names = 0;
-            for (volume, target) in firsts.chain(others) {
-                if exact::same_file(&first.target, target) {
-                    names += 1;
-                } else if volume == first.volume {
-                    return false;
-                }
+    fn kept(&self, first: &FirstName, places: &Places) -> bool {
+        let Some(file) = places.there(&first.target, Some(&first.place)) else {
+            return false;
+        };
+        let firsts = self.firsts.iter();
+        let firsts = firsts.map(|name| (name.volume, &name.target, Some(&name.place)));
+        let others = self.others.iter();
+        let others = others.map(|(volume, target)| (*volume, target, None));
+        let mut names = 0;
+        for (volume, target, place) in firsts.chain(others) {
+            let there = places.there(target, place);
+            if there.is_some_and(|there| there.key() == file.key()) {
+                names += 1;
+            } else if volume == first.volume {
+                return false;
             }
-            std::fs::symlink_metadata(walkdir::short_path(&first.target))
-                .is_ok_and(|m| m.is_file() && m.nlink() == names)
         }
-        #[cfg(not(unix))]
-        {
-            _ = first;
-            false
-        }
+        file.links == names
     }
 }
 
@@ -306,15 +302,15 @@ pub(super) fn remove_held(
 /// # Errors
 ///
 /// * If it couldn't be removed, or the flags couldn't be put back.
-fn remove_extra(path: &Path, replaced: &Replaced) -> std::io::Result<()> {
-    // BackOtter: past PATH_MAX, through a short path to it.
-    let path = &*walkdir::short_path(path);
-    if !file_id(path).is_some_and(|(id, _)| replaced.0.contains(&id)) {
-        return std::fs::remove_file(path);
-    }
-    let held = osattrs::clear_restricting_flags_held(path);
-    let removed = std::fs::remove_file(path);
-    removed_and_put_back(removed, held.put_back())
+fn remove_extra(path: &Path, places: &mut Places, replaced: &Replaced) -> std::io::Result<()> {
+    places.remove(path, |path| {
+        if !file_id(path).is_some_and(|(id, _)| replaced.0.contains(&id)) {
+            return std::fs::remove_file(path);
+        }
+        let held = osattrs::clear_restricting_flags_held(path);
+        let removed = std::fs::remove_file(path);
+        removed_and_put_back(removed, held.put_back())
+    })
 }
 
 /// BackOtter: what [`remove_extra`] says of a removal past restricting
@@ -461,7 +457,7 @@ fn remove_unexpected(
         return if is_dir {
             remove_tree(path, places, replaced)
         } else {
-            remove_extra(path, replaced)
+            remove_extra(path, places, replaced)
         };
     };
     debug!("{} left: it is {}", path.display(), target.display());
@@ -536,9 +532,9 @@ fn remove_tree(dir: &Path, places: &mut Places, replaced: &Replaced) -> std::io:
                 "this process's links to paths past PATH_MAX are in it",
             )),
             Ok(entry) if entry.file_type().is_dir() => {
-                std::fs::remove_dir(walkdir::short_path(entry.path()))
+                places.remove(entry.path(), |path| std::fs::remove_dir(path))
             }
-            Ok(entry) => remove_extra(entry.path(), replaced),
+            Ok(entry) => remove_extra(entry.path(), places, replaced),
         };
         match result {
             Ok(()) => removed += 1,
@@ -662,9 +658,6 @@ pub(super) struct Prepare<'a> {
     left_alone: BTreeSet<PathBuf>,
     /// Which file of the snapshot has which place in the destination.
     pub(super) places: Places,
-    /// With `--dry-run`, the names that the restore would have removed by
-    /// now, to make them files of their own: what is there isn't matched.
-    gone: BTreeSet<PathBuf>,
     /// The files whose contents weren't backed up, with whether the walk
     /// saw them there ([`Self::waits`]). `None` once it is their turn.
     pub(super) unread: Option<Vec<(PathBuf, Node, bool)>>,
@@ -724,7 +717,7 @@ impl<'a> Prepare<'a> {
         let how = super::compared(opts);
         let root = osattrs::is_root();
         let filled = std::fs::read_dir(dest_path).is_ok_and(|mut d| d.next().is_some());
-        let may_alias = !dry_run && filled;
+        let may_alias = filled;
         let canonical_dest = may_alias.then(|| dest_path.canonicalize().ok()).flatten();
         Self {
             opts,
@@ -736,10 +729,9 @@ impl<'a> Prepare<'a> {
             dirs,
             replaced: Replaced::default(),
             left_alone: BTreeSet::new(),
-            places: Places::new(dest_path, filled || dest.clones(), opts),
-            gone: BTreeSet::new(),
+            places: Places::new(dest_path, filled || dest.clones(), opts, dry_run),
             unread: Some(Vec::new()),
-            mounted: (opts.exact && !dry_run).then(Vec::new),
+            mounted: opts.exact.then(Vec::new),
             outside: BTreeSet::new(),
             errors: 0,
             files: FileDirStats::default(),
@@ -797,6 +789,21 @@ impl<'a> Prepare<'a> {
         })
     }
 
+    /// [`remove_held`] for `target`, whose directory changes with it. With
+    /// `--dry-run` neither does, and no flags come off.
+    fn remove_held(
+        &mut self,
+        target: &Path,
+        sets_flags: bool,
+        remove: impl FnOnce(&Path, &mut Places, &mut Replaced) -> std::io::Result<()>,
+    ) -> (std::io::Result<()>, std::io::Result<()>) {
+        self.dirs.change_parent(target);
+        let (sets_flags, places) = (sets_flags && !self.dry_run, &mut self.places);
+        remove_held(target, sets_flags, &mut self.replaced, |path, replaced| {
+            remove(path, places, replaced)
+        })
+    }
+
     /// What has a node's name but another type, and any special file, is
     /// removed first, with or without `--delete`, as BackOtter's restic
     /// does: a directory is restored as a directory, not through a symlink
@@ -816,17 +823,16 @@ impl<'a> Prepare<'a> {
             self.count();
             return false;
         }
-        self.dirs.change_parent(path);
-        let (delete, places) = (self.opts.delete, &mut self.places);
+        let delete = self.opts.delete;
         // BackOtter: nothing below a directory loses its flags: what
         // refuses removal stays, as with --delete.
-        let (removed, put_back) = remove_held(path, sets, &mut self.replaced, |path, replaced| {
-            match (is_dir, delete) {
-                (false, _) => std::fs::remove_file(walkdir::short_path(path)),
+        let remove =
+            |path: &Path, places: &mut Places, replaced: &mut Replaced| match (is_dir, delete) {
+                (false, _) => places.remove(path, |path| std::fs::remove_file(path)),
                 (true, true) => remove_tree(path, places, replaced),
-                (true, false) => std::fs::remove_dir(walkdir::short_path(path)),
-            }
-        });
+                (true, false) => places.remove(path, |path| std::fs::remove_dir(path)),
+            };
+        let (removed, put_back) = self.remove_held(path, sets, remove);
         if let Err(err) = put_back {
             self.put_back_failed(path, &err);
         }
@@ -861,12 +867,10 @@ impl<'a> Prepare<'a> {
             return (next_entry(walker), false);
         }
         let is_dir = entry.file_type().is_dir();
-        let removed = if self.dry_run {
+        let removed = self.remove_in_the_way(entry.path(), is_dir, sets);
+        if removed && self.dry_run {
             info!("would have replaced {}", entry.path().display());
-            true
-        } else {
-            self.remove_in_the_way(entry.path(), is_dir, sets)
-        };
+        }
         if is_dir {
             walker.skip_current_dir();
         }
@@ -883,10 +887,16 @@ impl<'a> Prepare<'a> {
         node: &Node,
         exists: bool,
     ) -> bool {
-        let mut exists = exists;
+        // With --dry-run, the restore may have removed it by another path by
+        // now, or made it.
+        let mut exists = exists && self.places.is_left(target);
+        if self.dry_run && !exists && node.is_dir() && self.places.has_dir(target) {
+            return true;
+        }
         if self.may_alias && !exists && matches!(node.node_type, NodeType::Dir | NodeType::File) {
             let below = self.aliases.below_alias(target);
             if let Ok(meta) = std::fs::symlink_metadata(walkdir::short_path(target))
+                && self.places.is_left(target)
                 && (below || self.no_symlink_to(target))
             {
                 debug!("{} is there under another name", target.display());
@@ -987,10 +997,9 @@ impl<'a> Prepare<'a> {
     /// takes what that leaves it, once that is known.
     pub(super) fn waits(&mut self, path: &Path, node: &Node, target: &Path, seen: bool) -> bool {
         self.places.contents.add(node);
-        let is_mounted = || Inode::at(target).is_some_and(|there| there.mounted);
         let waiting = match (&mut self.unread, &mut self.mounted) {
             (Some(unread), _) if osattrs::unread_size(node).is_some() => unread,
-            (_, Some(mounted)) if is_mounted() => mounted,
+            (_, Some(mounted)) if self.places.is_mounted(target) => mounted,
             _ => return false,
         };
         waiting.push((path.to_path_buf(), node.clone(), seen));
@@ -1127,16 +1136,14 @@ impl<'a> Prepare<'a> {
             // --exact gives what is only linked there a file of its own
             // below.
             let own = matches!(place.there, There::Mounted(_) | There::Same(_));
-            if own || !self.opts.exact || self.dry_run {
+            if own || !self.opts.exact {
                 self.places.hold(target, place);
                 return Ok(());
             }
-        } else if let There::Linked(_) = place.there {
-            if self.dry_run {
-                _ = self.gone.insert(target.to_path_buf());
-            } else if !self.break_shared(path, node, target, place, false) {
-                return Ok(());
-            }
+        } else if matches!(place.there, There::Linked(_))
+            && !self.break_shared(path, node, target, place, false)
+        {
+            return Ok(());
         }
         if let Some(size) = osattrs::unread_size(node) {
             place.source.contents = Contents::unread(node);
@@ -1144,13 +1151,12 @@ impl<'a> Prepare<'a> {
                 "{}: contents were not backed up (av_quarantined at backup, {size} bytes)",
                 target.display()
             );
-            if !self.dry_run
-                && std::fs::symlink_metadata(walkdir::short_path(target)).is_ok_and(|m| m.is_file())
+            if std::fs::symlink_metadata(walkdir::short_path(target)).is_ok_and(|m| m.is_file())
+                && self.places.is_there(target, &place)
             {
-                self.dirs.change_parent(target);
                 let sets = osattrs::node_sets_flags(node, self.known_bko());
-                let (removed, put_back) = remove_held(target, sets, &mut self.replaced, |t, _| {
-                    std::fs::remove_file(walkdir::short_path(t))
+                let (removed, put_back) = self.remove_held(target, sets, |target, places, _| {
+                    places.remove(target, |target| std::fs::remove_file(target))
                 });
                 if let Err(err) = removed {
                     warn!("restore {}: {err}", path.display());
@@ -1163,9 +1169,13 @@ impl<'a> Prepare<'a> {
         }
         let others = || match place.mounted {
             Some(file) => self.outside.contains(&file),
-            None => place.exists && exact::has_other_names(target),
+            None if place.exists && exact::has_other_names(target) => {
+                let there = self.places.there(target, Some(&place));
+                there.is_some_and(|there| there.links > 1)
+            }
+            None => false,
         };
-        if self.opts.exact && !self.dry_run && others() {
+        if self.opts.exact && others() {
             let volume = self.places.volumes.of(path);
             if let Some(key) = super::hardlink_key(node, &self.places.contents, 0)
                 && self.mounted.is_some()
@@ -1208,11 +1218,16 @@ impl<'a> Prepare<'a> {
         place: Place,
         clone: bool,
     ) -> bool {
-        self.dirs.change_parent(target);
-        let sets = osattrs::node_sets_flags(node, self.known_bko());
-        let (broken, put_back) = remove_held(target, sets, &mut self.replaced, |target, _| {
+        let (sets, dry_run) = (
+            osattrs::node_sets_flags(node, self.known_bko()),
+            self.dry_run,
+        );
+        let (broken, put_back) = self.remove_held(target, sets, |target, places, _| {
             if !clone {
-                return std::fs::remove_file(walkdir::short_path(target));
+                return places.remove(target, |target| std::fs::remove_file(target));
+            }
+            if dry_run {
+                return places.would_remove(target, true);
             }
             exact::break_link(target).map(|cloned| {
                 debug!("hard link of {} broken, cloned: {cloned}", target.display());
@@ -1271,7 +1286,7 @@ impl<'a> Prepare<'a> {
         // file below a symlinked directory), or left there by
         // a hard link broken, or a file in the way removed.
         let fresh = if dry_run {
-            !exists
+            !self.places.is_there(target, &place)
         } else {
             matches!(std::fs::symlink_metadata(walkdir::short_path(target)),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound)
@@ -1305,7 +1320,7 @@ impl<'a> Prepare<'a> {
         };
         // collect blobs needed for restoring
         let matched = match plan.match_file(
-            (!self.gone.contains(target)).then_some(self.dest),
+            (!fresh).then_some(self.dest),
             node,
             path.to_path_buf(),
             repo,
@@ -1441,7 +1456,7 @@ impl<'a> Prepare<'a> {
         let (mut targets, mut mounted) = (Vec::new(), BTreeSet::new());
         for (path, node, _) in self.mounted.iter().flatten() {
             if let Ok(target) = self.dest.path(path)
-                && let Some(there) = Inode::at(&target)
+                && let Some(there) = self.places.there(&target, None)
             {
                 targets.push(target);
                 _ = mounted.insert((there.key(), node.meta.inode));
@@ -1453,9 +1468,10 @@ impl<'a> Prepare<'a> {
             let mut kept = BTreeSet::new();
             for first in &group.firsts {
                 let (path, node, target) = (&first.path, &first.node, &first.target);
-                let there = Inode::at(target).map(|there| there.key());
+                let there = self.places.there(target, Some(&first.place));
+                let there = there.map(|there| there.key());
                 let stays = there.is_some_and(|key| mounted.contains(&(key, node.meta.inode)));
-                if stays || group.kept(first) {
+                if stays || group.kept(first, &self.places) {
                     // Planned already, by its first name on another volume.
                     if !kept.insert(there) {
                         continue;
@@ -1501,9 +1517,8 @@ impl<'a> Prepare<'a> {
             {
                 continue;
             }
-            self.dirs.change_parent(&target);
-            let removal = remove_held(&target, true, &mut self.replaced, |t, _| {
-                std::fs::remove_file(walkdir::short_path(t))
+            let removal = self.remove_held(&target, true, |target, places, _| {
+                places.remove(target, |target| std::fs::remove_file(target))
             });
             report_early_removal(&target, removal, |path, err| {
                 self.put_back_failed(path, err);
