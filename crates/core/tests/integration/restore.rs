@@ -903,6 +903,167 @@ fn test_restore_exact_over_a_file_from_outside(set_up_repo: Result<RepoOpen>) ->
     Ok(())
 }
 
+/// BackOtter (QA 32): the same for a file that is mounted on a name of its
+/// own, in a directory that the destination has by two more paths. By those
+/// nothing is mounted there, but the name can't be replaced either: each is
+/// left as it is, an error, and so is the one that the file is mounted on.
+/// The others were said to have the contents, by the first, which got none,
+/// and the file, outside too, had the snapshot's times: the next restore
+/// took it for right.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_exact_over_a_file_mounted_on_itself(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let name = "test_restore_exact_over_a_file_mounted_on_itself";
+    let make = |dir: &Path| -> Result<()> {
+        for name in ["a", "b", "c"] {
+            fs::create_dir_all(dir.join("dest/test").join(name))?;
+        }
+        fs::write(dir.join("outside"), "backed up")?;
+        let log = dir.join("dest/test/c/log");
+        Ok(fs::hard_link(dir.join("outside"), log)?)
+    };
+    let mounts = [
+        ("dest/test/c", "dest/test/a"),
+        ("dest/test/c", "dest/test/b"),
+        ("dest/test/c/log", "dest/test/c/log"),
+    ];
+    let Some(dir) = in_bind_mounts(name, make, &mounts)? else {
+        return Ok(());
+    };
+    let dest = dir.join("dest");
+    let source = dest.join("test");
+    let repo = backed_up(set_up_repo?, &source)?;
+    let linked = latest_nodes(&repo)?;
+    let mut single = linked.clone();
+    for (_, node) in single.iter_mut().filter(|(_, node)| node.is_file()) {
+        assert_eq!(node.meta.links, 2);
+        (node.meta.links, node.meta.device_id) = (1, 0);
+    }
+    let outside = dir.join("outside");
+    fs::write(&outside, "written to since")?;
+    let written = fs::metadata(&outside)?.modified()?;
+    let opts = RestoreOptions::default().exact(true);
+    for nodes in [&linked, &single] {
+        for round in 0..2 {
+            let restored = restore_nodes_unlike_planned(&repo, &dest, opts, nodes)?;
+            assert_eq!(restored, [0, 0, 0, 3], "{round}");
+            assert_eq!(fs::read_to_string(&outside)?, "written to since");
+            assert_eq!(fs::metadata(&outside)?.modified()?, written, "{round}");
+        }
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): where a later name of a hard-linked file can't be
+/// linked to the first, as something is mounted on it by another path, that
+/// is an error by each path to it, not by the first alone.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_a_link_not_made_by_two_paths(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let name = "test_restore_a_link_not_made_by_two_paths";
+    let make = |dir: &Path| -> Result<()> {
+        for name in ["a", "b", "c"] {
+            fs::create_dir_all(dir.join("test").join(name))?;
+        }
+        Ok(fs::write(dir.join("test/c/y"), "another")?)
+    };
+    let mounts = [
+        ("test/c", "test/a"),
+        ("test/c", "test/b"),
+        ("test/c/y", "test/c/y"),
+    ];
+    let Some(dir) = in_bind_mounts(name, make, &mounts)? else {
+        return Ok(());
+    };
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir(s.join("a"))?;
+    fs::write(s.join("a/x"), "contents")?;
+    fs::hard_link(s.join("a/x"), s.join("a/y"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let nodes = by_each_path(&latest_nodes(&repo)?, ["a", "b", "c"]);
+    let restored = restore_nodes_unlike_planned(&repo, &dir, RestoreOptions::default(), &nodes)?;
+    assert_eq!(restored, [1, 1, 16, 3]);
+    for other in ["a", "b", "c"] {
+        let dir = dir.join("test").join(other);
+        for name in ["x", "y"] {
+            assert_eq!(fs::read_to_string(dir.join(name))?, "contents", "{name}");
+        }
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): the same where the inode that such a name keeps is
+/// another file's of the snapshot, which is mounted there and so keeps it:
+/// the name has that one's contents, an error by each path to it, not by the
+/// first alone, and sets nothing on it.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_exact_over_another_files_inode(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let name = "test_restore_exact_over_another_files_inode";
+    let make = |dir: &Path| -> Result<()> {
+        for name in ["a", "b", "c"] {
+            fs::create_dir_all(dir.join("test").join(name))?;
+        }
+        let c = dir.join("test/c");
+        fs::write(c.join("log"), "written to since")?;
+        fs::hard_link(c.join("log"), c.join("log.1"))?;
+        Ok(fs::hard_link(c.join("log"), c.join("file"))?)
+    };
+    let mounts = [
+        ("test/c", "test/a"),
+        ("test/c", "test/b"),
+        ("test/c/log", "test/c/file"),
+    ];
+    let Some(dir) = in_bind_mounts(name, make, &mounts)? else {
+        return Ok(());
+    };
+    let source = tempdir()?;
+    let a = source.path().join("a");
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    fs::create_dir(&a)?;
+    fs::write(a.join("file"), "a file")?;
+    fs::write(a.join("log"), "a log")?;
+    File::open(a.join("log"))?.set_modified(then)?;
+    fs::hard_link(a.join("log"), a.join("log.1"))?;
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let mut nodes = by_each_path(&latest_nodes(&repo)?, ["a", "b", "c"]);
+    let of = |name: &str| nodes.iter().position(|(path, _)| path.ends_with(name));
+    let (mounted, log) = (of("c/file").expect("c/file"), of("c/log").expect("c/log"));
+    nodes[mounted].1 = nodes[log].1.clone();
+
+    let opts = RestoreOptions::default().exact(true);
+    let restored = restore_nodes_unlike_planned(&repo, &dir, opts, &nodes)?;
+    assert_eq!(restored, [0, 1, 5, 2]);
+    for other in ["a", "b", "c"] {
+        for name in ["file", "log", "log.1"] {
+            let path = dir.join("test").join(other).join(name);
+            assert_eq!(fs::read_to_string(&path)?, "a log", "{other}/{name}");
+            assert_eq!(fs::metadata(&path)?.modified()?, then, "{other}/{name}");
+        }
+    }
+    Ok(())
+}
+
+/// BackOtter: the nodes `read` of a snapshot of the directory test, as one
+/// would have them that found test/a by each of the paths `dirs` there.
+#[cfg(target_os = "linux")]
+fn by_each_path(
+    read: &[(PathBuf, rustic_core::repofile::Node)],
+    dirs: [&str; 3],
+) -> Vec<(PathBuf, rustic_core::repofile::Node)> {
+    let (a, mut nodes): (Vec<_>, Vec<_>) =
+        (read.iter().cloned()).partition(|(path, _)| path.starts_with("test/a"));
+    for dir in dirs {
+        nodes.extend(a.iter().map(|(path, node)| {
+            let path = path.to_str().expect("utf-8");
+            let path = path.replacen("test/a", &format!("test/{dir}"), 1);
+            (PathBuf::from(path), node.clone())
+        }));
+    }
+    nodes
+}
+
 /// BackOtter (QA 32): where the destination has a directory (b), or a file
 /// (d/log), by two paths, and the first is mounted read-only (a, c/log, the
 /// latter from a name that is gone since), what is there is restored by the
@@ -1662,10 +1823,8 @@ fn test_restore_does_what_the_dry_run_says(set_up_repo: Result<RepoOpen>) -> Res
         };
         for (case, opts) in CASES.iter().flat_map(|case| modes.map(|opts| (case, opts))) {
             let what = format!("{mkfs:?} {case} {opts:?}");
-            let (blocked, case) = match case.strip_prefix('!') {
-                Some(case) => (!opts.delete && !opts.exact, case),
-                None => (false, *case),
-            };
+            let (blocked, case) = (case.strip_prefix('!'))
+                .map_or((false, *case), |case| (!opts.delete && !opts.exact, case));
             let (there, read) = case.split_once('|').unwrap();
             let read = names(read);
             let nodes = nodes_of(&read);
@@ -1715,7 +1874,8 @@ fn test_restore_does_what_the_dry_run_says(set_up_repo: Result<RepoOpen>) -> Res
 /// BackOtter (QA 32): a file whose contents can't be written by one path
 /// (m, mounted read-only since the plan was made) gets no times by the other
 /// either: with its size they would say that it is right, and the next
-/// restore would leave it.
+/// restore would leave it. It is an error by each path, there or not: the
+/// second said nothing.
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_failed_contents_by_another_path(set_up_repo: Result<RepoOpen>) -> Result<()> {
@@ -1733,7 +1893,9 @@ fn test_restore_failed_contents_by_another_path(set_up_repo: Result<RepoOpen>) -
     let s = source.path();
     for sub in ["m", "n"] {
         fs::create_dir(s.join(sub))?;
-        fs::write(s.join(sub).join("f"), "right")?;
+        for name in ["f", "new"] {
+            fs::write(s.join(sub).join(name), "right")?;
+        }
     }
     let repo = backed_up(set_up_repo?, s)?;
     fs::write(t.join("n/f"), "wrong")?;
@@ -1743,13 +1905,20 @@ fn test_restore_failed_contents_by_another_path(set_up_repo: Result<RepoOpen>) -
     let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
     let plan = repo.prepare_restore(&opts, nodes.clone(), &dest, false)?;
     assert!(remount("remount,bind,ro"));
+    test_log::capture();
     let err = repo.restore(plan, &opts, nodes, &dest);
     let err = err.expect_err("read-only").to_string();
     assert!(err.contains("could not be restored"), "{err}");
+    for name in ["m/f", "m/new", "n/f", "n/new"] {
+        let said = test_log::lines(&format!("restore test/{name}: contents not restored"));
+        assert_eq!(said.len(), 1, "{name}: {said:?}");
+    }
     assert_eq!(fs::read_to_string(t.join("n/f"))?, "wrong");
     assert!(remount("remount,bind,rw"));
     restore_to(&repo, &dir, RestoreOptions::default())?;
-    assert_eq!(fs::read_to_string(t.join("n/f"))?, "right");
+    for name in ["f", "new"] {
+        assert_eq!(fs::read_to_string(t.join("n").join(name))?, "right");
+    }
     Ok(())
 }
 

@@ -429,6 +429,8 @@ struct Written {
     /// Which contents each inode of the destination has.
     held: Held,
     /// The plan's ([`RestorePlan`]).
+    left: BTreeSet<u64>,
+    linked_elsewhere: BTreeSet<PathBuf>,
     contents: Contents,
     volumes: Volumes,
     apart: Vec<(PathBuf, PathBuf)>,
@@ -484,6 +486,8 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         file_infos.restore_size,
     )?;
     written.left_alone.extend(file_infos.left_alone);
+    written.left = file_infos.left;
+    written.linked_elsewhere = file_infos.linked_elsewhere;
     written.contents = file_infos.contents;
     written.volumes = file_infos.volumes;
     written.apart = file_infos.apart;
@@ -877,6 +881,25 @@ fn restore_metadata(
     let how = compared(opts);
     let known_bko = opts.origin.known_bko();
     let inode_of = |path: &Path| Inode::at(&dest.path(path).ok()?);
+    // BackOtter (QA 32): whether the name `path` of the file `node` is left
+    // as it is, by this path or another: what is there is nobody's, or
+    // another file's.
+    let is_left = |path: &Path, node: &Node| {
+        if written.left_alone.is_empty() {
+            return false;
+        }
+        let there = inode_of(path).map(|there| there.key());
+        written.left_alone.contains(path)
+            || there.is_some_and(|there| {
+                let held = written.held.get(&there);
+                written.left.contains(&there)
+                    || held.is_some_and(|held| !written.contents.may_be(*held, node))
+            })
+    };
+    // BackOtter (QA 32): the later names of hard-linked files that are linked
+    // by another path to their place, with the first, and the inodes that are
+    // at places where no link could be made.
+    let (mut elsewhere, mut not_linked) = (Vec::new(), BTreeSet::new());
     let finish = |pass: &mut MetadataPass, path: &PathBuf, node: &Node| {
         let MetadataPass {
             dirs, late, tally, ..
@@ -928,16 +951,28 @@ fn restore_metadata(
             }
             // BackOtter: a file whose contents couldn't be restored, by
             // any of its names (a hard link's later names aren't in the
-            // plan: their first name is; nor is another path to its place),
-            // gets no times (set_metadata).
-            let failed = !written.failed.is_empty()
-                && node.is_file()
-                && (written.failed.contains(path)
-                    || (written.hardlink_key(path, node))
-                        .and_then(|key| hardlink_candidates.get(&key))
-                        .is_some_and(|first| written.failed.contains(first))
-                    || inode_of(path)
-                        .is_some_and(|there| written.failed_inodes.contains(&there.key())));
+            // plan: their first name is; nor is another path to its place,
+            // an error too), gets no times (set_metadata).
+            let mut failed = false;
+            if !written.failed.is_empty() && node.is_file() {
+                let first = (written.hardlink_key(path, node))
+                    .and_then(|key| hardlink_candidates.get(&key))
+                    .unwrap_or(path);
+                failed = written.failed.contains(path) || written.failed.contains(first);
+                if !failed
+                    && inode_of(path)
+                        .is_none_or(|there| written.failed_inodes.contains(&there.key()))
+                {
+                    failed = true;
+                    if first == path {
+                        error!(
+                            "restore {}: contents not restored by another path to it",
+                            path.display()
+                        );
+                        tally.always();
+                    }
+                }
+            }
             if set_metadata(dest, opts, path, node, create, failed, tally) {
                 LateAttrs {
                     flags: osattrs::file_flags(node),
@@ -986,13 +1021,18 @@ fn restore_metadata(
             && let Some(canonical) = hardlink_candidates.get(&key)
             && canonical != &path
         {
-            if written.left_alone.contains(canonical) {
+            if is_left(canonical, &node) {
                 error!(
                     "restore {}: not linked to {}, which was left as it is",
                     path.display(),
                     canonical.display()
                 );
                 pass.tally.always();
+                not_linked.extend(inode_of(&path).map(|there| there.key()));
+                continue;
+            }
+            if written.linked_elsewhere.contains(&path) {
+                elsewhere.push((path, canonical));
                 continue;
             }
             // BackOtter: a name already of that file stays.
@@ -1015,9 +1055,19 @@ fn restore_metadata(
                         canonical.display()
                     );
                     pass.tally.always();
+                    not_linked.extend(inode_of(&path).map(|there| there.key()));
                     continue;
                 }
             }
+        } else if node.is_file() && is_left(&path, &node) {
+            // BackOtter (QA 32): nor does a name get anything that leads to
+            // such a file by another path.
+            error!(
+                "restore {}: left as it is, its hard link not broken by another path to it",
+                path.display()
+            );
+            pass.tally.always();
+            continue;
         }
 
         match node.node_type {
@@ -1092,6 +1142,19 @@ fn restore_metadata(
     }
     if let Some(err) = stream_err {
         return Err(err);
+    }
+    // BackOtter (QA 32): a name whose link was left to another path to its
+    // place, but not made by that.
+    for (path, first) in elsewhere {
+        let first = inode_of(first).map(|first| first.key());
+        let there = inode_of(&path).map(|there| there.key());
+        if there.is_none_or(|there| not_linked.contains(&there) && first != Some(there)) {
+            error!(
+                "restore {}: hard link not made by another path to it",
+                path.display()
+            );
+            tally.always();
+        }
     }
     // BackOtter: a hard-linked file with names on two volumes of the
     // destination is two files there, unless it is mounted at both (a bind
@@ -1910,9 +1973,16 @@ pub struct RestorePlan {
     /// broken, or their place is another file's: no contents, no metadata,
     /// and the snapshot's other names for them not linked to them.
     left_alone: BTreeSet<PathBuf>,
+    /// BackOtter: the inodes that such files have
+    /// ([`places::Places::left`]): no other name that leads to one gets
+    /// anything by it either.
+    left: BTreeSet<u64>,
     /// BackOtter: how many of them have another file's contents, as their
     /// place is that one's: the restore fails for them.
     left_out: usize,
+    /// BackOtter: the later names of hard-linked files whose place another
+    /// name leads to by another path, and is linked to the first there.
+    linked_elsewhere: BTreeSet<PathBuf>,
     /// BackOtter: what the files were read with.
     contents: Contents,
     /// BackOtter: which contents each inode there was in the destination has

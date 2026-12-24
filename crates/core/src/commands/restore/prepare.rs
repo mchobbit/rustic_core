@@ -191,7 +191,7 @@ struct LinkGroup {
 }
 
 /// BackOtter: a first name of a [`LinkGroup`]: in the snapshot, its node, and
-/// what its place in the destination is made of ([`Place::of_shared`]). Every
+/// what its place in the destination is made of ([`Place::of_first`]). Every
 /// hard-linked file of the snapshot can have one, until the walk is done.
 #[derive(Debug)]
 struct FirstName {
@@ -668,6 +668,9 @@ pub(super) struct Prepare<'a> {
     /// snapshot: whose hard link couldn't be broken, or whose place is
     /// another file's.
     left_alone: BTreeSet<PathBuf>,
+    /// The later names of hard-linked files that are linked to the first by
+    /// another path to their place.
+    linked_elsewhere: BTreeSet<PathBuf>,
     /// Which file of the snapshot has which place in the destination.
     pub(super) places: Places,
     /// The files whose contents weren't backed up, with whether the walk
@@ -747,6 +750,7 @@ impl<'a> Prepare<'a> {
             dirs,
             replaced: Replaced::default(),
             left_alone: BTreeSet::new(),
+            linked_elsewhere: BTreeSet::new(),
             places: Places::new(dest_path, filled || dest.clones(), opts, dry_run),
             unread: Some(Vec::new()),
             read_only: Some(Vec::new()),
@@ -1119,7 +1123,8 @@ impl<'a> Prepare<'a> {
         place: Place,
     ) {
         if matches!(place.there, There::Same(_)) {
-            self.leave(path, place);
+            self.places.leave(place);
+            _ = self.linked_elsewhere.insert(path.to_path_buf());
             return;
         }
         self.places.hold_link(path, place);
@@ -1182,7 +1187,7 @@ impl<'a> Prepare<'a> {
             if !self.break_shared(path, node, target, place, false) {
                 return Ok(());
             }
-            place.shared = false;
+            place.now = None;
         }
         if let Some(size) = osattrs::unread_size(node) {
             place.source.contents = Contents::unread(node);
@@ -1197,10 +1202,12 @@ impl<'a> Prepare<'a> {
                 let (removed, put_back) = self.remove_held(target, sets, |target, places, _| {
                     places.remove(target, |target| std::fs::remove_file(target))
                 });
-                place.shared &= removed.is_err();
-                if let Err(err) = removed {
-                    warn!("restore {}: {err}", path.display());
-                    self.count();
+                match removed {
+                    Ok(()) => place.now = None,
+                    Err(err) => {
+                        warn!("restore {}: {err}", path.display());
+                        self.count();
+                    }
                 }
                 if let Err(err) = put_back {
                     self.put_back_failed(target, &err);
@@ -1209,7 +1216,7 @@ impl<'a> Prepare<'a> {
         }
         let others = match place.mounted {
             Some(file) => self.outside.contains(&file),
-            None => place.exists && place.shared,
+            None => place.exists && place.is_shared(),
         };
         if self.opts.exact && others {
             if let Some(key) = super::hardlink_key(node, &self.places.contents, 0)
@@ -1504,8 +1511,8 @@ impl<'a> Prepare<'a> {
             for first in &group.firsts {
                 let (path, node) = (&first.path, &first.node);
                 let target = &*self.target_of(path)?;
-                let place = Place::of_shared(first.source, first.entry);
                 let file = self.places.there(target, first.entry);
+                let place = Place::of_first(first.source, first.entry, file);
                 let there = file.map(|file| file.key());
                 let stays = there.is_some_and(|key| mounted.contains(&(key, node.meta.inode)));
                 let is_kept = |file| group.kept(first, file, &self.places, self.dest);
@@ -1515,11 +1522,13 @@ impl<'a> Prepare<'a> {
                         continue;
                     }
                 } else {
-                    if !self.break_shared(path, node, target, place, true) {
-                        continue;
-                    }
+                    // This name gets another file, or stays as it is: what is
+                    // there gets no contents by it.
                     if !kept.contains(&there) {
                         self.places.release(there);
+                    }
+                    if !self.break_shared(path, node, target, place, true) {
+                        continue;
                     }
                 }
                 self.plan_file(plan, repo, path, node, target, place)?;
@@ -1584,6 +1593,8 @@ impl<'a> Prepare<'a> {
     /// errors counted and the files planned.
     pub(super) fn into_plan(mut self, plan: &mut RestorePlan, stats: &mut RestoreStats) {
         plan.left_alone = self.left_alone;
+        plan.linked_elsewhere = self.linked_elsewhere;
+        plan.left = std::mem::take(&mut self.places.left);
         plan.left_out = self.left_out;
         plan.held = self.places.take_held();
         plan.contents = self.places.contents;

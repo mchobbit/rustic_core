@@ -1481,6 +1481,12 @@ that either program restores what the other backed up.
   wherever it is mounted, an error each, and its other names get a file of
   their own. A file that has one name, and is mounted from that (a
   container's `/etc/hosts`), is written in place.
+- What can't be restored at a place (contents that can't be written, a hard
+  link that can't be broken under `--exact`, or made, as something is
+  mounted on the entry by another path) is an error by each path to it, and
+  none sets the snapshot's times there, by which the next restore would take
+  it for right (QA 32). The later names of a hard-linked file whose contents
+  can't be written say nothing, as before.
 - `--dry-run` says what the restore does then, with its figures and errors
   (QA 32): what that has removed by the time it comes to a name (a symlink
   in a directory's place, a hard link to another file, an entry of another

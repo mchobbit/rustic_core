@@ -65,6 +65,11 @@ impl Contents {
         hash_of(&node.content.as_deref().unwrap_or_default())
     }
 
+    /// Whether `contents` are those of the file `node`, or stand for them.
+    pub(super) fn may_be(&self, contents: u64, node: &Node) -> bool {
+        contents == self.of(node) || contents == Self::unread(node)
+    }
+
     /// What stands for the contents of the file `node` where it wasn't read.
     pub(super) fn unread(node: &Node) -> u64 {
         let birth = node.meta.generic_attributes.timestamp(UNIX_BIRTHTIME);
@@ -226,34 +231,36 @@ pub(super) struct Place {
     pub(super) there: There,
     /// Whether something was there.
     pub(super) exists: bool,
-    /// Whether that is a file with other names.
-    pub(super) shared: bool,
+    /// What is there by now, if anything is.
+    pub(super) now: Option<Inode>,
     /// Whether the entry is one that the metadata pass links to the first
     /// name of the file that is there.
     linked: bool,
     /// The key of its entry, `None` if something is mounted there, or is
     /// there by a name that isn't found.
     pub(super) entry: Option<u64>,
-    /// Whether that entry was there.
-    has_entry: bool,
     /// What is mounted there, if anything is, by [`Inode::key`].
     pub(super) mounted: Option<u64>,
 }
 
 impl Place {
-    /// That of a name of the file `source` which had the entry `entry`, of a
-    /// file there with other names, and is held ([`Places::hold`]).
-    pub(super) const fn of_shared(source: Source, entry: Option<u64>) -> Self {
+    /// That of the first name of the hard-linked file `source`, which waited
+    /// until the walk was done: with the entry `entry`, and `now` there.
+    pub(super) const fn of_first(source: Source, entry: Option<u64>, now: Option<Inode>) -> Self {
         Self {
             source,
             there: There::Nobody,
             exists: true,
-            shared: true,
+            now,
             linked: false,
             entry,
-            has_entry: entry.is_some(),
             mounted: None,
         }
+    }
+
+    /// Whether a file with other names is there.
+    pub(super) fn is_shared(self) -> bool {
+        self.now.is_some_and(|now| now.is_file && now.links > 1)
     }
 
     /// Whether what is there has the name's contents, or gets them by
@@ -321,6 +328,10 @@ pub(super) struct Places {
     held: BTreeMap<u64, Source>,
     /// Those of `held` that are mounted at one of their names.
     mounted: BTreeSet<u64>,
+    /// The inodes there, by [`Inode::key`], that nothing of the snapshot's
+    /// has, but names of it lead to: they stay as they are, as such a name
+    /// couldn't be given a file of its own (`--exact`).
+    pub(super) left: BTreeSet<u64>,
     /// The file that has each entry, by its key, where its inode doesn't
     /// tell: it isn't there yet, or has other names. And whether it is a
     /// later name of that.
@@ -409,10 +420,9 @@ impl Places {
             source: Source::of(node, &self.contents, self.start),
             there: There::Nobody,
             exists,
-            shared: false,
+            now: None,
             linked: false,
             entry: None,
-            has_entry: false,
             mounted: None,
         };
         if !self.on {
@@ -425,11 +435,9 @@ impl Places {
         } else {
             place.entry = self.find_entry(target, there, seen);
         }
-        let there = self.by_now(target, there, place.entry);
-        place.has_entry = there.is_some() && place.entry.is_some();
-        place.shared = there.is_some_and(|there| there.is_file && there.links > 1);
-        self.count_name(there, place.entry);
-        (place.there, place.linked) = self.look(there, place.entry, Some(place.source));
+        place.now = self.by_now(target, there, place.entry);
+        self.count_name(place.now, place.entry);
+        (place.there, place.linked) = self.look(place.now, place.entry, Some(place.source));
         place
     }
 
@@ -542,6 +550,7 @@ impl Places {
             self.hold_entry(place, false);
         }
         if let Some(there) = there {
+            _ = self.left.remove(&there.key());
             _ = self.held.entry(there.key()).or_insert(place.source);
             if there.mounted {
                 _ = self.mounted.insert(there.key());
@@ -562,15 +571,21 @@ impl Places {
     /// is there.
     pub(super) fn hold_link(&mut self, path: &Path, place: Place) {
         self.hold_entry(place, true);
-        if place.has_entry {
+        if place.now.is_some() && place.entry.is_some() {
             _ = self.link_over.insert(path_key(path));
         }
     }
 
-    /// The entry of `place` stays as it is, for all the restore does.
+    /// The entry of `place` stays as it is, for all the restore does, and
+    /// what is there too, if no other name has that.
     pub(super) fn leave(&mut self, place: Place) {
         let source = match place.there {
-            There::Nobody => place.source,
+            There::Nobody => {
+                let now = place.now.map(|now| now.key());
+                self.left
+                    .extend(now.filter(|now| !self.held.contains_key(now)));
+                place.source
+            }
             There::Linked(other) | There::Mounted(other) | There::Same(other) => other,
         };
         self.hold_entry(Place { source, ..place }, true);
