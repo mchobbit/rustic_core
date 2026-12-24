@@ -432,6 +432,7 @@ struct Written {
     contents: Contents,
     volumes: Volumes,
     apart: Vec<(PathBuf, PathBuf)>,
+    link_over: BTreeSet<u64>,
 }
 
 impl Written {
@@ -486,6 +487,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     written.contents = file_infos.contents;
     written.volumes = file_infos.volumes;
     written.apart = file_infos.apart;
+    written.link_over = file_infos.link_over;
 
     let p = repo.progress_spinner("setting metadata...");
     let errors = restore_metadata(
@@ -1193,8 +1195,9 @@ fn link_or_copy(
 /// name is gone ([`remove_held`]).
 ///
 /// What is in the way stays where it is another file of the snapshot's, by
-/// `written`, that this restore made there under a name that differs in case
-/// (a case-insensitive directory): this name has no place then.
+/// `written`, and wasn't there when the plan was made: this restore made it
+/// under a name that differs in case (a case-insensitive directory), and
+/// this name has no place then.
 ///
 /// # Errors
 ///
@@ -1218,7 +1221,7 @@ fn link_name(
     };
     let there = Inode::at(&target).and_then(|there| written.held.get(&there.key()));
     if there.is_some_and(|there| *there != written.contents.of(node))
-        && places::name_there(&target).as_deref() != target.file_name()
+        && !written.link_over.contains(&places::path_key(path))
     {
         return Err(std::io::Error::other(
             "its place is another file's of the snapshot, with other contents",
@@ -1881,6 +1884,9 @@ pub struct RestorePlan {
     /// BackOtter: the first names of hard-linked files on a volume where
     /// their first names on another can't be linked, each with that.
     apart: Vec<(PathBuf, PathBuf)>,
+    /// BackOtter: the later names of hard-linked files that replace what is
+    /// at their place ([`places::Places::link_over`]).
+    link_over: BTreeSet<u64>,
     /// The total restore size
     pub restore_size: u64,
     /// The total size of matched content, i.e. content with needs no restore.

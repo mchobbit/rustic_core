@@ -16,7 +16,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
@@ -34,6 +34,12 @@ fn hash_of(value: &impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+/// BackOtter: what stands for the path `path` in the snapshot in
+/// [`Places::link_over`].
+pub(super) fn path_key(path: &Path) -> u64 {
+    hash_of(&path)
 }
 
 /// BackOtter: the contents that the snapshot's files were read with, a hash
@@ -189,6 +195,8 @@ pub(super) struct Place {
     /// The key of its entry, `None` if something is mounted there, or is
     /// there by a name that isn't found.
     entry: Option<u64>,
+    /// Whether that entry was there.
+    has_entry: bool,
     /// What is mounted there, if anything is, by [`Inode::key`].
     pub(super) mounted: Option<u64>,
 }
@@ -254,7 +262,18 @@ pub(super) struct Places {
     /// came to one of them, by [`Inode::key`]: how many it had, and how many
     /// of those the snapshot has or the restore removes.
     names: Option<BTreeMap<u64, (u64, u64)>>,
+    /// The later names of hard-linked files, by [`path_key`], that had
+    /// something at their place when the plan came to them, which the link
+    /// may replace.
+    pub(super) link_over: BTreeSet<u64>,
+    /// What [`Self::name_there`] listed of the directory of the last name
+    /// that it was for, and of those above.
+    listed: Vec<Listed>,
 }
+
+/// BackOtter: a directory that takes names for one which differ by case, and
+/// the names it has, by those in lower case.
+type Listed = (PathBuf, BTreeMap<String, Vec<OsString>>);
 
 impl Places {
     /// For a restore with `opts` into the destination `dest`, which has files
@@ -315,6 +334,7 @@ impl Places {
             exists,
             linked: false,
             entry: None,
+            has_entry: false,
             mounted: None,
         };
         if !self.on {
@@ -329,7 +349,12 @@ impl Places {
             // No link leads to it or from it.
             self.volumes.begin(path, hash_of(&path));
         } else {
-            place.entry = self.entry_key(target, seen || there.is_none());
+            place.entry = match there {
+                Some(there) if !seen => (self.name_there(target, there))
+                    .and_then(|name| self.entry_key(&target.with_file_name(name))),
+                _ => self.entry_key(target),
+            };
+            place.has_entry = there.is_some() && place.entry.is_some();
             self.count_name(there, place.entry);
         }
         (place.there, place.linked) = self.look(there, place.entry, Some(place.source));
@@ -391,7 +416,7 @@ impl Places {
         });
         let mut seen = BTreeSet::new();
         for (path, file) in beneath.chain(extra) {
-            let entry = self.entry_key(&path, true);
+            let entry = self.entry_key(&path);
             if let Some((_, names)) = left.get_mut(&file)
                 && let Some(entry) = entry.filter(|entry| !self.entries.contains_key(entry))
                 && seen.insert(entry)
@@ -451,9 +476,19 @@ impl Places {
 
     /// The entry of `place` is its file's from now on, whatever is there: a
     /// later name of it (`linked`) or not.
-    pub(super) fn hold_entry(&mut self, place: Place, linked: bool) {
+    fn hold_entry(&mut self, place: Place, linked: bool) {
         if let Some(entry) = place.entry {
             _ = self.entries.entry(entry).or_insert((place.source, linked));
+        }
+    }
+
+    /// The entry of `place`, of the name `path` of the snapshot, is that of
+    /// a later name of its file from now on: a link takes the place of what
+    /// is there.
+    pub(super) fn hold_link(&mut self, path: &Path, place: Place) {
+        self.hold_entry(place, true);
+        if place.has_entry {
+            _ = self.link_over.insert(path_key(path));
         }
     }
 
@@ -495,7 +530,7 @@ impl Places {
         if there.is_dir {
             return !self.dirs.contains_key(&there.key());
         }
-        let is = self.look(Some(there), self.entry_key(path, true), None).0;
+        let is = self.look(Some(there), self.entry_key(path), None).0;
         if matches!(is, There::Same(_) | There::Mounted(_)) {
             return false;
         }
@@ -506,17 +541,37 @@ impl Places {
         true
     }
 
-    /// The key of the entry that the name `target` leads to: its
-    /// directory's, and its name there, `target`'s own (`exact`: it is there
-    /// by that, or isn't there), or one that has to be looked for
-    /// ([`name_there`]).
-    fn entry_key(&self, target: &Path, exact: bool) -> Option<u64> {
-        let name = if exact {
-            target.file_name()?.to_os_string()
-        } else {
-            name_there(target)?
-        };
+    /// The key of the entry `target`, there or not by that name: its
+    /// directory's, and the name.
+    fn entry_key(&self, target: &Path) -> Option<u64> {
+        let name = target.file_name()?;
         Some(hash_of(&(self.dir_key(target.parent()?), name)))
+    }
+
+    /// The name in its directory of `there`, what `target` leads to:
+    /// `target`'s own, or one that differs by case, in a directory that
+    /// takes both for one; `None` if it has none such. Only such a directory
+    /// is listed, and once, however many of its names this is for: they come
+    /// in the order of their paths.
+    fn name_there(&mut self, target: &Path, there: Inode) -> Option<OsString> {
+        let (dir, name) = (target.parent()?, target.file_name()?);
+        let fold = |name: &OsStr| name.to_string_lossy().to_lowercase();
+        self.listed.retain(|(listed, _)| dir.starts_with(listed));
+        if self.listed.last().is_none_or(|(listed, _)| listed != dir) {
+            let other = swapped(name).and_then(|name| Inode::at(&dir.join(name)));
+            if other.is_none_or(|other| other.key() != there.key()) {
+                return Some(name.to_os_string());
+            }
+            let mut names = BTreeMap::<_, Vec<_>>::new();
+            for entry in std::fs::read_dir(walkdir::short_path(dir)).ok()? {
+                let name = entry.ok()?.file_name();
+                names.entry(fold(&name)).or_default().push(name);
+            }
+            self.listed.push((dir.to_path_buf(), names));
+        }
+        let names = self.listed.last()?.1.get(&fold(name))?;
+        let own = names.iter().find(|there| *there == name);
+        own.or_else(|| names.last()).cloned()
     }
 
     /// A key for the directory `dir`, or the one that a symlink there leads
@@ -533,22 +588,22 @@ impl Places {
     }
 }
 
-/// BackOtter: the name in its directory of what `path` leads to: `path`'s
-/// own, or, in a case-insensitive directory, one that differs in case.
-pub(super) fn name_there(path: &Path) -> Option<OsString> {
-    let fold = |name: &OsString| name.to_string_lossy().to_lowercase();
-    let name = path.file_name()?.to_os_string();
-    let mut other = None;
-    for entry in std::fs::read_dir(walkdir::short_path(path.parent()?)).ok()? {
-        let there = entry.ok()?.file_name();
-        if there == name {
-            return Some(there);
-        }
-        if fold(&there) == fold(&name) {
-            other = Some(there);
-        }
-    }
-    other
+/// BackOtter: a name that differs from `name` by case alone: that of its
+/// ASCII letters, or, if it has none, of the others. `None` if it has no
+/// letter with a case.
+fn swapped(name: &OsStr) -> Option<OsString> {
+    let name = name.to_str()?;
+    let swap = |c: char| match c {
+        'a'..='z' => c.to_ascii_uppercase(),
+        _ => c.to_ascii_lowercase(),
+    };
+    let others = [
+        name.chars().map(swap).collect(),
+        name.to_uppercase(),
+        name.to_lowercase(),
+    ];
+    let other = others.into_iter().find(|other| other != name);
+    other.map(OsString::from)
 }
 
 #[cfg(all(test, unix))]
@@ -621,25 +676,50 @@ mod tests {
     }
 
     /// QA 32: an entry is found by its own name, beside one that differs in
-    /// case too, or else by such a one.
+    /// case too, or else by such a one, where the directory takes both for
+    /// one (here they are links to one file). Only then it is listed, once.
     #[test]
     fn an_entry_by_its_name() {
         let dir = tempfile::tempdir().unwrap();
-        let names = ["log", "LOG", "Data"];
-        for name in names {
-            fs::write(dir.path().join(name), "").unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("log"), "").unwrap();
+        if fs::exists(path("LOG")).unwrap() {
+            return; // They are one here.
         }
-        if fs::read_dir(&dir).unwrap().count() < names.len() {
-            return; // log and LOG are one here.
+        fs::write(path("LOG"), "").unwrap();
+        fs::write(path("data"), "").unwrap();
+        fs::hard_link(path("data"), path("DATA")).unwrap();
+        let mut places = Places::default();
+        let mut name_there = |name: &Path, there: &str| {
+            let there = Inode::at(&path(there)).unwrap();
+            let name = places.name_there(name, there);
+            (name, places.listed.len())
+        };
+        let is = |name: &str| Some(OsString::from(name));
+        for name in ["log", "LOG", "1"] {
+            assert_eq!(name_there(&path(name), "log"), (is(name), 0));
         }
-        for (name, there) in [
-            ("log", Some("log")),
-            ("LOG", Some("LOG")),
-            ("data", Some("Data")),
-            ("dat", None),
+        for name in ["data", "DATA", "log"] {
+            assert_eq!(name_there(&path(name), "data"), (is(name), 1));
+        }
+        let (name, _) = name_there(&path("Data"), "data");
+        assert_eq!(name.unwrap().to_ascii_lowercase(), "data");
+        fs::write(path("since"), "").unwrap();
+        assert_eq!(name_there(&path("since"), "since"), (None, 1));
+        assert_eq!(name_there(Path::new("/f"), "log"), (is("f"), 0));
+    }
+
+    #[test]
+    fn a_name_in_another_case() {
+        for (name, other) in [
+            ("Log.1", Some("lOG.1")),
+            ("\u{e9}a", Some("\u{e9}A")),
+            ("\u{e9}", Some("\u{c9}")),
+            ("\u{c9}", Some("\u{e9}")),
+            ("1.\u{65e5}", None),
         ] {
-            let is = name_there(&dir.path().join(name));
-            assert_eq!(is.as_deref(), there.map(OsStr::new), "{name}");
+            let is = swapped(OsStr::new(name));
+            assert_eq!(is.as_deref(), other.map(OsStr::new), "{name}");
         }
     }
 
@@ -678,7 +758,8 @@ mod tests {
     }
 
     /// QA 32: a hard-linked file that is there by a name that can't be told
-    /// (the directory can't be read) keeps it: it may be another's.
+    /// (the directory takes names for one that differ by case, and can't be
+    /// read) keeps it: it may be another's.
     #[test]
     fn a_name_not_found_is_no_link_to_remove() {
         use std::os::unix::fs::PermissionsExt;
@@ -687,7 +768,9 @@ mod tests {
         let (sub, target) = (dir.path().join("d"), dir.path().join("d/f"));
         fs::create_dir(&sub).unwrap();
         fs::write(&target, "").unwrap();
-        fs::hard_link(&target, dir.path().join("g")).unwrap();
+        for link in ["g", "d/F"] {
+            _ = fs::hard_link(&target, dir.path().join(link));
+        }
         let mut places = Places::new(dir.path(), true, RestoreOptions::default());
         let [first, mut second] = [1, 2].map(|inode| node(NodeType::File, inode));
         second.content = Some(vec![crate::blob::DataId::default()]);
@@ -721,7 +804,7 @@ mod tests {
         for _ in 0..2 {
             let volume = there.volume(Path::new("/dev"));
             assert_eq!(places.volumes.of(Path::new("name")), volume);
-            let key = |path: &Path| places.entry_key(&path.join("name"), true);
+            let key = |path: &Path| places.entry_key(&path.join("name"));
             assert_eq!(key(&link), key(Path::new("/dev")));
             assert_ne!(key(&link), key(dir.path()));
             places.dir(Path::new(""), &node(NodeType::Dir, 5), &link);

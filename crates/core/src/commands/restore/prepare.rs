@@ -1075,7 +1075,7 @@ impl<'a> Prepare<'a> {
             self.leave(path, place);
             return;
         }
-        self.places.hold_entry(place, true);
+        self.places.hold_link(path, place);
         if let Some(group) = self.groups.get_mut(&HardlinkKey { volume: 0, ..key }) {
             group.others.push((key.volume, target.clone()));
         }
@@ -1534,6 +1534,7 @@ impl<'a> Prepare<'a> {
         plan.held = self.places.take_held();
         plan.contents = self.places.contents;
         plan.volumes = self.places.volumes;
+        plan.link_over = self.places.link_over;
         plan.dirs = self.dirs;
         stats.errors += self.errors;
         stats.files.restore += self.files.restore;

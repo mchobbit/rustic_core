@@ -906,6 +906,41 @@ fn test_restore_a_link_across_a_mount(set_up_repo: Result<RepoOpen>) -> Result<(
     Ok(())
 }
 
+/// BackOtter (QA 32): a restore lists no directory for each file in it,
+/// which took a time that grew with the square of their number: a later
+/// name of a hard-linked file, there as a link to another file of the
+/// snapshot's (trees that rotate), gets its link in a directory that can't
+/// be read too. As root any can.
+#[rstest]
+#[cfg(unix)]
+fn test_restore_links_in_a_directory_not_read(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (source, target) = (tempdir()?, tempdir()?);
+    let (s, t) = (source.path(), target.path().join("test"));
+    for dir in ["0", "1", "2"] {
+        fs::create_dir(s.join(dir))?;
+        fs::create_dir_all(t.join(dir))?;
+    }
+    fs::write(s.join("0/f"), "new")?;
+    fs::hard_link(s.join("0/f"), s.join("1/f"))?;
+    fs::write(s.join("2/f"), "old")?;
+    fs::write(t.join("1/f"), "old")?;
+    fs::hard_link(t.join("1/f"), t.join("2/f"))?;
+    fs::set_permissions(t.join("1"), fs::Permissions::from_mode(0o300))?;
+
+    let repo = backed_up(set_up_repo?, s)?;
+    let nodes = latest_nodes(&repo)?;
+    let opts = RestoreOptions::default();
+    let restored = restore_nodes(&repo, target.path(), opts, false, &nodes)?;
+    assert_eq!(restored, [1, 0, 3, 0]);
+    for (name, data) in [("0/f", "new"), ("1/f", "new"), ("2/f", "old")] {
+        assert_eq!(fs::read_to_string(t.join(name))?, data, "{name}");
+    }
+    assert_eq!(fs::metadata(t.join("0/f"))?.nlink(), 2);
+    Ok(())
+}
+
 /// BackOtter (QA 32): where the system refuses a hard link that nothing
 /// said it would (into another directory, here, under Landlock; into one
 /// with another project ID or encryption policy; on a file system without
