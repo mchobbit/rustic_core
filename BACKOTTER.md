@@ -1447,13 +1447,14 @@ that either program restores what the other backed up.
   goes to the first name that leads to it, with its contents whole (under
   `--exact`, one that something is mounted on comes after the others). One
   that is only linked there is removed, and restored as a file of its own.
-  Any other with other contents is left out: an error, and exit 1. It is a
-  warning alone where the snapshot says that they were one place at backup
-  too (the directory, or the mounted file, had one inode number by both
-  paths), and that it changed after the backup began
-  (`RestoreOptions::for_snapshot`): a log written to between the reads by
-  each path. So it is where they were one file of one size and time, its
-  blobs cut otherwise for one path: nothing is lost.
+  Any other with other contents is left out: an error, and the restore fails
+  for it once the rest is there (exit 1, without `--strict-exit` too), as
+  for contents that can't be written. It is a warning alone where the
+  snapshot says that they were one place at backup too (the directory, or
+  the mounted file, had one inode number by both paths), and that it changed
+  after the backup began (`RestoreOptions::for_snapshot`): a log written to
+  between the reads by each path. So it is where they were one file of one
+  size and time, its blobs cut otherwise for one path: nothing is lost.
   The plan knows what is where by device and inode, and where the system
   says which subvolume a file is in (btrfs, bcachefs, an overlay with a
   layer on either), by that and its birth time (`osattrs::Inode`,

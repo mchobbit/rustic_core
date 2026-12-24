@@ -584,8 +584,9 @@ fn test_restore_through_a_bind_mount(set_up_repo: Result<RepoOpen>) -> Result<()
 /// BackOtter (QA 32): the same for a file mounted alone, `m/log` a bind
 /// mount of `d/log`: as the first of the two was read, whole, with a
 /// warning where it was written to between the reads. With another inode
-/// number the second was another file at backup: it is left out, an error.
-/// Restored where nothing is mounted, each has a file of its own.
+/// number the second was another file at backup: it is left out, an error,
+/// and the restore fails for it, once the rest is there. Restored where
+/// nothing is mounted, each has a file of its own.
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_over_a_file_mounted_twice(set_up_repo: Result<RepoOpen>) -> Result<()> {
@@ -633,9 +634,11 @@ fn test_restore_over_a_file_mounted_twice(set_up_repo: Result<RepoOpen>) -> Resu
         for (nodes, errors) in [(&nodes, 0), (&others, 1)] {
             fs::write(t.join("d/log"), "written to since")?;
             for (dry_run, files) in [(true, 1), (false, 1), (false, 0)] {
-                let figures = restore_nodes(&repo, &dir, opts, dry_run, nodes)?;
+                let restored = restore_or_fail(&repo, &dir, opts, dry_run, nodes)?;
                 let bytes = files * "first".len() as u64;
-                assert_eq!(figures, [0, files, bytes, errors], "{opts:?}, {dry_run}");
+                let lost = if dry_run { 0 } else { errors };
+                let figures = ([0, files, bytes, errors], lost);
+                assert_eq!(restored, figures, "{opts:?}, {dry_run}");
                 let now = if dry_run { "written to since" } else { "first" };
                 for name in ["d/log", "m/log"] {
                     assert_eq!(fs::read_to_string(t.join(name))?, now, "{name}: {opts:?}");
@@ -1175,15 +1178,16 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
     /// mounted in it (`from>at`; `>>`: it wasn't at backup); the names in the
     /// snapshot (`name=version#inode`, where that isn't `first#5`); what is
     /// there then, with the names that the snapshot hasn't got but `--delete`
-    /// leaves; the errors; and with which options: none (`p`), `--delete`,
-    /// `--verify-existing`, `--exact`.
+    /// leaves; the errors, or, where names are left out, the plan's, and for
+    /// how many the restore fails (`errors, lost`); and with which options:
+    /// none (`p`), `--delete`, `--verify-existing`, `--exact`.
     const CASES: &[&str] = &[
         // Read by three paths, and written to since the first: one file at
         // backup, which has the first version. If they weren't one, or it
         // wasn't written to, each other name is an error.
         "old:n/f | n>m n>z | m/f n/f=since z/f=since | first:m/f,n/f,z/f | 0 | pdve",
-        "old:n/f | n>>m n>>z | m/f n/f=since z/f=since | first:m/f,n/f,z/f | 2 | pdve",
-        "old:n/f | n>m n>z | m/f n/f=other z/f=other | first:m/f,n/f,z/f | 2 | pdve",
+        "old:n/f | n>>m n>>z | m/f n/f=since z/f=since | first:m/f,n/f,z/f | 2, 2 | pdve",
+        "old:n/f | n>m n>z | m/f n/f=other z/f=other | first:m/f,n/f,z/f | 2, 2 | pdve",
         // The first path to it wasn't read.
         "old:n/f | n>m | m/f=unread n/f | first:m/f,n/f | 0 | pdve",
         // Links that are right already stay, by both paths.
@@ -1199,7 +1203,7 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
         // Another file has n/f's place, with the same contents or others:
         // n/g isn't linked to that.
         " | n>>m | a/f m/f=first#6 n/f n/g | first:a/f,n/g first:m/f,n/f | 0 | pdve",
-        " | n>>m | m/f=other#6 n/f n/g | other:m/f,n/f first:n/g | 1 | pdve",
+        " | n>>m | m/f=other#6 n/f n/g | other:m/f,n/f first:n/g | 1, 1 | pdve",
         // A symlink in the snapshot takes no place of a file's either.
         "old:n/f | n>>m | m/f n/f=link#6 | first:m/f,n/f | 2 | pdve",
         // What makes way for a link in n is no file of the snapshot's.
@@ -1225,9 +1229,9 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
         // Under --exact the name it is mounted at comes last, and finds its
         // place taken by a file that kept the inode.
         "first:a/f,b/f | b/f>>m/log y>z | a/f a/g b/f=first#6 m/log=other#7 z/g=first#6 \
-         | first:a/f,a/g first:b/f,m/log first:z/g | 2 | e",
+         | first:a/f,a/g first:b/f,m/log first:z/g | 1, 1 | e",
         "first:c/g,n/f | n>b n/f>>m/log | b/f c/g c/x m/log=other#7 n/f \
-         | first:b/f,c/g,c/x,m/log,n/f | 1 | pdve",
+         | first:b/f,c/g,c/x,m/log,n/f | 1, 1 | pdve",
         // One mounted from names that the snapshot hasn't got is a file of
         // its own, and keeps the last of them.
         "old:a/x | a/x>m/log | a/log m/log | first:a/log first:m/log,a/x | 1 | pdve",
@@ -1361,8 +1365,10 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
                 assert!(ok(mount.arg("--bind").arg(from).arg(at)), "{what}");
             }
 
-            let restored = restore_nodes(&repo, dest.path(), opts, false, &nodes)?;
-            assert_eq!(restored[3], errors.parse::<u64>()?, "{what}");
+            let (errors, lost) = errors.split_once(", ").unwrap_or((errors, "0"));
+            let (errors, lost) = (errors.parse::<u64>()?, lost.parse::<u64>()?);
+            let restored = restore_or_fail(&repo, dest.path(), opts, false, &nodes)?;
+            assert_eq!((restored.0[3], restored.1), (errors, lost), "{what}");
             let mut inodes = std::collections::BTreeSet::new();
             for (data, names) in &then {
                 let first = fs::metadata(t.join(names[0]))?;
@@ -1388,8 +1394,8 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
                     assert_eq!(t.join(name).exists(), is, "{name}: {what}");
                 }
             }
-            let again = restore_nodes(&repo, dest.path(), opts, false, &nodes)?;
-            assert_eq!(again, [0, 0, 0, restored[3]], "again: {what}");
+            let again = restore_or_fail(&repo, dest.path(), opts, false, &nodes)?;
+            assert_eq!(again, ([0, 0, 0, errors], lost), "again: {what}");
             for (data, names) in &then {
                 for name in names {
                     let is = fs::read_to_string(t.join(name))?;
@@ -1409,6 +1415,8 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_does_what_the_dry_run_says(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     /// Of each: what is there (`name=contents`, `name=:other`, a hard link,
     /// `name=>target`, a symlink, `name=/`, a directory), and the snapshot's
     /// names, each contents three bytes. `!`: something is in the way that
@@ -1536,6 +1544,13 @@ fn test_restore_does_what_the_dry_run_says(set_up_repo: Result<RepoOpen>) -> Res
             let done = restored.as_ref().is_ok_and(|figures| figures[3] == 0);
             assert_eq!(done, !blocked, "{what}: {restored:?}");
             if blocked {
+                // A directory in a file's way has that one's mode now, and
+                // can't be removed as it is but by root.
+                for path in read.iter().map(|(name, _)| t.join(name)) {
+                    if path.is_dir() {
+                        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                    }
+                }
                 continue;
             }
             for (name, contents) in &read {
@@ -1666,10 +1681,9 @@ fn in_a_child(
 
 /// BackOtter (QA 32): of two names of the snapshot that a case-insensitive
 /// directory takes for one entry, the first has it, with its contents
-/// whole, and the second is left out, an error; both contents were written
-/// into it. Where nothing was there, the one whose blob is written first
-/// has it, and the restore fails for the other. On macOS, or as root (a loop
-/// ext4).
+/// whole, and the second is left out, an error, for which the restore fails;
+/// both contents were written into it. Where nothing was there, the one
+/// whose blob is written first has it. On macOS, or as root (a loop ext4).
 #[rstest]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn test_restore_two_names_of_one_entry(set_up_repo: Result<RepoOpen>) -> Result<()> {
@@ -1717,10 +1731,9 @@ fn test_restore_two_names_of_one_entry(set_up_repo: Result<RepoOpen>) -> Result<
         if linked {
             fs::hard_link(t.join("A"), &outside)?;
         }
-        let planned = restore_nodes(&repo, &dst, opts, true, &nodes)?;
-        let restored = restore_nodes(&repo, &dst, opts, false, &nodes)?;
-        assert_eq!(planned, [0, 1, "first".len() as u64, 1], "{opts:?}");
-        assert_eq!(restored, planned, "{opts:?}");
+        let restored = restore_or_fail(&repo, &dst, opts, false, &nodes)?;
+        let figures = [0, 1, "first".len() as u64, 1];
+        assert_eq!(restored, (figures, 1), "{opts:?}");
         assert_eq!(fs::read_to_string(t.join("a"))?, "first", "{opts:?}");
         assert_eq!(fs::read_dir(&t)?.count(), 1);
 
@@ -1728,11 +1741,8 @@ fn test_restore_two_names_of_one_entry(set_up_repo: Result<RepoOpen>) -> Result<
             fs::remove_file(outside)?;
         }
         fs::remove_file(t.join("A"))?;
-        let restored = restore_nodes(&repo, &dst, opts, false, &nodes);
-        assert!(
-            restored.is_err(),
-            "a name left out without an error: {opts:?}"
-        );
+        let (_, lost) = restore_or_fail(&repo, &dst, opts, false, &nodes)?;
+        assert_eq!(lost, 1, "a name left out without an error: {opts:?}");
         let there = (
             &*fs::read_to_string(t.join("a"))?,
             fs::metadata(t.join("a"))?.mtime(),
@@ -1746,8 +1756,8 @@ fn test_restore_two_names_of_one_entry(set_up_repo: Result<RepoOpen>) -> Result<
         first.0.set_file_name("0");
         let mut with_first = nodes.clone();
         with_first.insert(1, first);
-        let restored = restore_nodes(&repo, &dst, opts, false, &with_first)?;
-        assert_eq!(restored, [2, 0, 17, 1], "{opts:?}");
+        let restored = restore_or_fail(&repo, &dst, opts, false, &with_first)?;
+        assert_eq!(restored, ([2, 0, 17, 1], 0), "{opts:?}");
         for (name, data) in [("0", "first"), ("a", "another file")] {
             assert_eq!(fs::read_to_string(t.join(name))?, data, "{name}: {opts:?}");
             fs::remove_file(t.join(name))?;
@@ -2124,8 +2134,6 @@ fn restore_nodes_unlike_planned(
 }
 
 /// BackOtter: [`restore_figures`] for `nodes`, in the order of their paths.
-/// The plan of a restore has the figures that one with `dry_run` has just
-/// before, which leaves all as it is.
 #[cfg(not(windows))]
 fn restore_nodes(
     repo: &rustic_core::Repository<impl rustic_core::IndexedFull>,
@@ -2134,6 +2142,23 @@ fn restore_nodes(
     dry_run: bool,
     nodes: &[(PathBuf, rustic_core::repofile::Node)],
 ) -> Result<[u64; 4]> {
+    let (figures, lost) = restore_or_fail(repo, dir, opts, dry_run, nodes)?;
+    anyhow::ensure!(lost == 0, "failed for {lost} files: {opts:?}");
+    Ok(figures)
+}
+
+/// BackOtter: [`restore_nodes`], and for how many files the restore failed,
+/// as their contents aren't there: its errors are the plan's alone then. The
+/// plan of a restore has the figures that one with `dry_run` has just
+/// before, which leaves all as it is.
+#[cfg(not(windows))]
+fn restore_or_fail(
+    repo: &rustic_core::Repository<impl rustic_core::IndexedFull>,
+    dir: &Path,
+    opts: RestoreOptions,
+    dry_run: bool,
+    nodes: &[(PathBuf, rustic_core::repofile::Node)],
+) -> Result<([u64; 4], u64)> {
     let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
     let ls = nodes.iter().cloned().map(Ok);
     let there = entries(dir)?;
@@ -2149,13 +2174,23 @@ fn restore_nodes(
         assert_eq!(figures(&plan), figures(&planned), "not as said: {opts:?}");
     }
     let (stats, bytes) = (plan.stats, plan.restore_size);
-    let failed = if dry_run {
-        0
-    } else {
-        repo.restore(plan, &opts, ls, &dest)?.errors
-    };
-    let errors = stats.errors + failed;
-    Ok([stats.files.restore, stats.files.modify, bytes, errors])
+    let (mut errors, mut lost) = (stats.errors, 0);
+    if !dry_run {
+        match repo.restore(plan, &opts, ls, &dest) {
+            Ok(outcome) => errors += outcome.errors,
+            Err(err) => {
+                let text = err.to_string();
+                let count = (text.split_once("The contents of `"))
+                    .and_then(|(_, rest)| rest.split_once("` files could not be restored"));
+                let Some((count, _)) = count else {
+                    return Err(err.into());
+                };
+                lost = count.parse()?;
+            }
+        }
+    }
+    let figures = [stats.files.restore, stats.files.modify, bytes, errors];
+    Ok((figures, lost))
 }
 
 /// BackOtter: `dir` and all that can be read below it, each with what tells

@@ -501,13 +501,15 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     p.finish();
 
     // BackOtter: files whose contents couldn't be written fail the restore,
-    // as in BackOtter's restic (exit 1), once everything else is restored.
-    if !written.failed.is_empty() {
+    // as in BackOtter's restic (exit 1), once everything else is restored;
+    // so do those that the plan left out (QA 32).
+    let failed = written.failed.len() + file_infos.left_out;
+    if failed > 0 {
         return Err(RusticError::new(
             ErrorKind::InputOutput,
             "The contents of `{count}` files could not be restored; see the errors above.",
         )
-        .attach_context("count", written.failed.len().to_string()));
+        .attach_context("count", failed.to_string()));
     }
 
     Ok(RestoreOutcome { errors })
@@ -1877,6 +1879,9 @@ pub struct RestorePlan {
     /// broken, or their place is another file's: no contents, no metadata,
     /// and the snapshot's other names for them not linked to them.
     left_alone: BTreeSet<PathBuf>,
+    /// BackOtter: how many of them have another file's contents, as their
+    /// place is that one's: the restore fails for them.
+    left_out: usize,
     /// BackOtter: what the files were read with.
     contents: Contents,
     /// BackOtter: which contents each inode there was in the destination has

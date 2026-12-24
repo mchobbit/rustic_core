@@ -681,6 +681,8 @@ pub(super) struct Prepare<'a> {
     outside: BTreeSet<u64>,
     /// The failures restic counts as errors (`RestoreStats::errors`).
     errors: u64,
+    /// The names left out with an error ([`Self::place`]).
+    left_out: usize,
     /// The files planned: to restore, unchanged, verified, to modify.
     files: FileDirStats,
     /// Whether the destination held something, so that a node's entry may
@@ -746,6 +748,7 @@ impl<'a> Prepare<'a> {
             mounted: opts.exact.then(Vec::new),
             outside: BTreeSet::new(),
             errors: 0,
+            left_out: 0,
             files: FileDirStats::default(),
             may_alias,
             canonical_dest,
@@ -1068,6 +1071,7 @@ impl<'a> Prepare<'a> {
                 path.display()
             );
             self.count();
+            self.left_out += 1;
         }
         self.leave(path, place);
         None
@@ -1567,6 +1571,7 @@ impl<'a> Prepare<'a> {
     /// errors counted and the files planned.
     pub(super) fn into_plan(mut self, plan: &mut RestorePlan, stats: &mut RestoreStats) {
         plan.left_alone = self.left_alone;
+        plan.left_out = self.left_out;
         plan.held = self.places.take_held();
         plan.contents = self.places.contents;
         plan.volumes = self.places.volumes;
