@@ -2481,9 +2481,12 @@ fn test_restore_names_outlive_a_first_name_not_restored(
         let before = ["b", "c", "d"].map(inode);
 
         // a's contents are to come from `from`, which has others by then.
+        // What is there is read: it can be as old as the snapshot's, to the
+        // clock's tick.
         let opts = RestoreOptions::default()
             .delete(delete)
             .exact(exact)
+            .verify_existing(true)
             .origin(SnapshotOrigin::BackOtter);
         let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
         let ls = repo.ls(&node, &LsOptions::default())?;
@@ -2536,10 +2539,13 @@ fn test_restore_nothing_of_an_unrestored_file_on_what_has_its_name(
     set_mode(&t.join("f"), 0o755)?;
     fs::write(t.join("z"), "the same")?;
 
-    // Their contents are to come from z, which has others by then; the
+    // Their contents are to come from z, which has others by then (and is
+    // read: it can be as old as the snapshot's, to the clock's tick); the
     // symlink comes to g's place since the plan.
     let node = repo.node_from_snapshot_path("latest", |_| true)?;
-    let opts = RestoreOptions::default().origin(SnapshotOrigin::BackOtter);
+    let opts = RestoreOptions::default()
+        .verify_existing(true)
+        .origin(SnapshotOrigin::BackOtter);
     let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
     let ls = repo.ls(&node, &LsOptions::default())?;
     let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
