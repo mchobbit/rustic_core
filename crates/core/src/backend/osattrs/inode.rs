@@ -28,6 +28,8 @@ pub(crate) struct Inode {
     pub(crate) links: u64,
     /// Whether it is a directory.
     pub(crate) is_dir: bool,
+    /// Whether it is a regular file.
+    pub(crate) is_file: bool,
     /// Whether it is mounted at the path, as a file or directory can be too
     /// (a bind mount): it can't be removed there, nor another put in its
     /// place. Known on Linux only.
@@ -79,6 +81,7 @@ impl Inode {
             born: (0, 0),
             links: 1,
             is_dir: false,
+            is_file: true,
             mounted: false,
             mount: 0,
         }
@@ -145,6 +148,7 @@ impl Inode {
                 born: (0, 0),
                 links: m.nlink(),
                 is_dir: m.is_dir(),
+                is_file: m.is_file(),
                 mounted: false,
                 mount: 0,
             })
@@ -260,12 +264,14 @@ fn statx(dir: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> std::io
     let subvolume = said(libc::STATX_SUBVOL, there.stx_subvol);
     let born = there.stx_btime;
     let born = (subvolume != 0).then_some((born.tv_sec, born.tv_nsec));
+    let kind = libc::mode_t::from(there.stx_mode) & libc::S_IFMT;
     Ok(Inode {
         numbers: (device, there.stx_ino),
         subvolume,
         born: born.unwrap_or_default(),
         links: there.stx_nlink.into(),
-        is_dir: libc::mode_t::from(there.stx_mode) & libc::S_IFMT == libc::S_IFDIR,
+        is_dir: kind == libc::S_IFDIR,
+        is_file: kind == libc::S_IFREG,
         mounted: there.stx_attributes & mount_root != 0,
         mount: said(libc::STATX_MNT_ID, there.stx_mnt_id),
     })
@@ -297,6 +303,8 @@ mod tests {
             assert_eq!(at(&file).volume(&file), at(path).volume(path));
         }
         assert_eq!([&file, &link].map(|path| at(path).is_dir), [false; 2]);
+        assert_eq!([&file, &link].map(|path| at(path).is_file), [true, false]);
+        assert!(!at(dir.path()).is_file);
         assert_eq!(Inode::behind(&link), Some(at(&file)));
         assert!(at(dir.path()).is_dir);
         assert!(!at(&file).mounted);

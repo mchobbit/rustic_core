@@ -195,12 +195,14 @@ pub(super) struct Place {
     pub(super) there: There,
     /// Whether something was there.
     pub(super) exists: bool,
+    /// Whether that is a file with other names.
+    pub(super) shared: bool,
     /// Whether the entry is one that the metadata pass links to the first
     /// name of the file that is there.
     linked: bool,
     /// The key of its entry, `None` if something is mounted there, or is
     /// there by a name that isn't found.
-    entry: Option<u64>,
+    pub(super) entry: Option<u64>,
     /// Whether that entry was there.
     has_entry: bool,
     /// What is mounted there, if anything is, by [`Inode::key`].
@@ -208,6 +210,21 @@ pub(super) struct Place {
 }
 
 impl Place {
+    /// That of a name of the file `source` which had the entry `entry`, of a
+    /// file there with other names, and is held ([`Places::hold`]).
+    pub(super) const fn of_shared(source: Source, entry: Option<u64>) -> Self {
+        Self {
+            source,
+            there: There::Nobody,
+            exists: true,
+            shared: true,
+            linked: false,
+            entry,
+            has_entry: entry.is_some(),
+            mounted: None,
+        }
+    }
+
     /// Whether what is there has the name's contents, or gets them by
     /// another name.
     pub(super) fn is_right(self) -> bool {
@@ -361,6 +378,7 @@ impl Places {
             source: Source::of(node, &self.contents, self.start),
             there: There::Nobody,
             exists,
+            shared: false,
             linked: false,
             entry: None,
             has_entry: false,
@@ -379,6 +397,7 @@ impl Places {
         }
         let there = self.by_now(target, there, place.entry);
         place.has_entry = there.is_some() && place.entry.is_some();
+        place.shared = there.is_some_and(|there| there.is_file && there.links > 1);
         self.count_name(there, place.entry);
         (place.there, place.linked) = self.look(there, place.entry, Some(place.source));
         place
@@ -486,7 +505,7 @@ impl Places {
         if !self.on || place.linked {
             return;
         }
-        let there = self.there(target, Some(&place));
+        let there = self.there(target, place.entry);
         let there = there.filter(|there| !there.is_dir);
         if there.is_none_or(|there| there.links > 1) {
             self.hold_entry(place, false);
@@ -624,11 +643,6 @@ impl Places {
         Ok(())
     }
 
-    /// Whether something is mounted at `target` itself.
-    pub(super) fn is_mounted(&self, target: &Path) -> bool {
-        self.there(target, None).is_some_and(|there| there.mounted)
-    }
-
     /// Whether what the walk saw at `target`, or finds there now, is there
     /// by now.
     pub(super) fn is_left(&mut self, target: &Path) -> bool {
@@ -650,15 +664,14 @@ impl Places {
     /// this doesn't look, what the walk saw or found.
     pub(super) fn is_there(&self, target: &Path, place: &Place) -> bool {
         if self.on {
-            self.there(target, Some(place)).is_some()
+            self.there(target, place.entry).is_some()
         } else {
             place.exists
         }
     }
 
-    /// What is at `target` by now, whose place is `place`, if it has one.
-    pub(super) fn there(&self, target: &Path, place: Option<&Place>) -> Option<Inode> {
-        let entry = place.and_then(|place| place.entry);
+    /// What is at `target` by now, with the entry `entry`, if that is known.
+    pub(super) fn there(&self, target: &Path, entry: Option<u64>) -> Option<Inode> {
         self.by_now(target, Inode::at(target), entry)
     }
 

@@ -17,7 +17,7 @@ use walkdir::{DirEntry, WalkDir};
 use super::{
     AddFileResult, FileDirStats, FileMatch, HardlinkKey, RestoreOptions, RestorePlan, RestoreStats,
     exact,
-    places::{Contents, Place, Places, There},
+    places::{Contents, Place, Places, Source, There},
 };
 use crate::{
     backend::{
@@ -186,44 +186,56 @@ struct LinkGroup {
     /// The first names on each volume of the destination ([`Places`]) that
     /// are such a file.
     firsts: Vec<FirstName>,
-    /// The targets of the snapshot's other names for it, each with its
-    /// volume.
-    others: Vec<(u64, PathBuf)>,
+    /// The snapshot's other names for it.
+    others: Vec<PathBuf>,
 }
 
-/// BackOtter: a first name of a [`LinkGroup`]: in the snapshot, its node, in
-/// the destination, its volume, and its place there.
+/// BackOtter: a first name of a [`LinkGroup`]: in the snapshot, its node, and
+/// what its place in the destination is made of ([`Place::of_shared`]). Every
+/// hard-linked file of the snapshot can have one, until the walk is done.
 #[derive(Debug)]
 struct FirstName {
     path: PathBuf,
     node: Node,
-    target: PathBuf,
-    volume: u64,
-    place: Place,
+    source: Source,
+    entry: Option<u64>,
+}
+
+/// BackOtter: puts `item` in `list`, one of many that mostly have a single
+/// one: the first makes room for itself alone, not for four.
+fn push_one<T>(list: &mut Vec<T>, item: T) {
+    if list.is_empty() {
+        list.reserve_exact(1);
+    }
+    list.push(item);
 }
 
 impl LinkGroup {
     /// Whether the names the destination has for the file, on the volume of
-    /// `first`, are exactly the snapshot's, as one file: the file there has
+    /// `first`, are exactly the snapshot's, as one file: `file`, there, has
     /// a link for each name of the snapshot's that it is, and no more (none
     /// outside the destination), and every other name on the volume is that
     /// file. Then nothing of the restore can reach a name the snapshot
     /// hasn't got: its contents, if they differ, are written into it, as
     /// into one file of its own.
-    fn kept(&self, first: &FirstName, places: &Places) -> bool {
-        let Some(file) = places.there(&first.target, Some(&first.place)) else {
-            return false;
-        };
-        let firsts = self.firsts.iter();
-        let firsts = firsts.map(|name| (name.volume, &name.target, Some(&name.place)));
-        let others = self.others.iter();
-        let others = others.map(|(volume, target)| (*volume, target, None));
-        let mut names = 0;
-        for (volume, target, place) in firsts.chain(others) {
-            let there = places.there(target, place);
+    fn kept(
+        &self,
+        first: &FirstName,
+        file: Inode,
+        places: &Places,
+        dest: &LocalDestination,
+    ) -> bool {
+        let volume = places.volumes.of(&first.path);
+        let firsts = (self.firsts.iter()).filter(|name| !std::ptr::eq(*name, first));
+        let firsts = firsts.map(|name| (&name.path, name.entry));
+        let others = self.others.iter().map(|path| (path, None));
+        let mut names = 1;
+        for (path, entry) in firsts.chain(others) {
+            let there = dest.path(path).ok();
+            let there = there.and_then(|target| places.there(&target, entry));
             if there.is_some_and(|there| there.key() == file.key()) {
                 names += 1;
-            } else if volume == first.volume {
+            } else if places.volumes.of(path) == volume {
                 return false;
             }
         }
@@ -991,25 +1003,28 @@ impl<'a> Prepare<'a> {
     /// `target` in the destination, which the walk saw there or not
     /// (`seen`), has its turn once the walk has seen every name: one whose
     /// contents weren't backed up never takes a place from a name that has
-    /// some, and is linked to one that is its own. Under `--exact`, what is
-    /// mounted at a name may be a file of the snapshot's, which keeps its
-    /// inode or not ([`Self::break_links`]): no link leads from it, so it
-    /// takes what that leaves it, once that is known.
-    pub(super) fn waits(&mut self, path: &Path, node: &Node, target: &Path, seen: bool) -> bool {
+    /// some, and is linked to one that is its own.
+    pub(super) fn waits(&mut self, path: &Path, node: &Node, seen: bool) -> bool {
         self.places.contents.add(node);
-        let waiting = match (&mut self.unread, &mut self.mounted) {
-            (Some(unread), _) if osattrs::unread_size(node).is_some() => unread,
-            (_, Some(mounted)) if self.places.is_mounted(target) => mounted,
-            _ => return false,
+        let unread = self.unread.as_mut();
+        let Some(unread) = unread.filter(|_| osattrs::unread_size(node).is_some()) else {
+            return false;
         };
-        waiting.push((path.to_path_buf(), node.clone(), seen));
+        unread.push((path.to_path_buf(), node.clone(), seen));
         true
     }
 
     /// The place of the name `path` of the regular file `node`, `target` in
     /// the destination, which the walk saw there or not (`seen`), or found
-    /// there (`exists`). `None` if it isn't to be restored: another name,
-    /// read with other contents, has that place. This one is left out: an
+    /// there (`exists`). `None` if it isn't to be restored, or not now.
+    ///
+    /// Under `--exact`, what is mounted at a name may be a file of the
+    /// snapshot's, which keeps its inode or not ([`Self::break_links`]): no
+    /// link leads from it, so it takes what that leaves it, once that is
+    /// known.
+    ///
+    /// Another name, read with other contents, may have that place. This one
+    /// is left out then: an
     /// error, or a warning where the snapshot says that they had one place
     /// at backup too (a bind mount), and that what is there was written to,
     /// or replaced, while the backup ran; or that they were one file of one
@@ -1024,6 +1039,12 @@ impl<'a> Prepare<'a> {
         exists: bool,
     ) -> Option<Place> {
         let place = self.places.of(path, node, target, seen, exists);
+        if place.mounted.is_some()
+            && let Some(mounted) = &mut self.mounted
+        {
+            mounted.push((path.to_path_buf(), node.clone(), seen));
+            return None;
+        }
         let Some(other) = place.others() else {
             return Some(place);
         };
@@ -1086,7 +1107,7 @@ impl<'a> Prepare<'a> {
         }
         self.places.hold_link(path, place);
         if let Some(group) = self.groups.get_mut(&HardlinkKey { volume: 0, ..key }) {
-            group.others.push((key.volume, target.clone()));
+            push_one(&mut group.others, path.to_path_buf());
         }
         if self.opts.delete
             && !self.dry_run
@@ -1140,10 +1161,11 @@ impl<'a> Prepare<'a> {
                 self.places.hold(target, place);
                 return Ok(());
             }
-        } else if matches!(place.there, There::Linked(_))
-            && !self.break_shared(path, node, target, place, false)
-        {
-            return Ok(());
+        } else if let There::Linked(_) = place.there {
+            if !self.break_shared(path, node, target, place, false) {
+                return Ok(());
+            }
+            place.shared = false;
         }
         if let Some(size) = osattrs::unread_size(node) {
             place.source.contents = Contents::unread(node);
@@ -1158,6 +1180,7 @@ impl<'a> Prepare<'a> {
                 let (removed, put_back) = self.remove_held(target, sets, |target, places, _| {
                     places.remove(target, |target| std::fs::remove_file(target))
                 });
+                place.shared &= removed.is_err();
                 if let Err(err) = removed {
                     warn!("restore {}: {err}", path.display());
                     self.count();
@@ -1167,26 +1190,21 @@ impl<'a> Prepare<'a> {
                 }
             }
         }
-        let others = || match place.mounted {
+        let others = match place.mounted {
             Some(file) => self.outside.contains(&file),
-            None if place.exists && exact::has_other_names(target) => {
-                let there = self.places.there(target, Some(&place));
-                there.is_some_and(|there| there.links > 1)
-            }
-            None => false,
+            None => place.exists && place.shared,
         };
-        if self.opts.exact && others() {
-            let volume = self.places.volumes.of(path);
+        if self.opts.exact && others {
             if let Some(key) = super::hardlink_key(node, &self.places.contents, 0)
                 && self.mounted.is_some()
             {
-                self.groups.entry(key).or_default().firsts.push(FirstName {
+                let first = FirstName {
                     path: path.to_path_buf(),
                     node: node.clone(),
-                    target: target.to_path_buf(),
-                    volume,
-                    place,
-                });
+                    source: place.source,
+                    entry: place.entry,
+                };
+                push_one(&mut self.groups.entry(key).or_default().firsts, first);
                 self.places.hold(target, place);
                 return Ok(());
             }
@@ -1467,25 +1485,28 @@ impl<'a> Prepare<'a> {
         for group in std::mem::take(&mut self.groups).into_values() {
             let mut kept = BTreeSet::new();
             for first in &group.firsts {
-                let (path, node, target) = (&first.path, &first.node, &first.target);
-                let there = self.places.there(target, Some(&first.place));
-                let there = there.map(|there| there.key());
+                let (path, node) = (&first.path, &first.node);
+                let target = &*self.target_of(path)?;
+                let place = Place::of_shared(first.source, first.entry);
+                let file = self.places.there(target, first.entry);
+                let there = file.map(|file| file.key());
                 let stays = there.is_some_and(|key| mounted.contains(&(key, node.meta.inode)));
-                if stays || group.kept(first, &self.places) {
+                let is_kept = |file| group.kept(first, file, &self.places, self.dest);
+                if stays || file.is_some_and(is_kept) {
                     // Planned already, by its first name on another volume.
                     if !kept.insert(there) {
                         continue;
                     }
                 } else {
-                    if !self.break_shared(path, node, target, first.place, true) {
+                    if !self.break_shared(path, node, target, place, true) {
                         continue;
                     }
                     if !kept.contains(&there) {
                         self.places.release(there);
                     }
                 }
-                self.plan_file(plan, repo, path, node, target, first.place)?;
-                self.places.hold(target, first.place);
+                self.plan_file(plan, repo, path, node, target, place)?;
+                self.places.hold(target, place);
             }
         }
         Ok(())
@@ -1562,6 +1583,18 @@ impl<'a> Prepare<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// QA 32: under `--exact` each hard-linked file of the snapshot has a
+    /// [`LinkGroup`] until the walk is done: with room for what is in it, and
+    /// little of a first name but its path and node.
+    #[test]
+    fn link_groups_take_what_they_need() {
+        let mut names = Vec::new();
+        push_one(&mut names, PathBuf::from("name"));
+        assert_eq!(names.capacity(), 1);
+        let rest = size_of::<FirstName>() - size_of::<(PathBuf, Node)>();
+        assert!(rest <= 48, "{rest}");
+    }
 
     /// ForkAudit1 G6-03: restricting flags that didn't go back on the
     /// other names of a file removed early are reported whether its name

@@ -669,7 +669,7 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
             NodeType::File => {
                 // BackOtter: some have their turn after the walk, and one
                 // whose place is another file's isn't restored.
-                if prep.waits(path, node, &target, seen) {
+                if prep.waits(path, node, seen) {
                     return Ok(());
                 }
                 let Some(place) = prep.place(path, node, &target, seen, exists) else {

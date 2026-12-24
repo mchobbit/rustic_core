@@ -324,22 +324,6 @@ fn break_link_with(
     Ok(false)
 }
 
-/// Whether the regular file at `path` has other names.
-pub(super) fn has_other_names(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // BackOtter: past PATH_MAX, through a short path to it.
-        std::fs::symlink_metadata(walkdir::short_path(path))
-            .is_ok_and(|m| m.is_file() && m.nlink() > 1)
-    }
-    #[cfg(not(unix))]
-    {
-        _ = path;
-        false
-    }
-}
-
 /// What a backup would record for what is at `target` now, if it can all
 /// be read.
 fn node_now(target: &Path) -> Option<Node> {
@@ -1130,6 +1114,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn break_link_leaves_other_entries() {
+        let links = |path: &Path| Inode::at(path).unwrap().links;
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim");
@@ -1159,13 +1144,13 @@ mod tests {
                 .and_then(|e| e.source())
                 .map(ToString::to_string);
             assert_eq!(cause.as_deref(), Some("no reflinks"));
-            assert!(has_other_names(&foo), "the file is left as it is");
+            assert_eq!(links(&foo), 2, "the file is left as it is");
         }
 
         let cloned = break_link(&foo).unwrap();
         if cloned {
             assert_eq!(std::fs::read(&foo).unwrap(), b"shared");
-            assert!(!has_other_names(&foo));
+            assert_eq!(links(&foo), 1);
         } else {
             assert!(!foo.exists());
         }
