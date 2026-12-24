@@ -22,7 +22,9 @@ use std::{
 };
 
 use jiff::Timestamp;
+use walkdir::WalkDir;
 
+use super::RestoreOptions;
 use crate::backend::{
     node::{Node, generic_attributes::UNIX_BIRTHTIME},
     osattrs::{self, Inode},
@@ -172,6 +174,8 @@ pub(super) struct Place {
     /// The key of its entry, `None` if something is mounted there, or is
     /// there by a name that isn't found.
     entry: Option<u64>,
+    /// What is mounted there, if anything is, by [`Inode::key`].
+    pub(super) mounted: Option<u64>,
 }
 
 impl Place {
@@ -231,16 +235,20 @@ pub(super) struct Places {
     /// each at backup, and, for one that came by another path, whether it had
     /// that by each.
     dirs: BTreeMap<u64, (u64, Option<bool>)>,
+    /// Under `--exact`, of each file there that had other names when the plan
+    /// came to one of them, by [`Inode::key`]: how many it had, and how many
+    /// of those the snapshot has or the restore removes.
+    names: Option<BTreeMap<u64, (u64, u64)>>,
 }
 
 impl Places {
-    /// For a restore into the destination `dest`, which has files before the
-    /// writer makes any (`filled`) or hasn't, of a snapshot whose backup
-    /// began at `start`.
-    pub(super) fn new(dest: &Path, filled: bool, start: Option<Timestamp>) -> Self {
+    /// For a restore with `opts` into the destination `dest`, which has files
+    /// before the writer makes any (`filled`) or hasn't.
+    pub(super) fn new(dest: &Path, filled: bool, opts: RestoreOptions) -> Self {
         let mut places = Self {
             on: filled && cfg!(unix),
-            start,
+            start: opts.backup_start,
+            names: opts.exact.then(BTreeMap::new),
             ..Self::default()
         };
         if places.on {
@@ -295,6 +303,7 @@ impl Places {
             exists,
             linked: false,
             entry: None,
+            mounted: None,
         };
         if !self.on {
             return place;
@@ -303,14 +312,82 @@ impl Places {
             self.last = (dir.to_path_buf(), self.dir_key(dir));
         }
         let there = Inode::at(target).filter(|there| !there.is_dir);
-        if there.is_some_and(|there| there.mounted) {
+        place.mounted = there.filter(|there| there.mounted).map(|there| there.key());
+        if place.mounted.is_some() {
             // No link leads to it or from it.
             self.volumes.begin(path, hash_of(&path));
         } else {
             place.entry = self.entry_key(target, seen || there.is_none());
+            self.count_name(there, place.entry);
         }
         (place.there, place.linked) = self.look(there, place.entry, Some(place.source));
         place
+    }
+
+    /// A name of the snapshot's leads to the entry `entry`, of the file
+    /// `there`: that is one of the names the file has ([`Self::names`]),
+    /// unless another name led to it before.
+    fn count_name(&mut self, there: Option<Inode>, entry: Option<u64>) {
+        if let (Some(names), Some(there), Some(entry)) = (&mut self.names, there, entry)
+            && there.links > 1
+            && !self.entries.contains_key(&entry)
+        {
+            names.entry(there.key()).or_insert((there.links, 0)).1 += 1;
+        }
+    }
+
+    /// Under `--exact`, which of the files that are mounted at names of the
+    /// snapshot's (at `mounted`) have a name that neither the snapshot has
+    /// nor `--delete` removes (`extra`: what it does), one outside the
+    /// destination: by [`Inode::key`], once every name that nothing is
+    /// mounted at was here ([`Self::of`]). A file that has one name was
+    /// mounted from that, wherever it is (a container's `/etc/hosts`): it
+    /// has another only where the one it was mounted from is gone.
+    pub(super) fn with_names_outside(
+        &self,
+        mounted: &[PathBuf],
+        extra: &[(PathBuf, bool)],
+    ) -> BTreeSet<u64> {
+        // How many names of each aren't known.
+        let mut left = BTreeMap::new();
+        for there in mounted.iter().filter_map(|target| Inode::at(target)) {
+            let key = there.key();
+            let names = match self.names.as_ref().and_then(|names| names.get(&key)) {
+                Some((names, known)) => names.saturating_sub(*known),
+                None if there.links > 1 => there.links,
+                None if self.held.contains_key(&key) => 0,
+                None if there.mounted_from_a_name_gone() => there.links,
+                None => 0,
+            };
+            if names > 0 {
+                _ = left.insert(key, names);
+            }
+        }
+        if left.is_empty() {
+            return BTreeSet::new();
+        }
+
+        // Of those, the ones that they are mounted on themselves, and what
+        // --delete removes.
+        let beneath = (mounted.iter()).filter_map(|at| Some((at.clone(), Inode::key_beneath(at)?)));
+        let extra = extra.iter().flat_map(|(path, _)| WalkDir::new(path));
+        let extra = extra.filter_map(|entry| {
+            let path = entry.ok()?.into_path();
+            let there = Inode::at(&path).filter(|there| !there.is_dir && !there.mounted)?;
+            Some((path, there.key()))
+        });
+        let mut seen = BTreeSet::new();
+        for (path, file) in beneath.chain(extra) {
+            let entry = self.entry_key(&path, true);
+            if let Some(names) = left.get_mut(&file)
+                && let Some(entry) = entry.filter(|entry| !self.entries.contains_key(entry))
+                && seen.insert(entry)
+            {
+                *names = names.saturating_sub(1);
+            }
+        }
+        left.retain(|_, names| *names > 0);
+        left.into_keys().collect()
     }
 
     /// Which file of the snapshot is at a place: `there`, if anything is,
@@ -391,21 +468,29 @@ impl Places {
         held.map(|(inode, file)| (inode, file.contents)).collect()
     }
 
-    /// Whether what `--delete` or a node of another type would remove at
-    /// `path` is a directory or file of the snapshot's, by another path or
-    /// name.
-    pub(super) fn has(&self, path: &Path) -> bool {
+    /// Whether the restore may remove what is at `path`, for `--delete` or a
+    /// node of another type, and then does: not a directory or file that the
+    /// snapshot has, by another path or name. What goes is one of the names
+    /// its file has ([`Self::names`]).
+    pub(super) fn may_go(&mut self, path: &Path) -> bool {
         if !self.on {
+            return true;
+        }
+        let Some(there) = Inode::at(path) else {
+            return true;
+        };
+        if there.is_dir {
+            return !self.dirs.contains_key(&there.key());
+        }
+        let is = self.look(Some(there), self.entry_key(path, true), None).0;
+        if matches!(is, There::Same(_) | There::Mounted(_)) {
             return false;
         }
-        match Inode::at(path) {
-            Some(there) if there.is_dir => self.dirs.contains_key(&there.key()),
-            Some(there) => matches!(
-                self.look(Some(there), self.entry_key(path, true), None).0,
-                There::Same(_) | There::Mounted(_)
-            ),
-            None => false,
+        let names = self.names.as_mut();
+        if let Some((_, known)) = names.and_then(|names| names.get_mut(&there.key())) {
+            *known += 1;
         }
+        true
     }
 
     /// The key of the entry that the name `target` leads to: its
@@ -563,7 +648,7 @@ mod tests {
             ([[5, 7], [6, 7], [5, 7]], false, false),
             ([[0, 0], [0, 0], [0, 0]], false, false),
         ] {
-            let mut places = Places::new(top, true, None);
+            let mut places = Places::new(top, true, RestoreOptions::default());
             for (path, [d, e]) in ["", "m", "n"].iter().zip(inodes) {
                 for (name, inode) in [("d", d), ("d/e", e)] {
                     let path = Path::new(path).join(name);
@@ -590,7 +675,7 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         fs::write(&target, "").unwrap();
         fs::hard_link(&target, dir.path().join("g")).unwrap();
-        let mut places = Places::new(dir.path(), true, None);
+        let mut places = Places::new(dir.path(), true, RestoreOptions::default());
         let [first, mut second] = [1, 2].map(|inode| node(NodeType::File, inode));
         second.content = Some(vec![crate::blob::DataId::default()]);
         let place = places.of(Path::new("g"), &first, &dir.path().join("g"), true, true);
@@ -618,7 +703,7 @@ mod tests {
         let link = dir.path().join("link");
         // Mostly on another file system than the temporary directory.
         symlink("/dev", &link).unwrap();
-        let mut places = Places::new(&link, true, None);
+        let mut places = Places::new(&link, true, RestoreOptions::default());
         let there = Inode::at(Path::new("/dev")).unwrap();
         for _ in 0..2 {
             assert_eq!(places.volumes.of(Path::new("name")), there.volume());

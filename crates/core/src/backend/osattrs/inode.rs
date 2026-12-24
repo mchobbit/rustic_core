@@ -76,6 +76,38 @@ impl Inode {
         Self::from_metadata(&file.metadata().ok()?)
     }
 
+    /// What has the name `path` in its directory, beneath what is mounted
+    /// there: its [`Self::key`].
+    #[cfg(unix)]
+    pub(crate) fn key_beneath(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::DirEntryExt;
+        let dir = path.parent()?;
+        let mut entries = std::fs::read_dir(walkdir::short_path(dir)).ok()?;
+        let entry = entries.find_map(|entry| {
+            let entry = entry.ok()?;
+            (path.file_name() == Some(&entry.file_name())).then_some(entry)
+        })?;
+        let mut inode = Self::behind(dir)?;
+        inode.numbers.1 = entry.ino();
+        Some(inode.key())
+    }
+
+    /// Whether the name that a file is mounted from has gone, or has another
+    /// file since: any that it has is another. Where `/proc` says.
+    pub(crate) fn mounted_from_a_name_gone(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+            let id = format!("{} ", self.mount);
+            let mut mounts = mounts.split(|byte| *byte == b'\n');
+            let mount = mounts.find(|mount| mount.starts_with(id.as_bytes()));
+            let from = mount.and_then(|mount| mount.split(|byte| *byte == b' ').nth(3));
+            from.is_some_and(|from| from.ends_with(b"//deleted"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     /// From its metadata: before Linux 4.11, where a container refuses
     /// `statx(2)`, and on every other system.
     #[allow(clippy::unnecessary_wraps)]

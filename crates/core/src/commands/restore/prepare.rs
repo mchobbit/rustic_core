@@ -178,9 +178,9 @@ impl DirChanges {
 /// first name in the destination is a file with other names: it is left
 /// alone, inode and all, when its names there are already exactly the
 /// snapshot's ([`Self::kept`]), or when it is mounted at one of them, where
-/// nothing can take its place, and otherwise gets a name of its own, once
-/// the walk has seen them all. As in BackOtter's restic (`linkGroup`), but
-/// for what is mounted.
+/// nothing can take its place, and has none outside the destination, and
+/// otherwise gets a name of its own, once the walk has seen them all. As in
+/// BackOtter's restic (`linkGroup`), but for what is mounted.
 #[derive(Debug, Default)]
 struct LinkGroup {
     /// The first names on each volume of the destination ([`Places`]) that
@@ -418,9 +418,9 @@ fn no_symlink_below(dest: &Path, rel: &Path) -> bool {
 /// `is_dir`), unless it is a snapshot target under another name
 /// ([`Aliases`]): a file then stays, and a directory loses only what is
 /// unexpected below it, each entry in it as `path` is, its name taken as
-/// the target's. What is the snapshot's by another path ([`Places::has`])
-/// stays too. Nothing there is no error: it went as such a target of
-/// another type. Past what fails: the error is the first.
+/// the target's. What is the snapshot's by another path
+/// ([`Places::may_go`]) stays too. Nothing there is no error: it went as
+/// such a target of another type. Past what fails: the error is the first.
 ///
 /// # Errors
 ///
@@ -429,7 +429,7 @@ fn remove_unexpected(
     path: &Path,
     is_dir: bool,
     aliases: &Aliases,
-    places: &Places,
+    places: &mut Places,
     dirs: &mut DirChanges,
     replaced: &Replaced,
 ) -> std::io::Result<()> {
@@ -448,7 +448,7 @@ fn remove_unexpected(
         return Ok(());
     }
     let Some(target) = aliases.target_of(path) else {
-        if places.has(path) {
+        if !places.may_go(path) {
             debug!(
                 "{} left: the snapshot has it by another path",
                 path.display()
@@ -513,12 +513,13 @@ fn in_links_dir(entry: &DirEntry) -> bool {
 /// then held back the directory alone, its links removed before it, and
 /// skipped what the walk had left of the directory above it, neither
 /// removed nor counted (ForkAudit1 G7-01). What is the snapshot's by another
-/// path ([`Places::has`]: a bind mount leads there) stays too, not counted.
+/// path ([`Places::may_go`]: a bind mount leads there) stays too, not
+/// counted.
 ///
 /// # Errors
 ///
 /// * If some of it couldn't be removed.
-fn remove_tree(dir: &Path, places: &Places, replaced: &Replaced) -> std::io::Result<()> {
+fn remove_tree(dir: &Path, places: &mut Places, replaced: &Replaced) -> std::io::Result<()> {
     let (mut removed, mut failed) = (0_u64, 0_u64);
     let mut first = None;
     for entry in WalkDir::new(dir).follow_links(false).contents_first(true) {
@@ -526,7 +527,7 @@ fn remove_tree(dir: &Path, places: &Places, replaced: &Replaced) -> std::io::Res
         if own && entry.as_ref().is_ok_and(|entry| entry.depth() > 0) {
             continue;
         }
-        if entry.as_ref().is_ok_and(|entry| places.has(entry.path())) {
+        if (entry.as_ref()).is_ok_and(|entry| !places.may_go(entry.path())) {
             continue;
         }
         let result = match &entry {
@@ -667,8 +668,12 @@ pub(super) struct Prepare<'a> {
     /// The files whose contents weren't backed up, with whether the walk
     /// saw them there ([`Self::waits`]). `None` once it is their turn.
     pub(super) unread: Option<Vec<(PathBuf, Node, bool)>>,
-    /// Those that, under `--exact`, another file is mounted on.
+    /// Those that, under `--exact`, another file is mounted on. `None` once
+    /// it is their turn, the last.
     pub(super) mounted: Option<Vec<(PathBuf, Node, bool)>>,
+    /// Those files ([`Inode::key`]) that have a name which the restore
+    /// mustn't reach ([`Places::with_names_outside`]).
+    outside: BTreeSet<u64>,
     /// The failures restic counts as errors (`RestoreStats::errors`).
     errors: u64,
     /// The files planned: to restore, unchanged, verified, to modify.
@@ -731,10 +736,11 @@ impl<'a> Prepare<'a> {
             dirs,
             replaced: Replaced::default(),
             left_alone: BTreeSet::new(),
-            places: Places::new(dest_path, filled || dest.clones(), opts.backup_start),
+            places: Places::new(dest_path, filled || dest.clones(), opts),
             gone: BTreeSet::new(),
             unread: Some(Vec::new()),
             mounted: (opts.exact && !dry_run).then(Vec::new),
+            outside: BTreeSet::new(),
             errors: 0,
             files: FileDirStats::default(),
             may_alias,
@@ -799,10 +805,10 @@ impl<'a> Prepare<'a> {
     /// the restricting flags that would refuse that first, where its node
     /// says what they are (`sets`), and a file with other names gets them
     /// back once this name is gone ([`remove_held`]). What is there may be
-    /// the snapshot's by another path ([`Places::has`]): that stays, an
+    /// the snapshot's by another path ([`Places::may_go`]): that stays, an
     /// error. Whether the old one is gone.
     fn remove_in_the_way(&mut self, path: &Path, is_dir: bool, sets: bool) -> bool {
-        if self.places.has(path) {
+        if !self.places.may_go(path) {
             error!(
                 "error removing {}: the snapshot has it by another path",
                 path.display()
@@ -811,7 +817,7 @@ impl<'a> Prepare<'a> {
             return false;
         }
         self.dirs.change_parent(path);
-        let (delete, places) = (self.opts.delete, &self.places);
+        let (delete, places) = (self.opts.delete, &mut self.places);
         // BackOtter: nothing below a directory loses its flags: what
         // refuses removal stays, as with --delete.
         let (removed, put_back) = remove_held(path, sets, &mut self.replaced, |path, replaced| {
@@ -1100,7 +1106,10 @@ impl<'a> Prepare<'a> {
     /// Under `--exact`, a file there with other names gets one of its own
     /// before the restore writes to it, so that nothing reaches them,
     /// unless its names are already exactly the snapshot's ([`LinkGroup`]):
-    /// that is known once the walk has seen them all ([`Self::finish`]).
+    /// that is known once the walk has seen them all
+    /// ([`Self::break_links`]). One that is mounted there keeps its place,
+    /// as nothing can take it: it is left as it is, an error, where it has a
+    /// name that nothing may reach ([`Self::outside`]).
     ///
     /// # Errors
     ///
@@ -1116,12 +1125,8 @@ impl<'a> Prepare<'a> {
     ) -> RusticResult<()> {
         if place.is_right() {
             // --exact gives what is only linked there a file of its own
-            // below, and what is mounted, where `break_links` is still to
-            // decide whether that stays the other name's.
-            let own = match place.there {
-                There::Mounted(_) => !self.is_undecided(target),
-                there => matches!(there, There::Same(_)),
-            };
+            // below.
+            let own = matches!(place.there, There::Mounted(_) | There::Same(_));
             if own || !self.opts.exact || self.dry_run {
                 self.places.hold(target, place);
                 return Ok(());
@@ -1156,9 +1161,15 @@ impl<'a> Prepare<'a> {
                 }
             }
         }
-        if self.opts.exact && place.exists && !self.dry_run && exact::has_other_names(target) {
+        let others = || match place.mounted {
+            Some(file) => self.outside.contains(&file),
+            None => place.exists && exact::has_other_names(target),
+        };
+        if self.opts.exact && !self.dry_run && others() {
             let volume = self.places.volumes.of(path);
-            if let Some(key) = super::hardlink_key(node, &self.places.contents, 0) {
+            if let Some(key) = super::hardlink_key(node, &self.places.contents, 0)
+                && self.mounted.is_some()
+            {
                 self.groups.entry(key).or_default().firsts.push(FirstName {
                     path: path.to_path_buf(),
                     node: node.clone(),
@@ -1404,18 +1415,13 @@ impl<'a> Prepare<'a> {
         }
     }
 
-    /// Whether `target` leads to a file of a [`LinkGroup`]'s.
-    fn is_undecided(&self, target: &Path) -> bool {
-        let mut firsts = self.groups.values().flat_map(|group| &group.firsts);
-        firsts.any(|first| exact::same_file(&first.target, target))
-    }
-
     /// Under `--exact`, each hard-linked file whose names in the
     /// destination, all seen now, are exactly the snapshot's keeps its
     /// inode; any other gets a name of its own, to be linked to in the
     /// metadata pass. One that is mounted at a name that waits
-    /// ([`Self::waits`]), and was at backup, keeps it too, with a warning,
-    /// as it may have names that the snapshot hasn't.
+    /// ([`Self::waits`]), and was at backup, keeps it too, unless it has a
+    /// name that nothing may reach: neither the snapshot's nor one that
+    /// `--delete` removes (`extra`: what it does, as the walk found it).
     ///
     /// # Errors
     ///
@@ -1424,29 +1430,29 @@ impl<'a> Prepare<'a> {
         &mut self,
         plan: &mut RestorePlan,
         repo: &Repository<S>,
+        extra: &[(PathBuf, bool)],
     ) -> RusticResult<()> {
-        let mounted = self.mounted.iter().flatten().filter_map(|(path, node, _)| {
-            let there = Inode::at(&self.dest.path(path).ok()?)?;
-            Some((there.key(), node.meta.inode))
-        });
-        let mounted: BTreeSet<_> = mounted.collect();
+        let (mut targets, mut mounted) = (Vec::new(), BTreeSet::new());
+        for (path, node, _) in self.mounted.iter().flatten() {
+            if let Ok(target) = self.dest.path(path)
+                && let Some(there) = Inode::at(&target)
+            {
+                targets.push(target);
+                _ = mounted.insert((there.key(), node.meta.inode));
+            }
+        }
+        self.outside = self.places.with_names_outside(&targets, extra);
+        mounted.retain(|(there, _)| !self.outside.contains(there));
         for group in std::mem::take(&mut self.groups).into_values() {
             let mut kept = BTreeSet::new();
             for first in &group.firsts {
                 let (path, node, target) = (&first.path, &first.node, &first.target);
                 let there = Inode::at(target).map(|there| there.key());
-                let is_kept = group.kept(first);
                 let stays = there.is_some_and(|key| mounted.contains(&(key, node.meta.inode)));
-                if is_kept || stays {
+                if stays || group.kept(first) {
                     // Planned already, by its first name on another volume.
                     if !kept.insert(there) {
                         continue;
-                    }
-                    if !is_kept {
-                        warn!(
-                            "restore {}: mounted at another of its names: its hard links stay",
-                            path.display()
-                        );
                     }
                 } else {
                     if !self.break_shared(path, node, target, first.place, true) {
@@ -1463,8 +1469,7 @@ impl<'a> Prepare<'a> {
         Ok(())
     }
 
-    /// What waits until every file is planned, in this order: the links
-    /// that `--exact` breaks ([`Self::break_links`]).
+    /// What waits until every file is planned.
     ///
     /// What the metadata pass links over that has other names goes now, so
     /// that `--delete` knows them ([`Replaced`]). What can't be removed is
@@ -1477,18 +1482,7 @@ impl<'a> Prepare<'a> {
     /// snapshot target under another name stays, and only what is
     /// unexpected below it goes ([`Aliases`]); what is gone already
     /// (replaced as such a target) is no error.
-    ///
-    /// # Errors
-    ///
-    /// * If a file could not be matched against what is there.
-    pub(super) fn finish<S: IndexedFull>(
-        &mut self,
-        plan: &mut RestorePlan,
-        repo: &Repository<S>,
-        extra: Vec<(PathBuf, bool)>,
-    ) -> RusticResult<()> {
-        self.break_links(plan, repo)?;
-
+    pub(super) fn finish(&mut self, plan: &RestorePlan, extra: Vec<(PathBuf, bool)>) {
         for (target, key) in std::mem::take(&mut self.in_the_way) {
             let Some(canonical) = plan.hardlink_candidates.get(&key) else {
                 continue;
@@ -1515,7 +1509,7 @@ impl<'a> Prepare<'a> {
                 &path,
                 is_dir,
                 &self.aliases,
-                &self.places,
+                &mut self.places,
                 &mut self.dirs,
                 &self.replaced,
             ) {
@@ -1523,7 +1517,6 @@ impl<'a> Prepare<'a> {
                 self.count();
             }
         }
-        Ok(())
     }
 
     /// Hands `plan` what the rest of the restore goes on with (the
@@ -1686,7 +1679,7 @@ mod tests {
         assert!(held.as_os_str().len() > 4096);
         let mut replaced = Replaced::default();
         let (removed, put_back) = remove_held(&deep, false, &mut replaced, |path, replaced| {
-            remove_tree(path, &Places::default(), replaced)
+            remove_tree(path, &mut Places::default(), replaced)
         });
         fs::set_permissions(walkdir::short_path(&held), Permissions::from_mode(0o755)).unwrap();
         assert!(put_back.is_ok());
@@ -1823,8 +1816,8 @@ mod tests {
 
         // Twelve entries and those of `more` go; $TMPDIR and the directory
         // above it stay, not empty.
-        let (places, replaced) = (Places::default(), Replaced::default());
-        let err = remove_tree(&extra, &places, &replaced).unwrap_err();
+        let (mut places, replaced) = (Places::default(), Replaced::default());
+        let err = remove_tree(&extra, &mut places, &replaced).unwrap_err();
         let msg = err.to_string();
         assert_eq!(entries_of(&links), before, "{msg}");
         assert_eq!(listed(&tmp), std::slice::from_ref(&name), "{msg}");
@@ -1834,7 +1827,7 @@ mod tests {
         assert!(msg.ends_with(&format!("; {} removed", 12 + more)), "{msg}");
 
         // The links' directory itself: an error, and nothing goes.
-        let err = remove_tree(&links, &places, &replaced).unwrap_err();
+        let err = remove_tree(&links, &mut places, &replaced).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("1 entries not removed, the first "),
@@ -1849,7 +1842,7 @@ mod tests {
         let mut aliases = Aliases::default();
         aliases.add(&tmp);
         let mut dirs = DirChanges::default();
-        remove_unexpected(&tmp, true, &aliases, &places, &mut dirs, &replaced).unwrap();
+        remove_unexpected(&tmp, true, &aliases, &mut places, &mut dirs, &replaced).unwrap();
         assert_eq!(entries_of(&links), before);
         assert_eq!(listed(&tmp), [name]);
     }

@@ -657,10 +657,13 @@ fn test_restore_over_a_file_mounted_twice(set_up_repo: Result<RepoOpen>) -> Resu
 
 /// BackOtter (QA 32): with `--exact`, a hard-linked file that is mounted at
 /// another of its names keeps its inode, as nothing can take its place
-/// there. So its names stay one file, with its contents, and it keeps the
-/// names that the snapshot hasn't got, outside the destination: the mounted
-/// one was cut off the others, or left as it was, an error either way. Read
-/// before the file was written to, it has what the others were read with
+/// there, and so its names stay one file, with its contents: the mounted
+/// one was cut off the others, or left as it was, an error either way. But
+/// where it has a name that the snapshot hasn't got, outside the
+/// destination, nothing is written to it: the mounted name is left as it
+/// is, an error, and the others get a file of their own; so again at the
+/// next restore, when the one outside is its only name. Read before the
+/// file was written to, the mounted one has what the others were read with
 /// after that, with a warning, as they come first.
 #[rstest]
 #[cfg(target_os = "linux")]
@@ -686,26 +689,36 @@ fn test_restore_exact_over_a_mounted_file_with_links(set_up_repo: Result<RepoOpe
     let nodes = latest_nodes(&repo)?;
 
     let opts = RestoreOptions::default().exact(true);
+    let outside = dir.join("new");
     for others in [&[][..], &["dest/new"], &["new"], &["dest/new", "new"]] {
         for there in ["backed up", "written to since"] {
             for name in others {
                 fs::hard_link(&names[0], dir.join(name))?;
             }
             fs::write(&names[0], there)?;
+            let left = others.contains(&"new");
             for round in 0..2 {
                 let restored = restore_nodes(&repo, &dest, opts, false, &nodes)?;
                 let what = format!("{others:?}, {there}, {round}");
-                assert_eq!(restored[3], 0, "{what}");
-                let inode = fs::metadata(&names[0])?.ino();
+                assert_eq!(restored[3], u64::from(left), "{what}");
+                let first = fs::metadata(&names[0])?;
+                assert_eq!(first.nlink(), 2, "{what}");
                 for name in &names {
-                    assert_eq!(fs::read_to_string(name)?, "backed up", "{what}");
-                    assert_eq!(fs::metadata(name)?.ino(), inode, "{what}");
+                    let left = left && *name == names[2];
+                    let data = if left { there } else { "backed up" };
+                    assert_eq!(fs::read_to_string(name)?, data, "{what}");
+                    assert_eq!(fs::metadata(name)?.ino() != first.ino(), left, "{what}");
+                }
+                if left {
+                    assert_eq!(fs::read_to_string(&outside)?, there, "{what}");
                 }
             }
-            let kept = others.contains(&"new");
-            assert_eq!(fs::metadata(&names[0])?.nlink(), 2 + u64::from(kept));
-            if kept {
-                fs::remove_file(dir.join("new"))?;
+            if left {
+                for name in &names[..2] {
+                    fs::remove_file(name)?;
+                    fs::hard_link(&outside, name)?;
+                }
+                fs::remove_file(&outside)?;
             }
         }
     }
@@ -721,8 +734,83 @@ fn test_restore_exact_over_a_mounted_file_with_links(set_up_repo: Result<RepoOpe
     }
     let start = jiff::Timestamp::from_second(1_700_000_000).ok();
     let restored = restore_nodes(&repo, &dest, opts.backup_start(start), false, &nodes)?;
-    assert_eq!(restored, [0; 4]);
+    assert_eq!(restored, [0, 1, 9, 0]);
     assert_eq!(fs::read_to_string(&names[2])?, "backed up");
+    Ok(())
+}
+
+/// BackOtter (QA 32): the same for a file that had one name at backup, and
+/// has got another since, outside the destination (`cp -al`), or that is
+/// gone from its own name, replaced there by another file (an editor's
+/// rename): it is left as it is where it is mounted, an error each, whether
+/// that comes before its own name or after, and at the next restore too. The
+/// restore broke its own name off, and then wrote into it, by the mounted
+/// one, without an error: what is outside had the snapshot's contents. A
+/// file that has its one name elsewhere, where it is mounted from (a
+/// container's `/etc/hosts`), is written in place.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_exact_over_a_mounted_file_linked_since(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let name = "test_restore_exact_over_a_mounted_file_linked_since";
+    let make = |dir: &Path| -> Result<()> {
+        for name in ["a", "b", "c"] {
+            fs::create_dir_all(dir.join("dest/test").join(name))?;
+            fs::write(dir.join("dest/test").join(name).join("conf"), "backed up")?;
+        }
+        for name in ["hosts", "dest/test/hosts"] {
+            fs::write(dir.join(name), "backed up")?;
+        }
+        Ok(())
+    };
+    let mounts = [
+        ("dest/test/b/conf", "dest/test/a/conf"),
+        ("dest/test/b/conf", "dest/test/c/conf"),
+        ("hosts", "dest/test/hosts"),
+    ];
+    let Some(dir) = in_bind_mounts(name, make, &mounts)? else {
+        return Ok(());
+    };
+    let dest = dir.join("dest");
+    let t = dest.join("test");
+    let repo = backed_up(set_up_repo?, &t)?;
+    let nodes = latest_nodes(&repo)?;
+    let (conf, outside) = (t.join("b/conf"), dir.join("outside"));
+    let read = |name: &str| fs::read_to_string(t.join(name));
+
+    let opts = RestoreOptions::default().exact(true);
+    for replaced in [false, true] {
+        fs::write(&conf, "written to since")?;
+        fs::hard_link(&conf, &outside)?;
+        if replaced {
+            fs::write(t.join("b/new"), "written anew")?;
+            fs::rename(t.join("b/new"), &conf)?;
+        }
+        for round in 0..2 {
+            fs::write(dir.join("hosts"), "written to since")?;
+            let restored = restore_nodes(&repo, &dest, opts, false, &nodes)?;
+            let what = format!("replaced: {replaced}, {round}");
+            assert_eq!(fs::read_to_string(&outside)?, "written to since", "{what}");
+            assert_eq!(restored[3], 2, "{what}");
+            for (name, data) in [
+                ("a/conf", "written to since"),
+                ("b/conf", "backed up"),
+                ("c/conf", "written to since"),
+                ("hosts", "backed up"),
+            ] {
+                assert_eq!(read(name)?, data, "{name}, {what}");
+            }
+            assert_eq!(fs::read_to_string(dir.join("hosts"))?, "backed up");
+        }
+        fs::remove_file(&conf)?;
+        fs::rename(&outside, &conf)?;
+        let restored = restore_nodes(&repo, &dest, opts, false, &nodes)?;
+        assert_eq!(restored[1..], [1, 9, 0], "all its names in the snapshot");
+        for name in ["a/conf", "b/conf", "c/conf"] {
+            assert_eq!(read(name)?, "backed up", "{name}");
+        }
+    }
     Ok(())
 }
 
@@ -922,11 +1010,11 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
          | first:a/log,n/f,n/g,m/f,m/g other:m/h,n/h | 0 | pdv",
         "old:n/f,n/g | n>m n/f>a/log | a/log m/h=other#6 n/f=since n/g=since \
          | since:a/log,n/f,n/g,m/f,m/g other:m/h,n/h | 0 | e",
+        // Or mounted on one of them.
+        "old:n/f,n/g | n/f>n/g | n/f n/g | first:n/f,n/g | 0 | pdve",
         // Mounted at a name of another file, it isn't one of its names.
         "old:n/f,n/g,n/h | n/f>m/log | m/log=other#6 n/f n/g \
-         | other:m/log,n/h first:n/f,n/g | 0 | pdv",
-        "old:n/f,n/g,n/h | n/f>m/log | m/log=other#6 n/f n/g \
-         | old:m/log first:n/f,n/g | 1 | e",
+         | other:m/log,n/h first:n/f,n/g | 0 | pdve",
         // Its last name there is a later name of another file: that becomes
         // a link to the other's first.
         "old:n/x | n/x>>m/log | a/f=first#6 m/log n/x=first#6 | first:a/f,n/x first:m/log | 0 | pdve",
@@ -937,11 +1025,9 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
         "first:c/g,n/f | n>b n/f>>m/log | b/f c/g c/x m/log=other#7 n/f \
          | first:b/f,c/g,c/x,m/log,n/f | 1 | pdve",
         // One mounted from names that the snapshot hasn't got is a file of
-        // its own, and keeps the last of them. --exact leaves it as it is
-        // where it has two.
+        // its own, and keeps the last of them.
         "old:a/x | a/x>m/log | a/log m/log | first:a/log first:m/log,a/x | 1 | pdve",
-        "old:a/x,a/y | a/x>m/log | a/log m/log | first:a/log first:m/log,a/y | 1 | pdv",
-        "old:a/x,a/y | a/x>m/log | a/log m/log | first:a/log old:m/log,a/y | 1 | e",
+        "old:a/x,a/y | a/x>m/log | a/log m/log | first:a/log first:m/log,a/y | 1 | pdve",
         // What it is mounted on has its place by another path.
         "old:x | m>p x>m/log | m/log p/log=other#6 | first:m/log,x other:p/log | 0 | pdve",
         // A directory mounted from below one that the snapshot hasn't got:
@@ -1062,7 +1148,7 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
                 let (from, at) = (t.join(from), t.join(at));
                 if from.is_file() {
                     fs::create_dir_all(at.parent().unwrap())?;
-                    fs::write(&at, "")?;
+                    _ = File::options().append(true).create(true).open(&at)?;
                 } else {
                     fs::create_dir_all(&from)?;
                     fs::create_dir_all(&at)?;
@@ -1103,11 +1189,6 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
                 }
             }
             let again = restore_nodes(&repo, dest.path(), opts, false, &nodes)?;
-            // What was left as it is for its other names has none by now.
-            if then.iter().any(|(data, _)| *data == "old") {
-                assert_eq!(again[..3], [0, 1, 5], "again: {what}");
-                continue;
-            }
             assert_eq!(again, [0, 0, 0, restored[3]], "again: {what}");
             for (data, names) in &then {
                 for name in names {

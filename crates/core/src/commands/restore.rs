@@ -785,11 +785,11 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     for (path, node, seen) in prep.unread.take().into_iter().flatten() {
         process_node(&mut restore_infos, &mut prep, &path, &node, seen)?;
     }
-    prep.break_links(&mut restore_infos, repo)?;
+    prep.break_links(&mut restore_infos, repo, &extra)?;
     for (path, node, seen) in prep.mounted.take().into_iter().flatten() {
         process_node(&mut restore_infos, &mut prep, &path, &node, seen)?;
     }
-    prep.finish(&mut restore_infos, repo, extra)?;
+    prep.finish(&restore_infos, extra);
 
     if additional_existing {
         warn!("Note: additional entries exist in destination");

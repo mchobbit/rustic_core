@@ -1468,11 +1468,15 @@ that either program restores what the other backed up.
   have one device and inode number there too (a bcachefs snapshot's file
   and its origin's, restored in place). Under `--exact` a hard-linked file
   that is mounted at one of its names keeps its inode, as nothing can take
-  its place there, and so any name that the snapshot hasn't got, outside the
-  destination: a warning.
+  its place there. But where it has a name outside the destination, which
+  nothing may reach, it is left as it is wherever it is mounted, an error
+  each, and its other names get a file of their own. A file that has one
+  name, and is mounted from that (a container's `/etc/hosts`), is written in
+  place.
 - Limits of both: FreeBSD's nullfs mounts aren't seen (their files have a
   device number of their own), so written to as before, nor, but on Linux,
-  that a single file is mounted (an error then, where Linux has a warning).
+  that a single file is mounted: under `--exact` its hard links can't be
+  broken then, an error.
   Files that share their numbers without being one are taken for one place:
   a bcachefs snapshot's and its origin's before Linux 6.10 (no
   `stx_subvol`), and those of two file systems behind one virtiofs, 9p or
