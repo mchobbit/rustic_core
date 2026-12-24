@@ -73,6 +73,11 @@ mod illumos_idmap;
 mod illumos_project;
 mod illumos_sysattr;
 mod illumos_xattrmeta;
+#[cfg_attr(
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+    allow(unsafe_code)
+)]
+mod inode;
 #[cfg(test)]
 pub(crate) mod malformed;
 #[cfg(unix)]
@@ -82,6 +87,7 @@ mod xattr;
 // BackOtter: the errors and the extended attributes' helpers, under the
 // names they had here.
 pub(crate) use errors::*;
+pub(crate) use inode::Inode;
 pub(crate) use xattr::*;
 
 #[cfg(target_os = "dragonfly")]

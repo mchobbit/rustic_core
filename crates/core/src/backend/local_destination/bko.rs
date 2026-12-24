@@ -1014,7 +1014,9 @@ mod tests {
         assert!(long.as_os_str().len() > 4096);
         let lstat = |name: &str| fs::symlink_metadata(walkdir::short_path(&long.join(name)));
 
-        drop(dest.set_length(deep.join("file"), 3, false).unwrap());
+        let (file, new) = dest.open_for_write(deep.join("file")).unwrap();
+        assert!(new);
+        LocalDestination::set_length(&file, 3, false).unwrap();
         dest.hard_link(deep.join("file"), deep.join("link"))
             .unwrap();
         let (file, link) = (lstat("file").unwrap(), lstat("link").unwrap());
@@ -1075,7 +1077,8 @@ mod tests {
         blobs.push(b);
         blobs.push(vec![0; 2 << 20]);
         let size: usize = blobs.iter().map(Vec::len).sum();
-        let file = dest.set_length("f", size as u64, true).unwrap();
+        let (file, _) = dest.open_for_write("f").unwrap();
+        LocalDestination::set_length(&file, size as u64, true).unwrap();
         let block = osattrs::hole_block_size(&file);
         // In reverse, as the restore writes blobs in any order.
         let mut offsets = Vec::new();

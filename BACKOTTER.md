@@ -1037,8 +1037,9 @@ that either program restores what the other backed up.
   and counted in `error_count` and `items_incomplete`: the backup exits 3
   under rustic's `--strict-exit` and, since rustic v0.12.0, without it
   too. The source's attribute is
-  never cleared or changed. A restore makes such a file empty (one read
-  under another of its names has the contents read there), a new one
+  never cleared or changed. A restore makes such a file empty (a name of
+  one that was read under another, with the same birth time, which ZFS
+  keeps, has the contents read there), a new one
   in place of any file there (which may be quarantined, its contents and
   extended attributes closed to the restore too), as BackOtter's restic
   does, gives it the rest of its metadata, the system attributes last as
@@ -1418,41 +1419,83 @@ that either program restores what the other backed up.
   restored to), which would change every node, and so every tree, of the
   next backup. Restores use it as before: only for nodes with more than
   one link, so snapshots that have it on every node (stock restic's,
-  BackOtter's restic's before) restore as they did. Names with the same
-  device and inode numbers are one file, as in stock rustic, with the
-  first name's contents and the last one's owner, mode and times, also
-  where they were read with other contents: a file can be written to
-  between the backup's reads of its names (a log, a database), or its
-  blobs be cut otherwise for one. Only where they can't be one file (a
-  bcachefs snapshot's and its origin's, or two that had one inode in turn
-  while a live system was backed up) are they one for each of the
-  contents. Stock rustic links the second such file to the first, its own
-  contents lost, and so does BackOtter's restic, which goes by the numbers
-  alone: there the two tools' restores differ. What tells such files apart
-  is more names than links, two birth times, or two change times that no
-  write while the backup ran explains: the second name's is from before it
-  began, or newer than the first's with an mtime from before the backup or
-  before the first's change time (a minute is allowed for clocks). The
-  latter tells nothing where both have one size and mtime, and not one
-  blob each: nothing wrote to that file, but its mode or links changed
-  between the reads, and its blobs were cut otherwise (the first backup
-  after `--set-chunk-size`). When the backup began is the snapshot's to
-  say, through the caller (`RestoreOptions::for_snapshot`); unknown, it
-  tells nothing. Where the destination has a directory of the tree under
-  two paths (a bind mount), each entry in it counts as one name, and one
-  that was read with two contents makes its numbers one file's, as both
-  would be written into it; so do two names that a case-insensitive
-  directory takes for one. In doubt they are one file, so an inode used
-  again while the backup ran, by a file written then with no more names
-  than links, still comes back as the first file, also with another owner
-  or mode (a `chown` or `chmod` between the reads does that to one file
-  too). Two more cases stay as in stock rustic. A bcachefs snapshot's file
-  with the contents of its origin's comes back as a link to it, with the
-  last name's owner, mode and times, which can be the snapshot's. And a
-  file with one link that was written to between the reads of a directory
-  and of a bind mount of it, or any that another had replaced by then,
-  goes by its two paths alone: restored through both into the directory,
-  emptied first, it gets a mix of the two contents.
+  BackOtter's restic's before) restore as they did.
+- Names with the same device and inode numbers that were read with the same
+  contents are one file, as in stock rustic, with the last one's owner,
+  mode and times. Read with other contents, each is a file of its own
+  (QA 32): it can be another file, a bcachefs snapshot's (it has its
+  origin's numbers), or one that got the inode of a file removed while a
+  live system was backed up (packages replaced). Stock rustic links such a
+  file to the first with its numbers, its own contents lost, and so does
+  BackOtter's restic, which goes by the numbers alone: there the two tools'
+  restores differ. It can also be the same file, written to between the
+  reads of its names (a log, a database), or its blobs cut otherwise for one
+  (the first backup after `--set-chunk-size`). Nothing in a snapshot tells
+  for sure, birth times neither: Linux nodes have none, FreeBSD and NetBSD
+  lower them with the mtime, and a bcachefs snapshot's file has its
+  origin's. Taking one file for two loses a hard link, two for one a file's
+  contents, so there the link is lost, and each name has the contents,
+  owner, mode and times it was read with. Two files with the same numbers
+  and contents still come back as one, so that a bcachefs snapshot's file
+  that its origin's still equals is a link to it, and either can have the
+  other's owner, mode and times.
+- Two names of a snapshot can lead to one place in the destination: through
+  a directory or file mounted there twice (a bind mount), a directory that
+  takes names for one that differ by case, or a hard link that an earlier
+  restore made by the numbers alone. No file there gets contents of two
+  (QA 32); stock rustic wrote both into it, a mix, without an error. A
+  place goes to the first name that leads to it, with its contents whole
+  (under `--exact`, one that something is mounted on comes after the
+  others). One that is only linked there is removed, and restored as a file
+  of its own, which `--dry-run` counts too. Any other with other contents is
+  left out: an error, and exit 1. It is a warning alone where the snapshot
+  says that they were one place at backup too (the directory, or the mounted
+  file, had one inode number by both paths), and that it changed after the
+  backup began (`RestoreOptions::for_snapshot`): a log written to between
+  the reads by each path. So it is where they were one file of one size and
+  time, its blobs cut otherwise for one path: nothing is lost.
+  The plan knows what is where by device and inode, and on bcachefs by
+  subvolume (`restore/places.rs`), and the writer asks again for each file
+  it opens (`FilesWriter::claim`), so also where the names differ by case
+  and nothing was there: then the one whose blob is written first has the
+  place. `--delete` and `--exact` leave what the snapshot has by another
+  path; where that is below a directory that the snapshot hasn't got, this
+  one can't go, an error.
+- A hard link that can't be made, as the name is on another file system,
+  subvolume or mount in the destination than the first, leaves the
+  contents there in a file of its own, which the names beside it are linked
+  to, and is an error, where the name was missing before; not so where both
+  have one device and inode number there too (a bcachefs snapshot's file
+  and its origin's, restored in place). Under `--exact` a hard-linked file
+  that is mounted at one of its names keeps its inode, as nothing can take
+  its place there, and so any name that the snapshot hasn't got, outside the
+  destination: a warning.
+- Limits of both: FreeBSD's nullfs mounts aren't seen (their files have a
+  device number of their own), so written to as before, nor, but on Linux,
+  that a single file is mounted (an error then, where Linux has a warning).
+  Files that share their numbers without being one are taken for one place:
+  a bcachefs snapshot's and its origin's before Linux 6.10 (no
+  `stx_subvol`), and those of two file systems behind one virtiofs, 9p or
+  NFS mount; the later is left out with an error where the contents differ.
+  And two directories, or files, that had one inode number at backup without
+  being one (on two file systems, or a snapshot's and its origin's), and are
+  one place in the destination, are taken for one at backup: if either
+  changed while the backup ran, what the later was read as is left out with
+  a warning alone.
+- The tests on bcachefs (`test_restore_over_a_bcachefs_snapshot`,
+  `.._and_a_mount` and `test_restore_clones_in_a_case_insensitive_bcachefs`)
+  need root and an empty directory of a mounted bcachefs, Linux 6.10 or
+  later, in `$BKO_BCACHEFS_TEST_DIR`; nothing sets that, and without it they
+  pass and test nothing. Run them by hand, as root, after a change to what
+  has which place in a restore:
+
+  ```sh
+  truncate -s 1G /var/tmp/img && mkfs.bcachefs -q /var/tmp/img
+  mkdir -p /mnt/b && mount -t bcachefs -o loop /var/tmp/img /mnt/b
+  BKO_BCACHEFS_TEST_DIR=/mnt/b \
+    cargo test -p rustic_core --test integration bcachefs -- --nocapture
+  umount /mnt/b && rm /var/tmp/img
+  ```
 - Sockets are skipped, as restic skips them: a backup leaves them out
   (stock rustic stored them), and a restore leaves out the socket nodes
   of older snapshots (stock rustic made them with `mknod`, which works on
@@ -1892,11 +1935,8 @@ that either program restores what the other backed up.
   that name is gone (an error then). A file with other names that a
   restore without `--exact` rewrites is written in place, as in stock
   rustic, and its other names see it (BackOtter's restic writes a new
-  file); only a name that an earlier restore linked to another file of the
-  snapshot's by their device and inode numbers alone is removed first, and
-  its file restored whole, which `--dry-run` counts too. It is one where
-  the size, mtime and change time agree there too: on bcachefs a snapshot's
-  file has its origin's numbers, and isn't a link to it.
+  file); only a name that is linked there to another file of the snapshot's,
+  with other contents, is removed first (above), with `--exact` too.
 
   Known limits found by the review of 0.13.0+backotter.13, not fixed: a
   directory in the way of a snapshot file or special file is removed

@@ -20,6 +20,10 @@
 //! So each handle is closed by [`FilesWriter::close`], which reports the
 //! file. Nothing is synced for it, which would slow down a restore of many
 //! small files.
+//!
+//! No inode gets contents of two files of the snapshot, whatever the plan
+//! took their names for: each file opened is looked up by its device and
+//! inode ([`Held`]) before anything in it changes ([`FilesWriter::claim`]).
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -35,7 +39,11 @@ use std::{
 
 use log::{debug, error};
 
-use crate::backend::{local_destination::LocalDestination, osattrs};
+use super::places::Held;
+use crate::backend::{
+    local_destination::{LocalDestination, LocalDestinationResult},
+    osattrs::{self, Inode},
+};
 
 /// The buckets the files are spread over, by index: a file is sized
 /// (created, allocated) or opened under its bucket's lock, which the writes
@@ -56,6 +64,16 @@ pub(super) const fn max_idle(threads: usize) -> usize {
     threads.saturating_add(50)
 }
 
+/// BackOtter: what the writer has to know of a file the plan has it write,
+/// besides its path, size and writes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlannedFile {
+    /// Whether it is restored sparse (`write_sparse`).
+    pub(super) sparse: bool,
+    /// Its [`Contents`](super::Contents).
+    pub(super) contents: u64,
+}
+
 /// BackOtter: the files of a restore, written through a handle each while
 /// they have writes under way, and kept open (up to [`max_idle`]) while
 /// they have writes to come.
@@ -63,7 +81,7 @@ pub(super) const fn max_idle(threads: usize) -> usize {
 pub(super) struct FilesWriter<'a> {
     dest: &'a LocalDestination,
     filenames: &'a [PathBuf],
-    sparse: &'a [bool],
+    files: &'a [PlannedFile],
     /// The files, `file_idx % BUCKETS` in each, at `file_idx / BUCKETS`.
     buckets: Vec<Mutex<Bucket>>,
     /// The handles of files with no write under way and writes to come,
@@ -75,6 +93,13 @@ pub(super) struct FilesWriter<'a> {
     close_file: fn(File) -> io::Result<()>,
     /// The files that couldn't be written, each reported once.
     failed: Mutex<BTreeSet<usize>>,
+    /// Which contents each inode of the destination has or gets, as the plan
+    /// found them.
+    held: Held,
+    /// Which each one opened since gets ([`Self::claim`]).
+    opened: Mutex<Held>,
+    /// Those of `failed` whose place is another file's ([`Self::claim`]).
+    left_out: Mutex<BTreeSet<usize>>,
     /// The files sized, each at its first write.
     sized: AtomicUsize,
     /// The handles opened again after they were evicted.
@@ -112,16 +137,23 @@ fn close_file(file: File) -> io::Result<()> {
     Ok(())
 }
 
+/// What `mutex` holds, poisoned or not ([`lock`]).
+fn unlocked<T>(mutex: Mutex<T>) -> T {
+    mutex.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl<'a> FilesWriter<'a> {
-    /// The files `filenames` of `dest`, with their `sizes`, whether each is
-    /// restored `sparse`, and the `writes` each gets: as many as the
+    /// The files `filenames` of `dest`, with what else to know of each
+    /// (`files`), their `sizes`, and the `writes` each gets: as many as the
     /// restore's blobs to write to it, each one call of [`Self::write`].
+    /// `held` is which contents each inode there has or gets already.
     pub(super) fn new(
         dest: &'a LocalDestination,
         filenames: &'a [PathBuf],
-        sparse: &'a [bool],
+        files: &'a [PlannedFile],
         sizes: &[u64],
         writes: Vec<usize>,
+        held: Held,
         max_idle: usize,
     ) -> Self {
         let mut buckets: Vec<_> = std::iter::repeat_with(Bucket::default)
@@ -136,12 +168,15 @@ impl<'a> FilesWriter<'a> {
         Self {
             dest,
             filenames,
-            sparse,
+            files,
             buckets: buckets.into_iter().map(Mutex::new).collect(),
             idle: Mutex::new(VecDeque::new()),
             max_idle,
             close_file,
             failed: Mutex::new(BTreeSet::new()),
+            held,
+            opened: Mutex::new(Held::new()),
+            left_out: Mutex::new(BTreeSet::new()),
             sized: AtomicUsize::new(0),
             reopened: AtomicUsize::new(0),
         }
@@ -170,6 +205,55 @@ impl<'a> FilesWriter<'a> {
         lock(&self.failed).contains(&file_idx)
     }
 
+    /// Whether `file`, opened at the path of the file `file_idx` (or made
+    /// there: `new`), is that file's to write, by its inode: the one the plan
+    /// found to have it does, if it isn't new, or else the first to ask, which
+    /// need not be the one that made it. If not, another name of the snapshot,
+    /// with other contents, leads there too, and has that place: this file
+    /// isn't written, which is reported ([`Self::fail`]).
+    fn claim(&self, file_idx: usize, file: &File, new: bool) -> bool {
+        let Some(inode) = Inode::of(file) else {
+            return true;
+        };
+        let contents = self.files[file_idx].contents;
+        let planned = self.held.get(&inode.key()).filter(|_| !new);
+        let first = *planned.unwrap_or(&contents);
+        if *lock(&self.opened).entry(inode.key()).or_insert(first) == contents {
+            return true;
+        }
+        self.fail(
+            file_idx,
+            &"its place is another file's of the snapshot, with other contents",
+        );
+        _ = lock(&self.left_out).insert(file_idx);
+        false
+    }
+
+    /// Opens the file `file_idx` for writing, to be sized at `size` if this
+    /// is its first time ([`LocalDestination::set_length`]). `None` if its
+    /// place is another's ([`Self::claim`]), which stays as it is.
+    fn open_file(
+        &self,
+        file_idx: usize,
+        size: Option<u64>,
+    ) -> LocalDestinationResult<Option<File>> {
+        let (file, new) = self.dest.open_for_write(&self.filenames[file_idx])?;
+        if !self.claim(file_idx, &file, new) {
+            return Ok(None);
+        }
+        if let Some(size) = size {
+            LocalDestination::set_length(&file, size, self.files[file_idx].sparse)?;
+        }
+        Ok(Some(file))
+    }
+
+    /// Makes the file `file_idx`, which is empty, and so has no writes.
+    pub(super) fn make_empty(&self, file_idx: usize) {
+        if let Err(err) = self.open_file(file_idx, Some(0)) {
+            self.fail(file_idx, &err);
+        }
+    }
+
     /// Writes `data`, a blob (all zeros if `zeros`), at `start` of the file
     /// `file_idx`, which is sized at its first write. In a file restored
     /// sparse the blob's all-zero parts of the file system's blocks stay
@@ -179,7 +263,7 @@ impl<'a> FilesWriter<'a> {
     /// no write after. Each call is one of the file's writes done, written
     /// or not; its handle is closed after the last.
     pub(super) fn write(&self, file_idx: usize, start: u64, data: &[u8], zeros: bool) {
-        let sparse = self.sparse[file_idx];
+        let sparse = self.files[file_idx].sparse;
         let file = self.acquire(file_idx, !(sparse && zeros));
         if let Some((file, block)) = &file {
             let written = if !sparse {
@@ -198,10 +282,10 @@ impl<'a> FilesWriter<'a> {
 
     /// The handle for a write to the file `file_idx`: the one in use, the
     /// idle one, or one opened, which at the file's first write sizes it
-    /// ([`LocalDestination::set_length`]); with the block a file restored
-    /// sparse has its holes in (0 for any other). `None` for a file that
-    /// failed, and for a write that needs no handle (`needed` is false) to
-    /// a file sized already.
+    /// ([`Self::open_file`]); with the block a file restored sparse has its
+    /// holes in (0 for any other). `None` for a file that failed or was left
+    /// out, and for a write that needs no handle (`needed` is false) to a
+    /// file sized already.
     // The bucket's lock is held throughout, so that the file's other
     // writes wait until it is sized or opened, and use that handle.
     #[allow(clippy::significant_drop_tightening)]
@@ -218,27 +302,24 @@ impl<'a> FilesWriter<'a> {
             let file = Arc::clone(file);
             return Some((file, bucket.blocks[file_idx / BUCKETS]));
         }
-        let path = &self.filenames[file_idx];
         let size = std::mem::take(&mut bucket.sizes[file_idx / BUCKETS]);
-        let file = if size > 0 {
-            match self.dest.set_length(path, size, self.sparse[file_idx]) {
-                Ok(file) => {
-                    _ = self.sized.fetch_add(1, Ordering::Relaxed);
-                    Arc::new(file)
-                }
-                Err(err) => {
-                    self.fail(file_idx, &err);
-                    return None;
-                }
-            }
-        } else if !needed {
+        let file = if size == 0 && !needed {
             return None;
-        } else if let Some(file) = self.take_idle(file_idx) {
+        } else if size == 0
+            && let Some(file) = self.take_idle(file_idx)
+        {
             file
         } else {
-            match self.dest.open_for_write(path) {
+            // Its first time, or again, after its handle was evicted.
+            let (size, opened) = if size > 0 {
+                (Some(size), &self.sized)
+            } else {
+                (None, &self.reopened)
+            };
+            match self.open_file(file_idx, size) {
                 Ok(file) => {
-                    _ = self.reopened.fetch_add(1, Ordering::Relaxed);
+                    let file = file?;
+                    _ = opened.fetch_add(1, Ordering::Relaxed);
                     Arc::new(file)
                 }
                 Err(err) => {
@@ -248,7 +329,7 @@ impl<'a> FilesWriter<'a> {
             }
         };
         let block = &mut bucket.blocks[file_idx / BUCKETS];
-        if *block == 0 && self.sparse[file_idx] {
+        if *block == 0 && self.files[file_idx].sparse {
             *block = osattrs::hole_block_size(&file);
         }
         let block = *block;
@@ -340,8 +421,9 @@ impl<'a> FilesWriter<'a> {
     /// Closes the handles left (none, unless a pack wasn't read) and gives
     /// the files that couldn't be written, by index: the restore's error
     /// counts them, and its metadata pass leaves them without the
-    /// snapshot's times.
-    pub(super) fn finish(self) -> BTreeSet<usize> {
+    /// snapshot's times; those of them whose place is another file's, which
+    /// it leaves alone; and which contents each inode has now.
+    pub(super) fn finish(self) -> (BTreeSet<usize>, BTreeSet<usize>, Held) {
         debug!(
             "restore: {} files sized, {} handles opened again after their eviction",
             self.sized.load(Ordering::Relaxed),
@@ -351,9 +433,9 @@ impl<'a> FilesWriter<'a> {
         for (file_idx, file) in idle {
             self.close(file_idx, file);
         }
-        self.failed
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut held = self.held;
+        held.extend(unlocked(self.opened));
+        (unlocked(self.failed), unlocked(self.left_out), held)
     }
 }
 
@@ -443,6 +525,17 @@ mod tests {
             .collect()
     }
 
+    /// Files `sparse` or not, each one of its own.
+    fn planned(sparse: &[bool]) -> Vec<PlannedFile> {
+        let files = sparse.iter().zip(1..);
+        files
+            .map(|(&sparse, n)| PlannedFile {
+                sparse,
+                contents: n,
+            })
+            .collect()
+    }
+
     /// Files of sizes not a multiple of the blobs', the first two there
     /// already with other contents (one longer, one shorter).
     fn contents(dir: &Path, files: usize) -> Vec<Vec<u8>> {
@@ -480,13 +573,14 @@ mod tests {
             shuffle(&mut blobs, max_idle as u64 * 31 + threads as u64);
             let names = names(FILES);
             let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
-            let sparse = vec![false; FILES];
+            let files = planned(&[false; FILES]);
             let writer = FilesWriter::new(
                 &dest,
                 &names,
-                &sparse,
+                &files,
                 &sizes,
                 writes(FILES, &blobs),
+                Held::new(),
                 max_idle,
             );
             write_all(&writer, &blobs, threads);
@@ -501,7 +595,7 @@ mod tests {
                 (0, _) => assert!(reopened > 0, "{threads} threads"),
                 _ => eprintln!("max_idle {max_idle}, {threads} threads: {reopened} reopened"),
             }
-            assert_eq!(writer.finish(), BTreeSet::new());
+            assert_eq!(writer.finish().0, BTreeSet::new());
             check(dir.path(), &contents);
         }
     }
@@ -518,20 +612,21 @@ mod tests {
         shuffle(&mut blobs, 7);
         let names = names(FILES);
         let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
-        let sparse = vec![false; FILES];
+        let files = planned(&[false; FILES]);
         let writer = FilesWriter::new(
             &dest,
             &names,
-            &sparse,
+            &files,
             &sizes,
             writes(FILES, &blobs),
+            Held::new(),
             max_idle(8),
         );
         write_all(&writer, &blobs, 8);
         assert_eq!(writer.sized.load(Ordering::Relaxed), FILES);
         assert_eq!(writer.reopened.load(Ordering::Relaxed), 0);
         assert_eq!(writer.open(), 0, "handles left open");
-        assert_eq!(writer.finish(), BTreeSet::new());
+        assert_eq!(writer.finish().0, BTreeSet::new());
         check(dir.path(), &contents);
     }
 
@@ -549,13 +644,21 @@ mod tests {
         let mut blobs = blobs(&contents, 3000);
         shuffle(&mut blobs, 3);
         let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
-        let sparse = vec![false; FILES];
-        let writer = FilesWriter::new(&dest, &names, &sparse, &sizes, writes(FILES, &blobs), 1);
+        let files = planned(&[false; FILES]);
+        let writer = FilesWriter::new(
+            &dest,
+            &names,
+            &files,
+            &sizes,
+            writes(FILES, &blobs),
+            Held::new(),
+            1,
+        );
         write_all(&writer, &blobs, 4);
         assert_eq!(writer.open(), 0, "handles left open");
         assert_eq!(writer.sized.load(Ordering::Relaxed), FILES - 1);
         // The one that failed, by index, for the metadata pass.
-        assert_eq!(writer.finish(), BTreeSet::from([2]));
+        assert_eq!(writer.finish().0, BTreeSet::from([2]));
         assert!(dir.path().join(&names[2]).is_dir());
         for i in [0, 1, 3] {
             assert_eq!(fs::read(dir.path().join(&names[i])).unwrap(), contents[i]);
@@ -676,6 +779,7 @@ mod tests {
         };
         let names = names(FILES);
         let sparse: Vec<_> = (0..FILES).map(|i| i % 3 < 2 && i < 30).collect();
+        let files = planned(&sparse);
         for round in 0..ROUNDS {
             let dir = tempfile::tempdir().unwrap();
             let dest = dest(dir.path());
@@ -710,9 +814,10 @@ mod tests {
             let writer = FilesWriter::new(
                 &dest,
                 &names,
-                &sparse,
+                &files,
                 &sizes,
                 writes(FILES, &all),
+                Held::new(),
                 max_idle,
             );
             let next = AtomicUsize::new(0);
@@ -736,7 +841,11 @@ mod tests {
             assert_eq!(writer.open(), 0, "round {round}: handles left open");
             let reopened = writer.reopened.load(Ordering::Relaxed);
             assert!(reopened > 0, "round {round}: no handle evicted");
-            assert_eq!(writer.finish(), BTreeSet::from([LACKING]), "round {round}");
+            assert_eq!(
+                writer.finish().0,
+                BTreeSet::from([LACKING]),
+                "round {round}"
+            );
             for (i, (name, want)) in names.iter().zip(&contents).enumerate() {
                 if i != LACKING {
                     let got = fs::read(dir.path().join(name)).unwrap();
@@ -745,6 +854,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No inode gets the contents of two files, whatever their paths: of two
+    /// that lead to one inode (here hard links, made since the plan), the
+    /// one opened first is written, whole, and the other fails once, is left
+    /// out, and has none of its writes done, also where handles are evicted
+    /// and files opened again. So does one whose inode the plan found to be
+    /// another file's; one with the same contents is written.
+    #[test]
+    #[cfg(unix)]
+    fn one_inode_gets_the_contents_of_one_file() {
+        for (round, max_idle) in [0, 0, 1, 50].into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dest(dir.path());
+            let mut contents = contents(dir.path(), 5);
+            contents[3] = contents[2].clone();
+            let names = names(5);
+            let path = |i: usize| dir.path().join(&names[i]);
+            // f0 and f1 are one file, f2 and f3 too, and f4 is the plan's.
+            fs::create_dir_all(path(2).parent().unwrap()).unwrap();
+            fs::write(path(2), "there").unwrap();
+            fs::write(path(4), "another's").unwrap();
+            fs::remove_file(path(1)).unwrap();
+            fs::hard_link(path(0), path(1)).unwrap();
+            fs::hard_link(path(2), path(3)).unwrap();
+
+            let mut blobs = blobs(&contents, 3000);
+            shuffle(&mut blobs, round as u64 + 1);
+            let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
+            let mut files = planned(&[false; 5]);
+            files[3].contents = files[2].contents;
+            let others = 99;
+            let there = Inode::at(&path(4)).unwrap().key();
+            let held = Held::from([(there, others)]);
+            let left = writes(5, &blobs);
+            let writer = FilesWriter::new(&dest, &names, &files, &sizes, left, held, max_idle);
+            write_all(&writer, &blobs, 4);
+            assert_eq!(writer.open(), 0, "handles left open");
+
+            let (failed, left_out, held) = writer.finish();
+            assert_eq!(failed, left_out);
+            let last = *failed.first().unwrap();
+            assert!(last < 2, "{failed:?}");
+            assert_eq!(failed, BTreeSet::from([last, 4]));
+            let first = 1 - last;
+            for (name, want) in [(first, first), (last, first), (2, 2), (3, 2)] {
+                let got = fs::read(path(name)).unwrap();
+                assert!(got == contents[want], "{}", names[name].display());
+            }
+            assert_eq!(fs::read(path(4)).unwrap(), b"another's");
+            let inode = Inode::at(&path(0)).unwrap().key();
+            assert_eq!(held.get(&inode), Some(&files[first].contents));
+            assert_eq!(held.get(&there), Some(&others));
+        }
+    }
+
+    /// Of two names that lead to one place, where nothing was, the one whose
+    /// open made the file there may claim it last: it is the other's then.
+    /// What the plan found to have the inode number of a new file is gone.
+    #[test]
+    #[cfg(unix)]
+    fn a_new_file_is_claimed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dest(dir.path());
+        let names = names(3);
+        fs::create_dir(dir.path().join("d1")).unwrap();
+        std::os::unix::fs::symlink("../d0/f0", dir.path().join(&names[1])).unwrap();
+        let opened = [0, 1, 2].map(|i| dest.open_for_write(&names[i]).unwrap());
+        assert_eq!(opened.each_ref().map(|(_, new)| *new), [true, false, true]);
+        let files = planned(&[false; 3]);
+        let third = Inode::of(&opened[2].0).unwrap().key();
+        let held = Held::from([(third, files[0].contents)]);
+        let writer = FilesWriter::new(&dest, &names, &files, &[1; 3], vec![1; 3], held, 1);
+        let claimed = [1, 0, 2].map(|i| writer.claim(i, &opened[i].0, opened[i].1));
+        assert_eq!(claimed, [true, false, true]);
+        assert_eq!(writer.finish().0, BTreeSet::from([0]));
     }
 
     /// The descriptors of this process open on a file under `dir`.
@@ -774,13 +959,14 @@ mod tests {
         shuffle(&mut blobs, 11);
         let names = names(FILES);
         let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
-        let sparse = vec![false; FILES];
+        let files = planned(&[false; FILES]);
         let writer = FilesWriter::new(
             &dest,
             &names,
-            &sparse,
+            &files,
             &sizes,
             writes(FILES, &blobs),
+            Held::new(),
             MAX_IDLE,
         );
         assert_eq!(fds_under(&root), 0);
@@ -806,7 +992,7 @@ mod tests {
         assert!(most <= 2 * THREADS + MAX_IDLE, "{most} open");
         assert_eq!(fds_under(&root), 0, "files left open");
         assert_eq!(writer.open(), 0);
-        assert_eq!(writer.finish(), BTreeSet::new());
+        assert_eq!(writer.finish().0, BTreeSet::new());
         check(&root, &contents);
     }
 
@@ -832,7 +1018,7 @@ mod tests {
         let contents = vec![file(1), file(3), file(5)];
         let names = names(contents.len());
         let sizes: Vec<_> = contents.iter().map(|c| c.len() as u64).collect();
-        let sparse = vec![true; contents.len()];
+        let files = planned(&vec![true; contents.len()]);
         let mut blobs = blobs(&contents, MIB / 2);
         // The first file's blobs from its end, alone (its first write is
         // all zeros), the others' shuffled, on threads.
@@ -842,16 +1028,17 @@ mod tests {
         let writer = FilesWriter::new(
             &dest,
             &names,
-            &sparse,
+            &files,
             &sizes,
             writes(contents.len(), &[blobs.clone(), rest.clone()].concat()),
+            Held::new(),
             0,
         );
         write_all(&writer, &blobs, 1);
         write_all(&writer, &rest, 4);
         assert_eq!(writer.open(), 0, "handles left open");
         assert_eq!(writer.sized.load(Ordering::Relaxed), contents.len());
-        assert_eq!(writer.finish(), BTreeSet::new());
+        assert_eq!(writer.finish().0, BTreeSet::new());
         check(dir.path(), &contents);
         for name in &names {
             let f = File::open(dir.path().join(name)).unwrap();

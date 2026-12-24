@@ -1,0 +1,182 @@
+//! BackOtter: which inode a path of the destination, or a file open there,
+//! leads to, for the restore: it writes the contents of one file to each,
+//! whatever names the destination has for it (`commands::restore`'s
+//! `prepare` and `files_writer`).
+
+use std::{
+    fs::File,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+};
+
+/// BackOtter: an inode of the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Inode {
+    /// Its device and number.
+    numbers: (u64, u64),
+    /// The subvolume it is in, on btrfs and bcachefs where the system says
+    /// (Linux 6.10), else 0: the files and directories of a bcachefs
+    /// snapshot have the device and the numbers of its origin's.
+    subvolume: u64,
+    /// How many names it has.
+    pub(crate) links: u64,
+    /// Whether it is a directory.
+    pub(crate) is_dir: bool,
+    /// Whether it is mounted at the path, as a file or directory can be too
+    /// (a bind mount): it can't be removed there, nor another put in its
+    /// place. Known on Linux only.
+    pub(crate) mounted: bool,
+    /// The mount that the path leads to it by, where the system says (Linux
+    /// 5.8), else 0.
+    mount: u64,
+}
+
+impl Inode {
+    /// What is at `path`, a symlink itself, if anything is.
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        // BackOtter: past PATH_MAX, through a short path to it.
+        let path = &*walkdir::short_path(path);
+        #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+            match statx(libc::AT_FDCWD, &path, libc::AT_SYMLINK_NOFOLLOW) {
+                Ok(inode) => return Some(inode),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(_) => {}
+            }
+        }
+        Self::from_metadata(&std::fs::symlink_metadata(path).ok()?)
+    }
+
+    /// What `file` is open on.
+    pub(crate) fn of(file: &File) -> Option<Self> {
+        #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+        {
+            use std::os::fd::AsRawFd;
+            if let Ok(inode) = statx(file.as_raw_fd(), c"", libc::AT_EMPTY_PATH) {
+                return Some(inode);
+            }
+        }
+        Self::from_metadata(&file.metadata().ok()?)
+    }
+
+    /// From its metadata: before Linux 4.11, where a container refuses
+    /// `statx(2)`, and on every other system.
+    #[allow(clippy::unnecessary_wraps)]
+    fn from_metadata(m: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                numbers: (m.dev(), m.ino()),
+                subvolume: 0,
+                links: m.nlink(),
+                is_dir: m.is_dir(),
+                mounted: false,
+                mount: 0,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            _ = m;
+            None
+        }
+    }
+
+    /// A hash of what tells it from any other.
+    pub(crate) fn key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (self.numbers, self.subvolume).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Whether a backup takes both for one: a bcachefs snapshot's and its
+    /// origin's too.
+    pub(crate) fn has_numbers_of(&self, other: &Self) -> bool {
+        self.numbers == other.numbers
+    }
+
+    /// A hash of where it is: of its file system, subvolume and mount. No
+    /// hard link can be made from one to another.
+    pub(crate) fn volume(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (self.numbers.0, self.subvolume, self.mount).hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// `statx(2)` of `path`, in the directory `dir`, with `flags`. By its number:
+/// not every libc we build with has the call.
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+fn statx(dir: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> std::io::Result<Inode> {
+    let wanted = libc::STATX_BASIC_STATS | libc::STATX_SUBVOL | libc::STATX_MNT_ID;
+    let mut buf = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: `path` ends with a NUL, and the kernel fills in no more than
+    // the 256 bytes that a `struct statx` always has.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            dir,
+            path.as_ptr(),
+            flags,
+            wanted,
+            buf.as_mut_ptr(),
+        )
+    };
+    if done != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: zeroed above, which is valid for its integers, and filled in.
+    let there = unsafe { buf.assume_init() };
+    let device = (u64::from(there.stx_dev_major) << 32) | u64::from(there.stx_dev_minor);
+    let said = |what, value| if there.stx_mask & what != 0 { value } else { 0 };
+    let mount_root = u64::from(libc::STATX_ATTR_MOUNT_ROOT.unsigned_abs());
+    Ok(Inode {
+        numbers: (device, there.stx_ino),
+        subvolume: said(libc::STATX_SUBVOL, there.stx_subvol),
+        links: there.stx_nlink.into(),
+        is_dir: libc::mode_t::from(there.stx_mode) & libc::S_IFMT == libc::S_IFDIR,
+        mounted: there.stx_attributes & mount_root != 0,
+        mount: said(libc::STATX_MNT_ID, there.stx_mnt_id),
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// QA 32: an inode is told from any other, is the same one under each
+    /// of its names and through a handle, and a symlink is one of its own.
+    #[test]
+    fn inodes_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let [file, name, other, link, none] =
+            ["file", "name", "other", "link", "none"].map(|name| dir.path().join(name));
+        for path in [&file, &other] {
+            std::fs::write(path, "data").unwrap();
+        }
+        std::fs::hard_link(&file, &name).unwrap();
+        std::os::unix::fs::symlink("file", &link).unwrap();
+
+        let at = |path: &Path| Inode::at(path).unwrap();
+        assert_eq!(at(&file), at(&name));
+        assert_eq!(at(&file), Inode::of(&File::open(&name).unwrap()).unwrap());
+        assert_eq!((at(&file).links, at(&other).links), (2, 1));
+        for path in [other.as_path(), &link, dir.path()] {
+            assert_ne!(at(&file).key(), at(path).key(), "{}", path.display());
+            assert_eq!(at(&file).volume(), at(path).volume());
+        }
+        assert_eq!([&file, &link].map(|path| at(path).is_dir), [false; 2]);
+        assert!(at(dir.path()).is_dir);
+        assert!(!at(&file).mounted);
+        assert_eq!(Inode::at(&none), None);
+
+        let mut snapshot = at(&file);
+        snapshot.subvolume += 1;
+        assert_ne!(snapshot.key(), at(&file).key());
+        assert_ne!(snapshot.volume(), at(&file).volume());
+        assert!(snapshot.has_numbers_of(&at(&file)));
+        assert!(!snapshot.has_numbers_of(&at(&other)));
+    }
+}

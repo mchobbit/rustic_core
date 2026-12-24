@@ -165,6 +165,11 @@ impl LocalDestination {
         self
     }
 
+    /// BackOtter: whether it has files to clone.
+    pub(crate) const fn clones(&self) -> bool {
+        self.clone_sources.is_some()
+    }
+
     /// BackOtter: a file restored elsewhere that holds `content`, if any.
     pub(crate) fn clone_source(&self, content: &[crate::blob::DataId]) -> Option<PathBuf> {
         self.clone_sources
@@ -741,43 +746,28 @@ impl LocalDestination {
         .map_err(LocalDestinationErrorKind::XattrsNotSet)
     }
 
-    /// Set length of `item` (relative to the base path)
-    ///
-    /// # Arguments
-    ///
-    /// * `item` - The item to set the length for
-    /// * `size` - The size to set the length to
-    /// * `sparse` - BackOtter: whether the file is restored sparse
+    /// BackOtter: opens `item` (relative to the base path) for writing, and
+    /// makes it, empty, and its parent if it doesn't exist. A file that was
+    /// there is left as it is, neither emptied nor resized: the restore looks
+    /// whose it is first ([`Self::set_length`]). Past `PATH_MAX`, its parent
+    /// is made only below the deepest prefix a short path cuts, as by
+    /// [`Self::create_dir`].
     ///
     /// # Errors
     ///
     /// * If the file does not have a parent.
     /// * If the directory could not be created.
     /// * If the file could not be opened.
-    /// * If the length of the file could not be set.
-    ///
-    /// # Notes
-    ///
-    /// If the file exists, truncate it to the given length. (TODO: check if this is correct)
-    /// If it doesn't exist, create a new (empty) one with given length.
-    ///
-    /// BackOtter: a file restored sparse is emptied first, so that no hole
-    /// it gets keeps old contents (it should be new, but may not be: a race);
-    /// any other is allocated in full, where the system can. Past
-    /// `PATH_MAX`, its parent is made only below the deepest prefix a short
-    /// path cuts, as by [`Self::create_dir`].
     ///
     /// # Returns
     ///
-    /// BackOtter: the file, open for writing, which the restore writes its
-    /// contents through ([`Self::write_at`], [`Self::write_sparse_at`]), so
-    /// that it isn't opened again for each blob.
-    pub(crate) fn set_length(
+    /// The file, which the restore writes its contents through
+    /// ([`Self::write_at`], [`Self::write_sparse_at`]), so that it isn't
+    /// opened again for each blob, and whether this made it.
+    pub(crate) fn open_for_write(
         &self,
         item: impl AsRef<Path>,
-        size: u64,
-        sparse: bool,
-    ) -> LocalDestinationResult<File> {
+    ) -> LocalDestinationResult<(File, bool)> {
         // BackOtter: waits for the exit once XFS options are put back for it.
         let _making = crate::commands::restore::making_entries();
         let filename = self.sys_path(item)?;
@@ -786,38 +776,52 @@ impl LocalDestination {
             .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
         fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
 
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(sparse)
-            .write(true)
-            .open(filename)
-            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
-        file.set_len(size)
-            .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
-        if !sparse {
-            osattrs::preallocate(&file, size);
+        let mut options = OpenOptions::new();
+        _ = options.write(true);
+        match options.clone().create_new(true).open(&filename) {
+            Ok(file) => Ok((file, true)),
+            // A symlink that leads nowhere is there too: the file is made
+            // where it leads, as in stock rustic.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => options
+                .create(true)
+                .truncate(false)
+                .open(&filename)
+                .map(|file| (file, false))
+                .map_err(LocalDestinationErrorKind::OpeningFileFailed),
+            Err(err) => Err(LocalDestinationErrorKind::OpeningFileFailed(err)),
         }
-        Ok(file)
     }
 
-    /// BackOtter: opens `item` (relative to the base path), a file the
-    /// restore sized already ([`Self::set_length`]) and closed while it had
-    /// writes to come, for writing again: neither emptied nor resized. It is
-    /// created if it doesn't exist, as stock rustic's writes did.
+    /// Set the length of `file`
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - BackOtter: the file, open for writing ([`Self::open_for_write`])
+    /// * `size` - The size to set the length to
+    /// * `sparse` - BackOtter: whether the file is restored sparse
     ///
     /// # Errors
     ///
-    /// * If the file could not be opened.
-    pub(crate) fn open_for_write(&self, item: impl AsRef<Path>) -> LocalDestinationResult<File> {
+    /// * If the length of the file could not be set.
+    ///
+    /// # Notes
+    ///
+    /// BackOtter: a file restored sparse is emptied first, so that no hole
+    /// it gets keeps old contents (it should be new, but may not be: a race);
+    /// any other is allocated in full, where the system can.
+    pub(crate) fn set_length(file: &File, size: u64, sparse: bool) -> LocalDestinationResult<()> {
         // BackOtter: waits for the exit once XFS options are put back for it.
         let _making = crate::commands::restore::making_entries();
-        let filename = self.sys_path(item)?;
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(filename)
-            .map_err(LocalDestinationErrorKind::OpeningFileFailed)
+        if sparse {
+            file.set_len(0)
+                .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
+        }
+        file.set_len(size)
+            .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
+        if !sparse {
+            osattrs::preallocate(file, size);
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -1255,7 +1259,6 @@ mod tests {
         let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
 
         assert!(dest.create_dir("../escaped_dir").is_err());
-        assert!(dest.set_length("../escaped_file", 4, false).is_err());
         assert!(dest.open_for_write("../escaped_file").is_err());
         assert!(dest.read_at("../escaped_file", 0, 4).is_err());
         assert!(dest.get_matching_file("../escaped_file", 4).is_none());

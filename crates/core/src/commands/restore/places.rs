@@ -1,0 +1,632 @@
+//! BackOtter: which file of the snapshot has which place in the
+//! destination.
+//!
+//! Two names of the snapshot can lead to one place there: to one entry,
+//! where a directory is there under two paths (a bind mount) or takes two
+//! names for one (a case-insensitive one), or to one file, mounted on
+//! another or hard-linked where the snapshot has two files. That may have
+//! been so at backup too, or not. Both names' contents written there came
+//! out as a mix, or as those written last, without an error (QA 32). So a
+//! place goes to the first name that leads to it, which the plan asks
+//! [`Places`] for each name, and the writer asks again, by the inode it has
+//! open, before it changes anything in it ([`Held`], `files_writer`).
+//!
+//! Whether two names of the snapshot are one file is another question, for
+//! the snapshot alone to answer ([`HardlinkKey`](super::HardlinkKey)).
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+};
+
+use jiff::Timestamp;
+
+use crate::backend::{
+    node::{Node, generic_attributes::UNIX_BIRTHTIME},
+    osattrs::{self, Inode},
+};
+
+fn hash_of(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// BackOtter: the contents that the snapshot's files were read with, a hash
+/// of its blobs' ids for each. A name of a hard-linked file may not have been
+/// read ([`osattrs::unread_size`]: illumos quarantined the file before that):
+/// its contents are those that another name was read with, kept here, where
+/// the birth time too, which ZFS keeps there, says that both are one file.
+#[derive(Debug, Default)]
+pub(super) struct Contents(BTreeMap<u64, u64>);
+
+impl Contents {
+    pub(super) fn of(&self, node: &Node) -> u64 {
+        if osattrs::unread_size(node).is_some() {
+            let unread = Self::unread(node);
+            return self.0.get(&unread).copied().unwrap_or(unread);
+        }
+        hash_of(&node.content.as_deref().unwrap_or_default())
+    }
+
+    /// What stands for the contents of the file `node` where it wasn't read.
+    pub(super) fn unread(node: &Node) -> u64 {
+        let birth = node.meta.generic_attributes.timestamp(UNIX_BIRTHTIME);
+        hash_of(&(node.meta.device_id, node.meta.inode, birth))
+    }
+
+    /// `node` is a name of a file of the snapshot, read or not.
+    pub(super) fn add(&mut self, node: &Node) {
+        let attrs = &node.meta.generic_attributes;
+        if node.meta.links > 1
+            && attrs.timestamp(UNIX_BIRTHTIME).is_some()
+            && osattrs::unread_size(node).is_none()
+        {
+            let contents = self.of(node);
+            _ = self.0.entry(Self::unread(node)).or_insert(contents);
+        }
+    }
+}
+
+/// BackOtter: what tells the files of the snapshot that come to one place in
+/// the destination apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Source {
+    /// Its [`Contents`].
+    pub(super) contents: u64,
+    /// Its inode number at backup, 0 if the snapshot doesn't say.
+    inode: u64,
+    /// A hash of its size and times then, 0 if the snapshot doesn't say.
+    version: u64,
+    /// Whether it was written to, or replaced, after the backup began, for
+    /// all that the snapshot says.
+    pub(super) late: bool,
+}
+
+impl Source {
+    /// The file `node` of a snapshot whose backup began at `start`, if known.
+    fn of(node: &Node, contents: &Contents, start: Option<Timestamp>) -> Self {
+        let meta = &node.meta;
+        let version = |ctime| hash_of(&(meta.size, meta.mtime, ctime));
+        let after = |ctime| start.is_some_and(|start| ctime > start);
+        Self {
+            contents: contents.of(node),
+            inode: meta.inode,
+            version: meta.ctime.map_or(0, version),
+            late: meta.ctime.is_some_and(after),
+        }
+    }
+
+    /// Whether it had the inode number of `other` at backup.
+    pub(super) const fn was(self, other: Self) -> bool {
+        self.inode != 0 && self.inode == other.inode
+    }
+
+    /// Whether it is `other` as that was read: with the same contents then,
+    /// if cut into other blobs.
+    pub(super) const fn is_as(self, other: Self) -> bool {
+        self.was(other) && self.version != 0 && self.version == other.version
+    }
+}
+
+/// BackOtter: the [`Contents`] of the file of the snapshot that has each
+/// inode of the destination, by [`Inode::key`]: of those that the plan came
+/// to there, and those that the writer opened.
+pub(super) type Held = BTreeMap<u64, u64>;
+
+/// BackOtter: the paths of the snapshot at which another volume of the
+/// destination ([`Inode::volume`]) begins, with that: the destination's own
+/// ("") and what is mounted in it. A hard-linked file is one on each that it
+/// has names on: no link leads from one to another. None where [`Places`]
+/// doesn't look.
+#[derive(Debug, Default)]
+pub(super) struct Volumes(BTreeMap<PathBuf, u64>);
+
+impl Volumes {
+    /// The volume that the name `path` of the snapshot is on.
+    pub(super) fn of(&self, path: &Path) -> u64 {
+        if self.0.is_empty() {
+            return 0;
+        }
+        let begins = path.ancestors().find_map(|path| self.0.get(path));
+        begins.copied().unwrap_or(0)
+    }
+
+    /// `path`, and what is below it, is on `volume`.
+    fn begin(&mut self, path: &Path, volume: u64) {
+        if self.0.is_empty() || self.of(path) != volume {
+            _ = self.0.insert(path.to_path_buf(), volume);
+        }
+    }
+}
+
+/// BackOtter: what is at the place a name leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum There {
+    /// No file of the snapshot.
+    Nobody,
+    /// This one, which has other names there: the entry is this name's own,
+    /// and can be taken off it.
+    Linked(Source),
+    /// This one, mounted at this name, or at one that it has: then the
+    /// entry is the only one of what is mounted, or was at backup.
+    Mounted(Source),
+    /// This one, whose entry it is.
+    Same(Source),
+}
+
+/// BackOtter: the place of a name of a regular file in the destination.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Place {
+    /// The file it is a name of.
+    pub(super) source: Source,
+    /// Which file of the snapshot is there.
+    pub(super) there: There,
+    /// Whether something was there.
+    pub(super) exists: bool,
+    /// Whether the entry is one that the metadata pass links to the first
+    /// name of the file that is there.
+    linked: bool,
+    /// The key of its entry, `None` if something is mounted there, or is
+    /// there by a name that isn't found.
+    entry: Option<u64>,
+}
+
+impl Place {
+    /// Whether what is there has the name's contents, or gets them by
+    /// another name.
+    pub(super) fn is_right(self) -> bool {
+        match self.there {
+            There::Nobody => false,
+            There::Linked(other) | There::Mounted(other) | There::Same(other) => {
+                other.contents == self.source.contents
+            }
+        }
+    }
+
+    /// The file that has the place, with other contents than the name's, if
+    /// it isn't only linked there.
+    pub(super) fn others(self) -> Option<Source> {
+        match self.there {
+            There::Mounted(other) | There::Same(other) if !self.is_right() => Some(other),
+            _ => None,
+        }
+    }
+
+    /// Whether the file that it is a name of is there by a name that isn't
+    /// linked to another: the first on another volume. [`Self::others`] has
+    /// none.
+    pub(super) fn has_first(self) -> bool {
+        matches!(self.there, There::Same(other) if other.was(self.source)) && !self.linked
+    }
+}
+
+/// BackOtter: the places of the destination that names of the snapshot came
+/// to so far, in the plan's walk ([`self`]).
+#[derive(Debug, Default)]
+pub(super) struct Places {
+    /// Whether to look: not where the destination was empty, unless the plan
+    /// makes files (`--clone-from`). Nothing is mounted in it then, and no
+    /// file is there before the writer makes it, which is left to see that a
+    /// case-insensitive directory takes two names for one.
+    on: bool,
+    /// The destination's own path, which may be a symlink's, and its key.
+    dest: (PathBuf, u64),
+    /// The directory of the last name, and its key ([`Self::dir_key`]): the
+    /// next name is mostly in it too.
+    last: (PathBuf, u64),
+    /// When the backup began, if known.
+    start: Option<Timestamp>,
+    pub(super) contents: Contents,
+    /// The file of the snapshot that has each inode there, by [`Inode::key`].
+    held: BTreeMap<u64, Source>,
+    /// Those of `held` that are mounted at one of their names.
+    mounted: BTreeSet<u64>,
+    /// The file that has each entry, by its key, where its inode doesn't
+    /// tell: it isn't there yet, or has other names. And whether it is a
+    /// later name of that.
+    entries: BTreeMap<u64, (Source, bool)>,
+    pub(super) volumes: Volumes,
+    /// The snapshot's directories by [`Self::dir_key`]: the inode number of
+    /// each at backup, and, for one that came by another path, whether it had
+    /// that by each.
+    dirs: BTreeMap<u64, (u64, Option<bool>)>,
+}
+
+impl Places {
+    /// For a restore into the destination `dest`, which has files before the
+    /// writer makes any (`filled`) or hasn't, of a snapshot whose backup
+    /// began at `start`.
+    pub(super) fn new(dest: &Path, filled: bool, start: Option<Timestamp>) -> Self {
+        let mut places = Self {
+            on: filled && cfg!(unix),
+            start,
+            ..Self::default()
+        };
+        if places.on {
+            // Open, not by its path.
+            let there = std::fs::File::open(dest).ok();
+            let there = there.as_ref().and_then(Inode::of);
+            let volume = there.map_or(0, |there| there.volume());
+            places.volumes.begin(Path::new(""), volume);
+            places.dest = (dest.to_path_buf(), there.map_or(0, |there| there.key()));
+            places.last = places.dest.clone();
+        }
+        places
+    }
+
+    /// The directory `node` of the snapshot, at `path` there, is at
+    /// `target` (with `--dry-run`, would be).
+    pub(super) fn dir(&mut self, path: &Path, node: &Node, target: &Path) {
+        if !self.on {
+            return;
+        }
+        if let Some(there) = Inode::at(target) {
+            self.volumes.begin(path, there.volume());
+        }
+        let inode = node.meta.inode;
+        _ = (self.dirs.entry(self.dir_key(target)))
+            .and_modify(|(first, one)| {
+                *one = Some(one.unwrap_or(true) && inode != 0 && inode == *first);
+            })
+            .or_insert((inode, None));
+    }
+
+    /// Whether `target` is below a directory that has another path in the
+    /// destination, and had it at backup: what the snapshot has below both
+    /// by one name was one entry then too.
+    pub(super) fn was_one(&self, target: &Path) -> bool {
+        let dirs = target.ancestors().skip(1).map(|dir| self.dir_key(dir));
+        let mut one = dirs.filter_map(|dir| self.dirs.get(&dir)?.1).peekable();
+        one.peek().is_some() && one.all(|one| one)
+    }
+
+    /// The place of the name `path` of the file `node`, `target` in the
+    /// destination, which the walk saw there by that name or not (`seen`),
+    /// or found there (`exists`).
+    pub(super) fn of(
+        &mut self,
+        path: &Path,
+        node: &Node,
+        target: &Path,
+        seen: bool,
+        exists: bool,
+    ) -> Place {
+        let mut place = Place {
+            source: Source::of(node, &self.contents, self.start),
+            there: There::Nobody,
+            exists,
+            linked: false,
+            entry: None,
+        };
+        if !self.on {
+            return place;
+        }
+        if let Some(dir) = target.parent().filter(|dir| *dir != self.last.0) {
+            self.last = (dir.to_path_buf(), self.dir_key(dir));
+        }
+        let there = Inode::at(target).filter(|there| !there.is_dir);
+        if there.is_some_and(|there| there.mounted) {
+            // No link leads to it or from it.
+            self.volumes.begin(path, hash_of(&path));
+        } else {
+            place.entry = self.entry_key(target, seen || there.is_none());
+        }
+        (place.there, place.linked) = self.look(there, place.entry, Some(place.source));
+        place
+    }
+
+    /// Which file of the snapshot is at a place: `there`, if anything is,
+    /// with the entry `entry`, for a name of `source`, if it is one. And
+    /// whether that is a later name's.
+    fn look(
+        &self,
+        there: Option<Inode>,
+        entry: Option<u64>,
+        source: Option<Source>,
+    ) -> (There, bool) {
+        if let Some((other, linked)) = entry.and_then(|entry| self.entries.get(&entry)) {
+            return (There::Same(*other), *linked);
+        }
+        let held = there.and_then(|there| Some((there, *self.held.get(&there.key())?)));
+        let Some((there, other)) = held else {
+            return (There::Nobody, false);
+        };
+        let only = there.links < 2 || source.is_some_and(|source| source.was(other));
+        let is = if there.mounted || only && self.mounted.contains(&there.key()) {
+            There::Mounted(other)
+        } else if there.links > 1 && entry.is_some() {
+            There::Linked(other)
+        } else {
+            There::Same(other)
+        };
+        (is, false)
+    }
+
+    /// `place`, at `target`, is its file's from now on, as is what is there
+    /// now, unless another has that. Not so where the entry is a later
+    /// name's: what is there makes way for a link then.
+    pub(super) fn hold(&mut self, target: &Path, place: Place) {
+        if !self.on || place.linked {
+            return;
+        }
+        let there = Inode::at(target).filter(|there| !there.is_dir);
+        if there.is_none_or(|there| there.links > 1) {
+            self.hold_entry(place, false);
+        }
+        if let Some(there) = there {
+            _ = self.held.entry(there.key()).or_insert(place.source);
+            if there.mounted {
+                _ = self.mounted.insert(there.key());
+            }
+        }
+    }
+
+    /// The entry of `place` is its file's from now on, whatever is there: a
+    /// later name of it (`linked`) or not.
+    pub(super) fn hold_entry(&mut self, place: Place, linked: bool) {
+        if let Some(entry) = place.entry {
+            _ = self.entries.entry(entry).or_insert((place.source, linked));
+        }
+    }
+
+    /// The entry of `place` stays as it is, for all the restore does.
+    pub(super) fn leave(&mut self, place: Place) {
+        let source = match place.there {
+            There::Nobody => place.source,
+            There::Linked(other) | There::Mounted(other) | There::Same(other) => other,
+        };
+        self.hold_entry(Place { source, ..place }, true);
+    }
+
+    /// The file of the snapshot's that had the inode `was` ([`Inode::key`])
+    /// has another now: what `was` has left are the names of others.
+    pub(super) fn release(&mut self, was: Option<u64>) {
+        if let Some(was) = was {
+            _ = self.held.remove(&was);
+        }
+    }
+
+    /// The contents that each inode there has, or gets, once the plan is
+    /// done.
+    pub(super) fn take_held(&mut self) -> Held {
+        let held = std::mem::take(&mut self.held).into_iter();
+        held.map(|(inode, file)| (inode, file.contents)).collect()
+    }
+
+    /// Whether what `--delete` or a node of another type would remove at
+    /// `path` is a directory or file of the snapshot's, by another path or
+    /// name.
+    pub(super) fn has(&self, path: &Path) -> bool {
+        if !self.on {
+            return false;
+        }
+        match Inode::at(path) {
+            Some(there) if there.is_dir => self.dirs.contains_key(&there.key()),
+            Some(there) => matches!(
+                self.look(Some(there), self.entry_key(path, true), None).0,
+                There::Same(_) | There::Mounted(_)
+            ),
+            None => false,
+        }
+    }
+
+    /// The key of the entry that the name `target` leads to: its
+    /// directory's, and its name there, `target`'s own (`exact`: it is there
+    /// by that, or isn't there), or one that has to be looked for
+    /// ([`name_there`]).
+    fn entry_key(&self, target: &Path, exact: bool) -> Option<u64> {
+        let name = if exact {
+            target.file_name()?.to_os_string()
+        } else {
+            name_there(target)?
+        };
+        Some(hash_of(&(self.dir_key(target.parent()?), name)))
+    }
+
+    /// A key for the directory `dir`: its inode's, or, while nothing is
+    /// there (`--dry-run`), its name's in the directory above.
+    fn dir_key(&self, dir: &Path) -> u64 {
+        if dir == self.last.0 {
+            return self.last.1;
+        }
+        match Inode::at(dir) {
+            Some(there) if there.is_dir => there.key(),
+            _ if dir == self.dest.0 => self.dest.1,
+            _ => hash_of(&(dir.parent().map(|dir| self.dir_key(dir)), dir.file_name())),
+        }
+    }
+}
+
+/// BackOtter: the name in its directory of what `path` leads to: `path`'s
+/// own, or, in a case-insensitive directory, one that differs in case.
+pub(super) fn name_there(path: &Path) -> Option<OsString> {
+    let fold = |name: &OsString| name.to_string_lossy().to_lowercase();
+    let name = path.file_name()?.to_os_string();
+    let mut other = None;
+    for entry in std::fs::read_dir(walkdir::short_path(path.parent()?)).ok()? {
+        let there = entry.ok()?.file_name();
+        if there == name {
+            return Some(there);
+        }
+        if fold(&there) == fold(&name) {
+            other = Some(there);
+        }
+    }
+    other
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{ffi::OsStr, fs, os::unix::fs::symlink};
+
+    use super::*;
+    use crate::backend::node::{Metadata, NodeType};
+
+    fn node(typ: NodeType, inode: u64) -> Node {
+        let meta = Metadata {
+            inode,
+            ..Metadata::default()
+        };
+        Node::new_node(OsStr::new("name"), typ, meta)
+    }
+
+    /// QA 32: two names were one file at backup only where both have one
+    /// inode number, and it is known, and one version of it only where all
+    /// its figures agree.
+    #[test]
+    fn sources_told_apart() {
+        let source = |inode, seconds: Option<i64>| {
+            let mut node = node(NodeType::File, inode);
+            node.meta.ctime = seconds.map(|s| Timestamp::from_second(s).unwrap());
+            Source::of(&node, &Contents::default(), None)
+        };
+        let first = source(5, Some(9));
+        for (other, was, is_as) in [
+            (source(5, Some(9)), true, true),
+            (source(5, Some(8)), true, false),
+            (source(6, Some(9)), false, false),
+        ] {
+            assert_eq!((other.was(first), other.is_as(first)), (was, is_as));
+        }
+        let (unknown, no_times) = (source(0, Some(9)), source(5, None));
+        assert!(!unknown.was(unknown) && !unknown.is_as(unknown));
+        assert!(no_times.was(no_times) && !no_times.is_as(no_times));
+    }
+
+    /// QA 32: a name whose contents weren't backed up has those that another
+    /// was read with only where both have one birth time, and it is known.
+    #[test]
+    fn contents_of_a_name_not_read() {
+        let node = |birth: Option<i64>| {
+            let mut node = node(NodeType::File, 5);
+            node.meta.links = 2;
+            if let Some(birth) = birth {
+                let birth = Timestamp::from_second(birth).unwrap();
+                let attrs = &mut node.meta.generic_attributes;
+                attrs.set_timestamp(UNIX_BIRTHTIME, birth);
+            }
+            node
+        };
+        for (births, is_one) in [
+            ([Some(1), Some(1)], true),
+            ([Some(1), Some(2)], false),
+            ([Some(1), None], false),
+            ([None, None], false),
+        ] {
+            let [read, mut unread] = births.map(node);
+            let attrs = &mut unread.meta.generic_attributes;
+            attrs.set_u64("illumos.unread_size", 9);
+            let mut contents = Contents::default();
+            contents.add(&unread);
+            contents.add(&read);
+            let is = contents.of(&unread) == contents.of(&read);
+            assert_eq!(is, is_one, "{births:?}");
+        }
+    }
+
+    /// QA 32: an entry is found by its own name, beside one that differs in
+    /// case too, or else by such a one.
+    #[test]
+    fn an_entry_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["log", "LOG", "Data"];
+        for name in names {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        if fs::read_dir(&dir).unwrap().count() < names.len() {
+            return; // log and LOG are one here.
+        }
+        for (name, there) in [
+            ("log", Some("log")),
+            ("LOG", Some("LOG")),
+            ("data", Some("Data")),
+            ("dat", None),
+        ] {
+            let is = name_there(&dir.path().join(name));
+            assert_eq!(is.as_deref(), there.map(OsStr::new), "{name}");
+        }
+    }
+
+    /// QA 32: a name below a directory with two paths in the destination
+    /// (a bind mount, here a symlink above it) was in one place at backup
+    /// only where each such directory above it had one inode number by all
+    /// its paths then, and it is known.
+    #[test]
+    fn directories_that_were_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        fs::create_dir_all(top.join("d/e")).unwrap();
+        for link in ["m", "n"] {
+            symlink(top, top.join(link)).unwrap();
+        }
+        for (inodes, in_d, in_e) in [
+            ([[5, 7], [5, 7], [5, 7]], true, true),
+            ([[5, 7], [5, 8], [5, 7]], true, false),
+            ([[5, 7], [6, 7], [5, 7]], false, false),
+            ([[0, 0], [0, 0], [0, 0]], false, false),
+        ] {
+            let mut places = Places::new(top, true, None);
+            for (path, [d, e]) in ["", "m", "n"].iter().zip(inodes) {
+                for (name, inode) in [("d", d), ("d/e", e)] {
+                    let path = Path::new(path).join(name);
+                    places.dir(&path, &node(NodeType::Dir, inode), &top.join(&path));
+                }
+                if path.is_empty() {
+                    assert!(!places.was_one(&top.join("d/e/f")), "one path");
+                }
+            }
+            for (name, one) in [("d/f", in_d), ("d/e/f", in_e), ("f", false)] {
+                assert_eq!(places.was_one(&top.join(name)), one, "{name} {inodes:?}");
+            }
+        }
+    }
+
+    /// QA 32: a hard-linked file that is there by a name that can't be told
+    /// (the directory can't be read) keeps it: it may be another's.
+    #[test]
+    fn a_name_not_found_is_no_link_to_remove() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (sub, target) = (dir.path().join("d"), dir.path().join("d/f"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(&target, "").unwrap();
+        fs::hard_link(&target, dir.path().join("g")).unwrap();
+        let mut places = Places::new(dir.path(), true, None);
+        let [first, mut second] = [1, 2].map(|inode| node(NodeType::File, inode));
+        second.content = Some(vec![crate::blob::DataId::default()]);
+        let place = places.of(Path::new("g"), &first, &dir.path().join("g"), true, true);
+        assert_eq!(place.there, There::Nobody);
+        places.hold(&dir.path().join("g"), place);
+        for (mode, is_linked) in [(0o700, true), (0o300, false)] {
+            fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
+            if !is_linked && fs::read_dir(&sub).is_ok() {
+                return; // As root.
+            }
+            let place = places.of(Path::new("d/f"), &second, &target, false, true);
+            assert_eq!(matches!(place.there, There::Linked(_)), is_linked);
+            assert_eq!(place.others().is_none(), is_linked);
+        }
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// QA 32: a destination given by a symlink is where that leads to: its
+    /// own names and those in its directories are on one volume, wherever
+    /// the symlink is, and it is the same by another path.
+    #[test]
+    fn destination_behind_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        // Mostly on another file system than the temporary directory.
+        symlink("/dev", &link).unwrap();
+        let places = Places::new(&link, true, None);
+        let there = Inode::at(Path::new("/dev")).unwrap();
+        assert_eq!(places.volumes.of(Path::new("name")), there.volume());
+        let key = |path: &Path| places.entry_key(&path.join("name"), true);
+        assert_eq!(key(&link), key(Path::new("/dev")));
+        assert_ne!(key(&link), key(dir.path()));
+    }
+}

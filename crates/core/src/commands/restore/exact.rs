@@ -26,7 +26,7 @@ use crate::{
             generic_attributes::{UNIX_BIRTHTIME, UNIX_SPARSE},
             modification::{TimeOption, XattrOption},
         },
-        osattrs,
+        osattrs::{self, Inode},
     },
     blob::DataId,
     commands::restore::SnapshotOrigin,
@@ -369,27 +369,14 @@ pub(super) fn same_type(target: &Path, node: &Node) -> bool {
         .is_ok_and(|now| now.node_type == node.node_type)
 }
 
-/// Whether `a` and `b` are the same entry, by device and inode, not
-/// following a symlink (a directory too); `off_unix` where there is no such
-/// thing to compare. For [`same_file()`] and [`same_entry`].
+/// Whether `a` and `b` are the same entry, by what tells an inode from
+/// another ([`Inode::key`]), not following a symlink (a directory too);
+/// `off_unix` where there is no such thing to compare. For [`same_file()`]
+/// and [`same_entry`].
 fn same_inode(a: &Path, b: &Path, off_unix: bool) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        _ = off_unix;
-        // BackOtter: past PATH_MAX, through short paths to them.
-        match (
-            std::fs::symlink_metadata(walkdir::short_path(a)),
-            std::fs::symlink_metadata(walkdir::short_path(b)),
-        ) {
-            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        _ = (a, b);
-        off_unix
+    match (Inode::at(a), Inode::at(b)) {
+        (Some(a), Some(b)) => a.key() == b.key(),
+        _ => cfg!(not(unix)) && off_unix,
     }
 }
 
@@ -397,48 +384,6 @@ fn same_inode(a: &Path, b: &Path, off_unix: bool) -> bool {
 /// file. Never off Unix, where the restore makes no hard link.
 pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     same_inode(a, b, false)
-}
-
-/// [`same_file()`], but not of a bcachefs snapshot's file and its origin's,
-/// two with the same device and inode numbers: once either was written to,
-/// they have another size, mtime or change time.
-pub(super) fn one_file(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // BackOtter: past PATH_MAX, through short paths to them.
-        let now = |path| {
-            let m = std::fs::symlink_metadata(walkdir::short_path(path)).ok()?;
-            let changed = (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-            Some((m.dev(), m.ino(), m.len(), changed))
-        };
-        now(a).is_some_and(|a| now(b) == Some(a))
-    }
-    #[cfg(not(unix))]
-    {
-        same_file(a, b)
-    }
-}
-
-/// Whether the directories `a` and `b`, with the same device and inode
-/// numbers, are one, there under two paths, as a bind mount is. A bcachefs
-/// snapshot's and its origin's are two: a lock (`flock`) on one is none on
-/// the other. Where neither can be locked, they are taken for one.
-pub(super) fn one_dir(a: &Path, b: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        // BackOtter: past PATH_MAX, through short paths to them.
-        let open = |dir| std::fs::File::open(walkdir::short_path(dir));
-        let (Ok(a), Ok(b)) = (open(a), open(b)) else {
-            return true;
-        };
-        a.try_lock().is_err() || b.try_lock().is_err()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        _ = (a, b);
-        true
-    }
 }
 
 /// Whether `a` and `b` are the same entry, a directory too: one entry under
@@ -1229,34 +1174,6 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read(&entry).unwrap(), b"a snapshot entry");
         assert!(temps(dir.path()).iter().all(|n| n == ".bko-exact-bar"));
-    }
-
-    /// QA 32: one file under two names is told from two, and so is one
-    /// directory under two paths, by a lock on it.
-    #[test]
-    #[cfg(unix)]
-    fn one_under_two_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let [file, name, other, link] =
-            ["file", "name", "other", "link"].map(|name| dir.path().join(name));
-        for path in [&file, &other] {
-            std::fs::write(path, "data").unwrap();
-        }
-        std::fs::hard_link(&file, &name).unwrap();
-        std::os::unix::fs::symlink("file", &link).unwrap();
-        assert!(one_file(&file, &name));
-        for path in [&other, &link, &dir.path().join("none")] {
-            assert!(!one_file(&file, path), "{}", path.display());
-        }
-
-        let [one, two] = ["one", "two"].map(|name| dir.path().join(name));
-        for path in [&one, &two] {
-            std::fs::create_dir(path).unwrap();
-        }
-        assert!(one_dir(&one, &two.join("../one")));
-        // Elsewhere, two with the same numbers are always one.
-        assert_eq!(one_dir(&one, &two), cfg!(not(target_os = "linux")));
-        assert!(one_dir(&one, &one.join("none")));
     }
 
     /// A file is never cloned onto itself, or onto another of its names:
