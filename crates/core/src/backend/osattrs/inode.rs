@@ -16,8 +16,14 @@ pub(crate) struct Inode {
     numbers: (u64, u64),
     /// The subvolume it is in, on btrfs and bcachefs where the system says
     /// (Linux 6.10), else 0: the files and directories of a bcachefs
-    /// snapshot have the device and the numbers of its origin's.
+    /// snapshot have the device and the numbers of its origin's. On an
+    /// overlay, that of the layer which has it, if that is on one of them.
     subvolume: u64,
+    /// When it was made, by the clock, where the subvolume is known, else 0:
+    /// on an overlay, a file of a lower layer that was opened for writing
+    /// keeps its number in the upper one's subvolume, which can have a file
+    /// with that number.
+    born: (i64, u32),
     /// How many names it has.
     pub(crate) links: u64,
     /// Whether it is a directory.
@@ -76,10 +82,10 @@ impl Inode {
         Self::from_metadata(&file.metadata().ok()?)
     }
 
-    /// What has the name `path` in its directory, beneath what is mounted
-    /// there: its [`Self::key`].
+    /// The [`Self::entry`] of what has the name `path` in its directory,
+    /// beneath what is mounted there.
     #[cfg(unix)]
-    pub(crate) fn key_beneath(path: &Path) -> Option<u64> {
+    pub(crate) fn entry_beneath(path: &Path) -> Option<(u64, u64, u64)> {
         use std::os::unix::fs::DirEntryExt;
         let dir = path.parent()?;
         let mut entries = std::fs::read_dir(walkdir::short_path(dir)).ok()?;
@@ -87,9 +93,13 @@ impl Inode {
             let entry = entry.ok()?;
             (path.file_name() == Some(&entry.file_name())).then_some(entry)
         })?;
-        let mut inode = Self::behind(dir)?;
-        inode.numbers.1 = entry.ino();
-        Some(inode.key())
+        let (device, subvolume, _) = Self::behind(dir)?.entry();
+        Some((device, subvolume, entry.ino()))
+    }
+
+    /// What a directory on its file system and in its subvolume says of it.
+    pub(crate) const fn entry(&self) -> (u64, u64, u64) {
+        (self.numbers.0, self.subvolume, self.numbers.1)
     }
 
     /// Whether the name that a file is mounted from has gone, or has another
@@ -118,6 +128,7 @@ impl Inode {
             Some(Self {
                 numbers: (m.dev(), m.ino()),
                 subvolume: 0,
+                born: (0, 0),
                 links: m.nlink(),
                 is_dir: m.is_dir(),
                 mounted: false,
@@ -134,7 +145,7 @@ impl Inode {
     /// A hash of what tells it from any other.
     pub(crate) fn key(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        (self.numbers, self.subvolume).hash(&mut hasher);
+        (self.numbers, self.subvolume, self.born).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -144,12 +155,40 @@ impl Inode {
         self.numbers == other.numbers
     }
 
-    /// A hash of where it is: of its file system, subvolume and mount. No
-    /// hard link can be made from one to another.
-    pub(crate) fn volume(&self) -> u64 {
+    /// Its file system, mount and subvolume: what [`Self::volume`] goes by,
+    /// which is the same for the same three.
+    pub(crate) const fn on(&self) -> (u64, u64, u64) {
+        (self.numbers.0, self.mount, self.subvolume)
+    }
+
+    /// A hash of the volume that it is on, a directory at `path`: no hard
+    /// link can be made from one to another. That is sure of two file
+    /// systems, or mounts, and of two subvolumes of a bcachefs, which has one
+    /// device number for all. One of btrfs has its own, and on an overlay,
+    /// where the layers' subvolumes show, links are made throughout.
+    pub(crate) fn volume(&self, path: &Path) -> u64 {
+        let (device, mount, mut subvolume) = self.on();
+        if subvolume != 0 && !on_bcachefs(path) {
+            subvolume = 0;
+        }
         let mut hasher = DefaultHasher::new();
-        (self.numbers.0, self.subvolume, self.mount).hash(&mut hasher);
+        (device, mount, subvolume).hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+/// Whether `path` is on bcachefs.
+fn on_bcachefs(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use super::sparse::{BCACHEFS_SUPER_MAGIC, statfs_type_path};
+        // BackOtter: past PATH_MAX, through a short path to it.
+        statfs_type_path(&walkdir::short_path(path)).is_ok_and(|on| on == BCACHEFS_SUPER_MAGIC)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        _ = path;
+        false
     }
 }
 
@@ -157,7 +196,8 @@ impl Inode {
 /// not every libc we build with has the call.
 #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
 fn statx(dir: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> std::io::Result<Inode> {
-    let wanted = libc::STATX_BASIC_STATS | libc::STATX_SUBVOL | libc::STATX_MNT_ID;
+    let wanted =
+        libc::STATX_BASIC_STATS | libc::STATX_BTIME | libc::STATX_SUBVOL | libc::STATX_MNT_ID;
     let mut buf = std::mem::MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: `path` ends with a NUL, and the kernel fills in no more than
     // the 256 bytes that a `struct statx` always has.
@@ -179,9 +219,13 @@ fn statx(dir: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> std::io
     let device = (u64::from(there.stx_dev_major) << 32) | u64::from(there.stx_dev_minor);
     let said = |what, value| if there.stx_mask & what != 0 { value } else { 0 };
     let mount_root = u64::from(libc::STATX_ATTR_MOUNT_ROOT.unsigned_abs());
+    let subvolume = said(libc::STATX_SUBVOL, there.stx_subvol);
+    let born = there.stx_btime;
+    let born = (subvolume != 0).then_some((born.tv_sec, born.tv_nsec));
     Ok(Inode {
         numbers: (device, there.stx_ino),
-        subvolume: said(libc::STATX_SUBVOL, there.stx_subvol),
+        subvolume,
+        born: born.unwrap_or_default(),
         links: there.stx_nlink.into(),
         is_dir: libc::mode_t::from(there.stx_mode) & libc::S_IFMT == libc::S_IFDIR,
         mounted: there.stx_attributes & mount_root != 0,
@@ -212,7 +256,7 @@ mod tests {
         assert_eq!((at(&file).links, at(&other).links), (2, 1));
         for path in [other.as_path(), &link, dir.path()] {
             assert_ne!(at(&file).key(), at(path).key(), "{}", path.display());
-            assert_eq!(at(&file).volume(), at(path).volume());
+            assert_eq!(at(&file).volume(&file), at(path).volume(path));
         }
         assert_eq!([&file, &link].map(|path| at(path).is_dir), [false; 2]);
         assert_eq!(Inode::behind(&link), Some(at(&file)));
@@ -220,10 +264,19 @@ mod tests {
         assert!(!at(&file).mounted);
         assert_eq!((Inode::at(&none), Inode::behind(&none)), (None, None));
 
+        let mut copied_up = at(&file);
+        copied_up.born.0 += 1;
+        assert_ne!(copied_up.key(), at(&file).key());
+        assert_eq!(copied_up.volume(&file), at(&file).volume(&file));
+
         let mut snapshot = at(&file);
         snapshot.subvolume += 1;
         assert_ne!(snapshot.key(), at(&file).key());
-        assert_ne!(snapshot.volume(), at(&file).volume());
+        #[cfg(target_os = "linux")]
+        assert_ne!(
+            snapshot.volume(&file) == at(&file).volume(&file),
+            on_bcachefs(&file)
+        );
         assert!(snapshot.has_numbers_of(&at(&file)));
         assert!(!snapshot.has_numbers_of(&at(&other)));
     }

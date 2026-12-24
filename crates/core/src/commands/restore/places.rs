@@ -118,28 +118,43 @@ impl Source {
 /// to there, and those that the writer opened.
 pub(super) type Held = BTreeMap<u64, u64>;
 
-/// BackOtter: the paths of the snapshot at which another volume of the
-/// destination ([`Inode::volume`]) begins, with that: the destination's own
-/// ("") and what is mounted in it. A hard-linked file is one on each that it
-/// has names on: no link leads from one to another. None where [`Places`]
+/// BackOtter: the volumes of the destination ([`Inode::volume`]): its own,
+/// and what is mounted in it. A hard-linked file is one on each that it has
+/// names on: no link leads from one to another. None where [`Places`]
 /// doesn't look.
 #[derive(Debug, Default)]
-pub(super) struct Volumes(BTreeMap<PathBuf, u64>);
+pub(super) struct Volumes {
+    /// The paths of the snapshot at which another one begins, with that: the
+    /// destination's own ("") first.
+    begin: BTreeMap<PathBuf, u64>,
+    /// The volume by [`Inode::on`]: what file system it is takes a call.
+    on: BTreeMap<(u64, u64, u64), u64>,
+}
 
 impl Volumes {
     /// The volume that the name `path` of the snapshot is on.
     pub(super) fn of(&self, path: &Path) -> u64 {
-        if self.0.is_empty() {
+        if self.begin.is_empty() {
             return 0;
         }
-        let begins = path.ancestors().find_map(|path| self.0.get(path));
+        let begins = path.ancestors().find_map(|path| self.begin.get(path));
         begins.copied().unwrap_or(0)
     }
 
     /// `path`, and what is below it, is on `volume`.
     fn begin(&mut self, path: &Path, volume: u64) {
-        if self.0.is_empty() || self.of(path) != volume {
-            _ = self.0.insert(path.to_path_buf(), volume);
+        if self.begin.is_empty() || self.of(path) != volume {
+            _ = self.begin.insert(path.to_path_buf(), volume);
+        }
+    }
+
+    /// `path`, and what is below it, is where the directory at `target` is,
+    /// or the one that a symlink there leads to.
+    fn begin_at(&mut self, path: &Path, target: &Path) {
+        if let Some(there) = Inode::behind(target) {
+            let on = self.on.entry(there.on());
+            let volume = *on.or_insert_with(|| there.volume(target));
+            self.begin(path, volume);
         }
     }
 }
@@ -252,8 +267,7 @@ impl Places {
             ..Self::default()
         };
         if places.on {
-            let volume = Inode::behind(dest).map_or(0, |there| there.volume());
-            places.volumes.begin(Path::new(""), volume);
+            places.volumes.begin_at(Path::new(""), dest);
             places.last = (dest.to_path_buf(), places.dir_key(dest));
         }
         places
@@ -266,9 +280,7 @@ impl Places {
         if !self.on {
             return;
         }
-        if let Some(there) = Inode::behind(target) {
-            self.volumes.begin(path, there.volume());
-        }
+        self.volumes.begin_at(path, target);
         let inode = node.meta.inode;
         _ = (self.dirs.entry(self.dir_key(target)))
             .and_modify(|(first, one)| {
@@ -348,7 +360,7 @@ impl Places {
         mounted: &[PathBuf],
         extra: &[(PathBuf, bool)],
     ) -> BTreeSet<u64> {
-        // How many names of each aren't known.
+        // How many names of each aren't known, by its entry.
         let mut left = BTreeMap::new();
         for there in mounted.iter().filter_map(|target| Inode::at(target)) {
             let key = there.key();
@@ -360,7 +372,7 @@ impl Places {
                 None => 0,
             };
             if names > 0 {
-                _ = left.insert(key, names);
+                _ = left.insert(there.entry(), (key, names));
             }
         }
         if left.is_empty() {
@@ -369,25 +381,26 @@ impl Places {
 
         // Of those, the ones that they are mounted on themselves, and what
         // --delete removes.
-        let beneath = (mounted.iter()).filter_map(|at| Some((at.clone(), Inode::key_beneath(at)?)));
+        let beneath = mounted.iter();
+        let beneath = beneath.filter_map(|at| Some((at.clone(), Inode::entry_beneath(at)?)));
         let extra = extra.iter().flat_map(|(path, _)| WalkDir::new(path));
         let extra = extra.filter_map(|entry| {
             let path = entry.ok()?.into_path();
             let there = Inode::at(&path).filter(|there| !there.is_dir && !there.mounted)?;
-            Some((path, there.key()))
+            Some((path, there.entry()))
         });
         let mut seen = BTreeSet::new();
         for (path, file) in beneath.chain(extra) {
             let entry = self.entry_key(&path, true);
-            if let Some(names) = left.get_mut(&file)
+            if let Some((_, names)) = left.get_mut(&file)
                 && let Some(entry) = entry.filter(|entry| !self.entries.contains_key(entry))
                 && seen.insert(entry)
             {
                 *names = names.saturating_sub(1);
             }
         }
-        left.retain(|_, names| *names > 0);
-        left.into_keys().collect()
+        let left = left.into_values().filter(|(_, names)| *names > 0);
+        left.map(|(file, _)| file).collect()
     }
 
     /// Which file of the snapshot is at a place: `there`, if anything is,
@@ -706,7 +719,8 @@ mod tests {
         let mut places = Places::new(&link, true, RestoreOptions::default());
         let there = Inode::at(Path::new("/dev")).unwrap();
         for _ in 0..2 {
-            assert_eq!(places.volumes.of(Path::new("name")), there.volume());
+            let volume = there.volume(Path::new("/dev"));
+            assert_eq!(places.volumes.of(Path::new("name")), volume);
             let key = |path: &Path| places.entry_key(&path.join("name"), true);
             assert_eq!(key(&link), key(Path::new("/dev")));
             assert_ne!(key(&link), key(dir.path()));

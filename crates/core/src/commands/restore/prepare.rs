@@ -1328,6 +1328,12 @@ impl<'a> Prepare<'a> {
             if !fresh && sets {
                 osattrs::clear_restricting_flags(target);
             }
+            // BackOtter: an overlay gives a file with other names in a lower
+            // layer an inode of its own once it is opened for writing, and
+            // they keep the old one: before the plan comes to them.
+            if !fresh && Inode::at(target).is_some_and(|there| there.links > 1) {
+                _ = self.dest.open_for_write(path);
+            }
             if self.cloned(plan, path, node, target, place) {
                 return Ok(());
             }

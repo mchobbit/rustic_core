@@ -906,6 +906,174 @@ fn test_restore_a_link_across_a_mount(set_up_repo: Result<RepoOpen>) -> Result<(
     Ok(())
 }
 
+/// BackOtter (QA 32): where the system refuses a hard link that nothing
+/// said it would (into another directory, here, under Landlock; into one
+/// with another project ID or encryption policy; on a file system without
+/// any), the name has the contents in a file of its own, holes and all, an
+/// error. It was missing. Its other names there are linked to it.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_a_link_refused(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let name = "test_restore_a_link_refused";
+    let landlock = "exec setpriv --nnp --landlock-access fs:make-sock \"$@\"";
+    let Some(dir) = in_a_child(name, |_| Ok(()), landlock)? else {
+        return Ok(());
+    };
+    let source = tempdir()?;
+    let s = source.path();
+    let names = ["d/a", "d/b", "e/c", "e/d", "f/g"];
+    for dir in ["d", "e", "f"] {
+        fs::create_dir(s.join(dir))?;
+    }
+    let mut file = File::create(s.join("d/a"))?;
+    file.write_all(b"contents")?;
+    _ = file.seek(SeekFrom::Start(3 << 20))?;
+    file.write_all(b"and more")?;
+    let data = fs::read(s.join("d/a"))?;
+    let repo = backed_up(set_up_repo?, s)?;
+    let mut nodes = latest_nodes(&repo)?;
+    let first = Path::new("test").join(names[0]);
+    let at = nodes.partition_point(|(path, _)| *path < first);
+    let file = nodes.remove(at).1;
+    assert!(file.is_file());
+    for name in names {
+        let mut node = file.clone();
+        node.name = name[2..].to_string();
+        (node.meta.device_id, node.meta.links) = (1, 5);
+        let at = nodes.partition_point(|(path, _)| *path < Path::new("test").join(name));
+        nodes.insert(at, (Path::new("test").join(name), node));
+    }
+
+    let t = dir.join("test");
+    let opts = RestoreOptions::default();
+    for opts in [opts, opts.delete(true), opts.exact(true)] {
+        for files in [1, 0] {
+            let restored = restore_nodes(&repo, &dir, opts, false, &nodes)?;
+            assert_eq!((restored[0], restored[3]), (files, 2), "{opts:?}");
+            let mut inodes = Vec::new();
+            for name in names {
+                assert!(fs::read(t.join(name))? == data, "{name}: {opts:?}");
+                let m = fs::metadata(t.join(name))?;
+                assert_eq!(m.mtime(), fs::metadata(s.join("d/a"))?.mtime(), "{name}");
+                assert!(m.blocks() * 512 < m.len(), "{name}: {opts:?}");
+                inodes.push(m.ino());
+            }
+            assert_eq!((inodes[0], inodes[2]), (inodes[1], inodes[3]), "{opts:?}");
+            inodes.dedup();
+            assert_eq!(inodes.len(), 3, "{opts:?}");
+        }
+        fs::remove_dir_all(&t)?;
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): on an overlay, a file that is hard-linked in a lower
+/// layer has an inode of its own once it is written to, and its other names
+/// keep the old contents. Two files of the snapshot that are one there, with
+/// the same contents, are both restored. The second was left as it was,
+/// without an error, as if it had got them with the first.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_over_links_in_a_lower_layer(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let name = "test_restore_over_links_in_a_lower_layer";
+    let make = |dir: &Path| -> Result<()> {
+        for dir in ["lower/test", "upper", "work", "mnt"].map(|name| dir.join(name)) {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(dir.join("lower/test/a"), "old")?;
+        Ok(fs::hard_link(
+            dir.join("lower/test/a"),
+            dir.join("lower/test/b"),
+        )?)
+    };
+    let overlay = "cd \"$BKO_CHILD_TEST_DIR\" && mount -t overlay overlay -o \
+        lowerdir=lower,upperdir=upper,workdir=work,userxattr mnt && exec \"$@\"";
+    let Some(dir) = in_a_child(name, make, overlay)? else {
+        return Ok(());
+    };
+    let source = tempdir()?;
+    for name in ["a", "b"] {
+        fs::write(source.path().join(name), "backed up")?;
+    }
+    let repo = backed_up(set_up_repo?, source.path())?;
+    restore_to(&repo, &dir.join("mnt"), RestoreOptions::default())?;
+    for name in ["a", "b"] {
+        let data = fs::read_to_string(dir.join("mnt/test").join(name))?;
+        assert_eq!(data, "backed up", "{name}");
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): on an overlay a file is said to be in the subvolume of
+/// btrfs that its layer has it in, but hard links are made between any two
+/// names, and so stay. Each was lost where a directory is in another layer
+/// than the first name's, an error, and those there broken off. As root.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_links_on_an_overlay_over_btrfs(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let Some(btrfs) = loop_fs("mkfs.btrfs")? else {
+        return Ok(());
+    };
+    let layers = ["lower", "upper", "tmp"].map(|name| btrfs.mnt.join(name));
+    for layer in &layers[..2] {
+        let mut btrfs = std::process::Command::new("btrfs");
+        assert!(ok(btrfs.args(["subvolume", "create"]).arg(layer)));
+    }
+    let work = layers[1].join("work");
+    let upper = layers[1].join("files");
+    let scratch = tempdir()?;
+    let mnt = scratch.path().join("mnt");
+    for dir in [
+        &work,
+        &upper,
+        &mnt,
+        &layers[0].join("test/d"),
+        &upper.join("test/e"),
+    ] {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(layers[0].join("test/d/old"), "old")?;
+    let mut mount = std::process::Command::new("mount");
+    let options = format!(
+        "lowerdir={},upperdir={},workdir={}",
+        layers[0].display(),
+        upper.display(),
+        work.display()
+    );
+    let mount = mount.args(["-t", "overlay", "overlay", "-o", &options]);
+    if !ok(mount.arg(&mnt)) {
+        eprintln!("skipped: no overlay over btrfs");
+        return Ok(());
+    }
+    let overlay = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+
+    let source = tempdir()?;
+    let s = source.path();
+    let names = ["d/a", "d/old", "e/b", "top"];
+    fs::create_dir(s.join("d"))?;
+    fs::create_dir(s.join("e"))?;
+    fs::write(s.join(names[0]), "contents")?;
+    for name in &names[1..] {
+        fs::hard_link(s.join(names[0]), s.join(name))?;
+    }
+    let repo = backed_up(set_up_repo?, s)?;
+    let nodes = latest_nodes(&repo)?;
+    let opts = RestoreOptions::default();
+    for opts in [opts, opts, opts.exact(true)] {
+        let restored = restore_nodes(&repo, &overlay.mnt, opts, false, &nodes)?;
+        assert_eq!(restored[3], 0, "{opts:?}");
+        for name in names {
+            let path = overlay.mnt.join("test").join(name);
+            assert_eq!(fs::read_to_string(&path)?, "contents", "{name}: {opts:?}");
+            assert_eq!(fs::metadata(path)?.nlink(), 4, "{name}: {opts:?}");
+        }
+    }
+    Ok(())
+}
+
 /// BackOtter (QA 32): a destination given as a symlink to a directory on
 /// another mount (or file system, or subvolume) is there for its own names
 /// as for those below it, also where the snapshot has a node for it, at no
@@ -1248,38 +1416,55 @@ fn in_bind_mounts(
     make: impl Fn(&Path) -> Result<()>,
     mounts: &[(&str, &str)],
 ) -> Result<Option<PathBuf>> {
-    use std::fmt::Write as _;
-    const DIR: &str = "BKO_BIND_TEST_DIR";
+    let make = |dir: &Path| {
+        make(dir)?;
+        for (_, to) in mounts {
+            if !dir.join(to).exists() {
+                fs::create_dir(dir.join(to))?;
+            }
+        }
+        Ok(())
+    };
+    let mounts = mounts.iter().map(|(from, to)| {
+        format!("mount --bind \"${CHILD_TEST_DIR}/{from}\" \"${CHILD_TEST_DIR}/{to}\" && ")
+    });
+    let script = mounts.collect::<String>() + "exec \"$@\"";
+    in_a_child(name, make, &script)
+}
 
-    if let Some(dir) = std::env::var_os(DIR) {
+/// BackOtter: the directory of [`in_a_child`]'s child process.
+#[cfg(target_os = "linux")]
+const CHILD_TEST_DIR: &str = "BKO_CHILD_TEST_DIR";
+
+/// BackOtter: as [`in_bind_mounts`], in a child process that the shell
+/// `script` starts (`"$@"`) in a mount namespace of its own.
+#[cfg(target_os = "linux")]
+fn in_a_child(
+    name: &str,
+    make: impl Fn(&Path) -> Result<()>,
+    script: &str,
+) -> Result<Option<PathBuf>> {
+    if let Some(dir) = std::env::var_os(CHILD_TEST_DIR) {
         return Ok(Some(PathBuf::from(dir)));
     }
     let dir = tempdir()?;
     make(dir.path())?;
-    let mut script = String::new();
-    for (from, to) in mounts {
-        if !dir.path().join(to).exists() {
-            fs::create_dir(dir.path().join(to))?;
-        }
-        write!(script, "mount --bind \"${DIR}/{from}\" \"${DIR}/{to}\" && ")?;
-    }
-    script += "exec \"$@\"";
     let root = nix::unistd::geteuid().is_root();
-    let mounted = |program: &std::ffi::OsStr| {
+    let child = |program: &std::ffi::OsStr| {
         let mut cmd = std::process::Command::new("unshare");
         _ = cmd
             .arg(if root { "-m" } else { "-rm" })
-            .args(["sh", "-c", &script, "sh"])
+            .args(["sh", "-c", script, "sh"])
             .arg(program)
-            .env(DIR, dir.path());
+            .env(CHILD_TEST_DIR, dir.path());
         cmd
     };
-    if !ok(&mut mounted("true".as_ref())) {
-        eprintln!("skipped: no bind mount in a mount namespace of its own");
+    if !ok(&mut child("true".as_ref())) {
+        eprintln!("skipped: not in a mount namespace of its own: {script}");
         return Ok(None);
     }
     let child_test = format!("integration::restore::{name}");
-    let out = mounted(std::env::current_exe()?.as_ref())
+    let out = child(std::env::current_exe()?.as_ref())
         .args(["--exact", &child_test, "--nocapture", "--test-threads=1"])
         .output()?;
     let text = format!(
@@ -2253,6 +2438,13 @@ fn mount_loop(img: &Path, mnt: &Path) -> bool {
 /// it can't be had.
 #[cfg(target_os = "linux")]
 fn loop_xfs() -> Result<Option<LoopFs>> {
+    loop_fs("mkfs.xfs")
+}
+
+/// BackOtter: with root, a new loop file system of 320 MiB that `mkfs` (of
+/// XFS or btrfs) makes; None, with why, where it can't be had.
+#[cfg(target_os = "linux")]
+fn loop_fs(mkfs: &str) -> Result<Option<LoopFs>> {
     use std::process::Command;
 
     if !nix::unistd::geteuid().is_root() {
@@ -2263,8 +2455,8 @@ fn loop_xfs() -> Result<Option<LoopFs>> {
     let (img, mnt) = (scratch.path().join("fs.img"), scratch.path().join("mnt"));
     File::create(&img)?.set_len(320 << 20)?;
     fs::create_dir(&mnt)?;
-    if !ok(Command::new("mkfs.xfs").args(["-q", "-f"]).arg(&img)) {
-        eprintln!("skipped: no mkfs.xfs");
+    if !ok(Command::new(mkfs).args(["-q", "-f"]).arg(&img)) {
+        eprintln!("skipped: no {mkfs}");
         return Ok(None);
     }
     if !mount_loop(&img, &mnt) {

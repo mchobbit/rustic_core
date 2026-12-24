@@ -1454,25 +1454,28 @@ that either program restores what the other backed up.
   backup began (`RestoreOptions::for_snapshot`): a log written to between
   the reads by each path. So it is where they were one file of one size and
   time, its blobs cut otherwise for one path: nothing is lost.
-  The plan knows what is where by device and inode, and on bcachefs by
-  subvolume (`restore/places.rs`), and the writer asks again for each file
-  it opens (`FilesWriter::claim`), so also where the names differ by case
-  and nothing was there: then the one whose blob is written first has the
-  place. `--delete` and `--exact` leave what the snapshot has by another
-  path; where that is below a directory that the snapshot hasn't got, this
-  one can't go, an error.
+  The plan knows what is where by device and inode, and where the system
+  says which subvolume a file is in (btrfs, bcachefs, an overlay with a
+  layer on either), by that and its birth time (`osattrs::Inode`,
+  `restore/places.rs`), and the writer asks again for each file it opens
+  (`FilesWriter::claim`), so also where the names differ by case and nothing
+  was there: then the one whose blob is written first has the place.
+  `--delete` and `--exact` leave what the snapshot has by another path;
+  where that is below a directory that the snapshot hasn't got, this one
+  can't go, an error.
 - A hard link that can't be made, as the name is on another file system,
-  subvolume or mount in the destination than the first, leaves the
-  contents there in a file of its own, which the names beside it are linked
-  to, and is an error, where the name was missing before; not so where both
-  have one device and inode number there too (a bcachefs snapshot's file
-  and its origin's, restored in place). Under `--exact` a hard-linked file
-  that is mounted at one of its names keeps its inode, as nothing can take
-  its place there. But where it has a name outside the destination, which
-  nothing may reach, it is left as it is wherever it is mounted, an error
-  each, and its other names get a file of their own. A file that has one
-  name, and is mounted from that (a container's `/etc/hosts`), is written in
-  place.
+  subvolume or mount in the destination than the first, or as the system
+  refuses it (into a directory with another project ID or encryption policy,
+  on FAT), leaves the contents there in a file of its own, which the names
+  beside it are linked to, and is an error, where the name was missing
+  before; not so where both have one device and inode number there too (a
+  bcachefs snapshot's file and its origin's, restored in place). Under
+  `--exact` a hard-linked file that is mounted at one of its names keeps its
+  inode, as nothing can take its place there. But where it has a name
+  outside the destination, which nothing may reach, it is left as it is
+  wherever it is mounted, an error each, and its other names get a file of
+  their own. A file that has one name, and is mounted from that (a
+  container's `/etc/hosts`), is written in place.
 - Limits of both: FreeBSD's nullfs mounts aren't seen (their files have a
   device number of their own), so written to as before, nor, but on Linux,
   that a single file is mounted: under `--exact` its hard links can't be

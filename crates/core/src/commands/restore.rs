@@ -853,12 +853,15 @@ fn restore_metadata(
         dirs,
         late: LatePass::default(),
         tally: RestoreTally::new(),
+        copies: BTreeMap::new(),
     };
     let how = compared(opts);
     let known_bko = opts.origin.known_bko();
     let inode_of = |path: &Path| Inode::at(&dest.path(path).ok()?);
     let finish = |pass: &mut MetadataPass, path: &PathBuf, node: &Node| {
-        let MetadataPass { dirs, late, tally } = pass;
+        let MetadataPass {
+            dirs, late, tally, ..
+        } = pass;
         // BackOtter: a directory whose XFS options came off before its
         // entries went in gets those it had back, last, where its node has
         // none, and wherever nothing else is set on it here. It stays in
@@ -985,8 +988,7 @@ fn restore_metadata(
                 // BackOtter: one that can't be made is an error of its own,
                 // and the restore goes on: the rest gets its metadata, and
                 // the late flags pass puts back what came off (E1).
-                let sets = osattrs::node_sets_flags(&node, known_bko);
-                let linked = link_name(dest, canonical, &path, &node, sets, written, &mut pass);
+                let linked = link_or_copy(dest, opts, canonical, &path, &node, written, &mut pass);
                 if let Err(err) = linked {
                     error!(
                         "restore {}: hard link to {} not made: {err}",
@@ -1025,6 +1027,7 @@ fn restore_metadata(
         mut dirs,
         late,
         mut tally,
+        ..
     } = pass;
     for (path, node_type, late_attrs, xattrs) in late.file_flags {
         // set_metadata made it, so its path is in the destination.
@@ -1103,12 +1106,81 @@ struct LatePass {
 
 /// BackOtter: what the metadata pass keeps as it goes: the existing
 /// directories the restore hasn't changed yet ([`DirChanges`]), what it
-/// leaves for the late flags pass, and the failures it counts.
+/// leaves for the late flags pass, the failures it counts, and the last
+/// names of each hard-linked file that have a file of their own, as no link
+/// could be made ([`link_or_copy`]).
 #[derive(Debug)]
 struct MetadataPass {
     dirs: DirChanges,
     late: LatePass,
     tally: RestoreTally,
+    copies: BTreeMap<HardlinkKey, Vec<PathBuf>>,
+}
+
+/// BackOtter: how many such names of a file another is tried to be linked
+/// to: a few, as a file system without hard links refuses each.
+const COPIES_TRIED: usize = 8;
+
+/// BackOtter: links the name `path` of the hard-linked file `node` to its
+/// first name, `canonical` ([`link_name`]). The system can refuse that, for
+/// all that the plan knew ([`Volumes`]): into a directory with another
+/// project ID or encryption policy, on a file system without hard links, for
+/// one more than it takes. Then the name is linked to one that this did the
+/// same for before (one of the last [`COPIES_TRIED`]), or gets the contents
+/// that `canonical` has in a file of its own: an error, as the link is lost.
+/// What is in the way, where that can't be removed, stays.
+///
+/// # Errors
+///
+/// * If the name got no file.
+fn link_or_copy(
+    dest: &LocalDestination,
+    opts: RestoreOptions,
+    canonical: &Path,
+    path: &Path,
+    node: &Node,
+    written: &Written,
+    pass: &mut MetadataPass,
+) -> std::io::Result<()> {
+    let sets = osattrs::node_sets_flags(node, opts.origin.known_bko());
+    let Err(refused) = link_name(dest, canonical, path, node, sets, written, pass) else {
+        return Ok(());
+    };
+    let (Ok(target), Some(key)) = (dest.path(path), written.hardlink_key(path, node)) else {
+        return Err(refused);
+    };
+    let target = &*walkdir::short_path(&target);
+    if std::fs::symlink_metadata(target).is_ok() || written.failed.contains(canonical) {
+        return Err(refused);
+    }
+    let copies = pass.copies.get(&key).cloned().unwrap_or_default();
+    for copy in copies.iter().rev() {
+        if link_name(dest, copy, path, node, sets, written, pass).is_ok() {
+            return Ok(());
+        }
+    }
+    if let Err(err) = osattrs::prepare_file(target, node) {
+        pass.tally.io(path, &err, NotRoot::Counted);
+    }
+    let sparse = write_sparse(opts.sparse, node, true);
+    if let Err(err) = dest.copy_file(canonical, path, sparse) {
+        _ = std::fs::remove_file(target);
+        return Err(std::io::Error::other(format!(
+            "{refused}; nor copied: {err}"
+        )));
+    }
+    error!(
+        "restore {}: hard link to {} not made, restored as a file of its own: {refused}",
+        path.display(),
+        canonical.display()
+    );
+    pass.tally.always();
+    let copies = pass.copies.entry(key).or_default();
+    if copies.len() == COPIES_TRIED {
+        _ = copies.remove(0);
+    }
+    copies.push(path.to_path_buf());
+    Ok(())
 }
 
 /// BackOtter: links the name `path` of the hard-linked file `node` to its
@@ -1136,7 +1208,9 @@ fn link_name(
     written: &Written,
     pass: &mut MetadataPass,
 ) -> std::io::Result<()> {
-    let MetadataPass { dirs, late, tally } = pass;
+    let MetadataPass {
+        dirs, late, tally, ..
+    } = pass;
     let (Ok(first), Ok(target)) = (dest.path(canonical), dest.path(path)) else {
         return dest
             .hard_link(canonical, path)

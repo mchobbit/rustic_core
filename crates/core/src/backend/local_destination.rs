@@ -26,7 +26,7 @@ use same_file::is_same_file;
 use crate::backend::ignore::mapper::nix_mapper::map_mode_from_go;
 #[cfg(not(windows))]
 use crate::backend::node::NodeType;
-use crate::backend::osattrs;
+use crate::backend::osattrs::{self, Inode};
 use crate::{
     backend::node::{ExtendedAttribute, Metadata, Node},
     error::{ErrorKind, RusticError, RusticResult},
@@ -1142,6 +1142,41 @@ impl LocalDestination {
         })?;
         Ok(())
     }
+
+    /// BackOtter: gives `item`, which isn't there, or is empty (made for the
+    /// flags it takes only then), the contents of `source_item`, both
+    /// relative to the base path: for a hard link that can't be made. Sparse
+    /// or not as [`Self::set_length`].
+    ///
+    /// # Errors
+    ///
+    /// * If the one could not be read, or the other not made or written.
+    pub(crate) fn copy_file(
+        &self,
+        source_item: impl AsRef<Path>,
+        item: impl AsRef<Path>,
+        sparse: bool,
+    ) -> LocalDestinationResult<()> {
+        const PIECE: u64 = 1 << 20;
+        let size = fs::metadata(self.sys_path(&source_item)?)
+            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?
+            .len();
+        let (file, _) = self.open_for_write(item)?;
+        Self::set_length(&file, size, sparse)?;
+        let block = osattrs::hole_block_size(&file);
+        let mut offset = 0;
+        while offset < size {
+            let length = PIECE.min(size - offset);
+            let data = self.read_at(&source_item, offset, length)?;
+            if sparse {
+                Self::write_sparse_at(&file, offset, &data, block)?;
+            } else {
+                Self::write_at(&file, offset, &data)?;
+            }
+            offset += length;
+        }
+        Ok(())
+    }
 }
 
 // BackOtter: the extended attribute sync, the sparse and positioned
@@ -1172,7 +1207,11 @@ fn link_over_existing(source: &Path, filename: &Path) -> std::io::Result<()> {
     match fs::hard_link(source, filename) {
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let is_symlink = fs::symlink_metadata(filename)?.is_symlink();
-            if !is_symlink && is_same_file(source, filename)? {
+            // BackOtter: not by the device and inode numbers alone, which
+            // two files of an overlay can share.
+            let there = Inode::at(source).zip(Inode::at(filename));
+            let is_other = there.is_some_and(|(source, there)| source.key() != there.key());
+            if !is_symlink && !is_other && is_same_file(source, filename)? {
                 return Ok(());
             }
             fs::remove_file(filename)?;
@@ -1197,6 +1236,40 @@ mod tests {
         assert!(dest.hard_link("canonical", "link").is_err());
 
         assert!(temp.path().join("link").is_dir());
+        Ok(())
+    }
+
+    /// BackOtter (QA 32): a copy in the place of a hard link has all the
+    /// contents, of any size, and holes only if it is to be sparse.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn copies_a_file() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempdir()?;
+        let path = |name: &str| temp.path().join(name);
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        let mut data = vec![0; (2 << 20) + 5];
+        data[..8].copy_from_slice(b"contents");
+        data[(2 << 20) - 1..][..6].fill(b'x');
+        for (size, sparse) in [
+            (data.len(), false),
+            (data.len(), true),
+            (8, false),
+            (0, true),
+        ] {
+            fs::write(path("first"), &data[..size])?;
+            dest.copy_file("first", "d/copy", sparse)?;
+            assert!(
+                fs::read(path("d/copy"))? == data[..size],
+                "{size}, {sparse}"
+            );
+            let has_holes = fs::metadata(path("d/copy"))?.blocks() * 512 < size as u64;
+            assert!(!has_holes || sparse, "{size}");
+            fs::remove_file(path("d/copy"))?;
+        }
+        assert!(dest.copy_file("none", "copy", false).is_err());
+        assert!(!path("copy").exists());
         Ok(())
     }
 
