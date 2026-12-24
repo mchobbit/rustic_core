@@ -1890,14 +1890,20 @@ fn test_restore_does_what_the_dry_run_says(set_up_repo: Result<RepoOpen>) -> Res
 /// BackOtter (QA 32): a file whose contents can't be written by one path
 /// (m, mounted read-only since the plan was made) gets no times by the other
 /// either: with its size they would say that it is right, and the next
-/// restore would leave it. It is an error by each path, there or not: the
-/// second said nothing.
+/// restore would leave it. It is an error by each path, there or not, also
+/// where the other had a warning alone (log, written to between the reads),
+/// or has the place of another name's link (linked, whose first names are
+/// restored at c and d): the second said nothing.
 #[rstest]
 #[cfg(target_os = "linux")]
 fn test_restore_failed_contents_by_another_path(set_up_repo: Result<RepoOpen>) -> Result<()> {
     let name = "test_restore_failed_contents_by_another_path";
-    let make = |dir: &Path| Ok(fs::create_dir_all(dir.join("test/n"))?);
-    let Some(dir) = in_bind_mounts(name, make, &[("test/n", "test/m")])? else {
+    let make = |dir: &Path| -> Result<()> {
+        fs::create_dir_all(dir.join("test/n"))?;
+        Ok(fs::create_dir(dir.join("test/d"))?)
+    };
+    let mounts = [("test/d", "test/c"), ("test/n", "test/m")];
+    let Some(dir) = in_bind_mounts(name, make, &mounts)? else {
         return Ok(());
     };
     let t = dir.join("test");
@@ -1907,33 +1913,131 @@ fn test_restore_failed_contents_by_another_path(set_up_repo: Result<RepoOpen>) -
     };
     let source = tempdir()?;
     let s = source.path();
-    for sub in ["m", "n"] {
+    fs::write(s.join("linked"), "right")?;
+    for sub in ["c", "d", "m", "n"] {
         fs::create_dir(s.join(sub))?;
+        fs::hard_link(s.join("linked"), s.join(sub).join("linked"))?;
+    }
+    fs::remove_file(s.join("linked"))?;
+    for sub in ["m", "n"] {
         for name in ["f", "new"] {
             fs::write(s.join(sub).join(name), "right")?;
         }
+        fs::write(s.join(sub).join("log"), sub)?;
     }
     let repo = backed_up(set_up_repo?, s)?;
-    fs::write(t.join("n/f"), "wrong")?;
+    for name in ["f", "linked", "log"] {
+        fs::write(t.join("n").join(name), "wrong")?;
+    }
 
-    let opts = RestoreOptions::default();
-    let nodes = latest_nodes(&repo)?.into_iter().map(Ok);
+    let at = |secs: i64| jiff::Timestamp::from_second(1_700_000_000 + secs).ok();
+    let mut nodes = latest_nodes(&repo)?;
+    for (path, node) in &mut nodes {
+        if ["test/m", "test/n"].contains(&path.to_str().expect("utf-8")) {
+            node.meta.inode = 1;
+        } else if path.ends_with("log") {
+            (node.meta.inode, node.meta.ctime) = (2, at(5));
+        }
+    }
+    let ls = nodes.iter().cloned().map(Ok);
+    let opts = RestoreOptions::default().backup_start(at(0));
     let dest = LocalDestination::new(dir.to_str().expect("utf-8"), true, false)?;
-    let plan = repo.prepare_restore(&opts, nodes.clone(), &dest, false)?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
     assert!(remount("remount,bind,ro"));
     test_log::capture();
-    let err = repo.restore(plan, &opts, nodes, &dest);
+    let err = repo.restore(plan, &opts, ls, &dest);
     let err = err.expect_err("read-only").to_string();
     assert!(err.contains("could not be restored"), "{err}");
-    for name in ["m/f", "m/new", "n/f", "n/new"] {
-        let said = test_log::lines(&format!("restore test/{name}: contents not restored"));
-        assert_eq!(said.len(), 1, "{name}: {said:?}");
+    for name in ["f", "linked", "log", "new"].map(Path::new) {
+        for path in ["test/m", "test/n"].map(|dir| Path::new(dir).join(name)) {
+            let line = format!("restore {}: contents not restored", path.display());
+            let said = test_log::lines(&line);
+            assert_eq!(said.len(), 1, "{}: {said:?}", path.display());
+        }
     }
-    assert_eq!(fs::read_to_string(t.join("n/f"))?, "wrong");
+    for (name, data) in [
+        ("d/linked", "right"),
+        ("n/f", "wrong"),
+        ("n/linked", "wrong"),
+    ] {
+        assert_eq!(fs::read_to_string(t.join(name))?, data, "{name}");
+    }
     assert!(remount("remount,bind,rw"));
-    restore_to(&repo, &dir, RestoreOptions::default())?;
-    for name in ["f", "new"] {
-        assert_eq!(fs::read_to_string(t.join("n").join(name))?, "right");
+    _ = restore_nodes(&repo, &dir, opts, false, &nodes)?;
+    for (name, data) in [
+        ("f", "right"),
+        ("linked", "right"),
+        ("log", "m"),
+        ("new", "right"),
+    ] {
+        assert_eq!(fs::read_to_string(t.join("n").join(name))?, data, "{name}");
+    }
+    Ok(())
+}
+
+/// BackOtter (QA 32): the names of a hard-linked file on a read-only mount
+/// (a, of z) are linked by the other paths to them, or not: a/s/two can't
+/// be, as something else is mounted over z/s, and is an error then. It was
+/// taken for linked to a/one, as it was before z/one was.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_links_seen_on_a_read_only_mount(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let name = "test_restore_links_seen_on_a_read_only_mount";
+    let make = |dir: &Path| -> Result<()> {
+        for name in ["dest/test/a", "dest/test/z/s", "over"] {
+            fs::create_dir_all(dir.join(name))?;
+        }
+        Ok(())
+    };
+    let script = format!(
+        "cd \"${CHILD_TEST_DIR}/dest/test\" && echo old > z/one && ln -f z/one z/s/two &&
+         ln -f z/one z/three && mount --bind z a && mount -o remount,bind,ro a &&
+         mount --bind ../../over z/s && exec \"$@\""
+    );
+    let Some(dir) = in_a_child(name, make, &script)? else {
+        return Ok(());
+    };
+    let source = tempdir()?;
+    let s = source.path();
+    fs::create_dir(s.join("b"))?;
+    fs::create_dir_all(s.join("z/s"))?;
+    fs::write(s.join("b/first"), "backed up")?;
+    for name in ["z/one", "z/s/two", "z/three"] {
+        fs::hard_link(s.join("b/first"), s.join(name))?;
+    }
+    let repo = backed_up(set_up_repo?, s)?;
+    let mut nodes = latest_nodes(&repo)?;
+    let by_z: Vec<_> = (nodes.iter().cloned())
+        .filter_map(|(path, node)| {
+            let path = path.strip_prefix("test/z").ok()?.to_path_buf();
+            Some((Path::new("test/a").join(path), node))
+        })
+        .collect();
+    nodes.extend(by_z);
+    nodes.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let dest = dir.join("dest");
+    let t = dest.join("test");
+    for round in 0..2 {
+        test_log::capture();
+        let restored = restore_nodes(&repo, &dest, RestoreOptions::default(), false, &nodes)?;
+        let said = test_log::lines("hard link not made by another path to it");
+        assert_eq!(said.len(), round + 1, "{said:?}, {restored:?}");
+        assert!(
+            said[round].1.starts_with("restore test/a/s/two: "),
+            "{said:?}"
+        );
+        for (name, data) in [
+            ("a/one", "backed up"),
+            ("a/s/two", "old\n"),
+            ("a/three", "backed up"),
+            ("z/s/two", "backed up"),
+        ] {
+            assert_eq!(fs::read_to_string(t.join(name))?, data, "{name}, {round}");
+        }
+        let inodes = ["a/one", "a/three", "b/first"].map(|name| fs::metadata(t.join(name)));
+        let inodes = inodes.map(|there| there.map(|there| there.ino()).ok());
+        assert_eq!(inodes, [inodes[0]; 3], "{round}");
     }
     Ok(())
 }

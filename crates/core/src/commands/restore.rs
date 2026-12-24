@@ -426,6 +426,8 @@ struct Written {
     /// ([`RestorePlan`]), and those whose place the writer found to be
     /// another file's.
     left_alone: BTreeSet<PathBuf>,
+    /// The plan's ([`RestorePlan`]).
+    as_read: BTreeSet<PathBuf>,
     /// Which contents each inode of the destination has.
     held: Held,
     /// The plan's ([`RestorePlan`]).
@@ -486,6 +488,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         file_infos.restore_size,
     )?;
     written.left_alone.extend(file_infos.left_alone);
+    written.as_read = file_infos.as_read;
     written.left = file_infos.left;
     written.linked_elsewhere = file_infos.linked_elsewhere;
     written.contents = file_infos.contents;
@@ -896,6 +899,13 @@ fn restore_metadata(
                     || held.is_some_and(|held| !written.contents.may_be(*held, node))
             })
     };
+    // BackOtter (QA 32): whether the contents of what is at the name `path`
+    // couldn't be restored by another path, or nothing is there. Windows
+    // doesn't say either.
+    let is_lost = |path: &Path| {
+        let failed = |there: Inode| written.failed_inodes.contains(&there.key());
+        !written.failed.is_empty() && inode_of(path).map_or(cfg!(unix), failed)
+    };
     // BackOtter (QA 32): the later names of hard-linked files that are linked
     // by another path to their place, with the first, and the inodes that are
     // at places where no link could be made.
@@ -959,17 +969,10 @@ fn restore_metadata(
                     .and_then(|key| hardlink_candidates.get(&key))
                     .unwrap_or(path);
                 failed = written.failed.contains(path) || written.failed.contains(first);
-                if !failed
-                    && inode_of(path)
-                        .is_none_or(|there| written.failed_inodes.contains(&there.key()))
-                {
+                if !failed && is_lost(path) {
                     failed = true;
                     if first == path {
-                        error!(
-                            "restore {}: contents not restored by another path to it",
-                            path.display()
-                        );
-                        tally.always();
+                        lost_elsewhere(path, tally);
                     }
                 }
             }
@@ -1014,6 +1017,9 @@ fn restore_metadata(
         // place is another file's, is left exactly as it is, and the
         // snapshot's other names for it aren't linked to it: an error each.
         if written.left_alone.contains(&path) {
+            if written.as_read.contains(&path) && is_lost(&path) {
+                lost_elsewhere(&path, &mut pass.tally);
+            }
             continue;
         }
         // Create hardlink directly, if this is one.
@@ -1031,7 +1037,9 @@ fn restore_metadata(
                 not_linked.extend(inode_of(&path).map(|there| there.key()));
                 continue;
             }
-            if written.linked_elsewhere.contains(&path) {
+            // On a read-only mount only another path can make the link, and
+            // may not have come to either name yet.
+            if written.linked_elsewhere.contains(&path) || written.volumes.is_read_only(&path) {
                 elsewhere.push((path, canonical));
                 continue;
             }
@@ -1146,9 +1154,15 @@ fn restore_metadata(
     // BackOtter (QA 32): a name whose link was left to another path to its
     // place, but not made by that.
     for (path, first) in elsewhere {
-        let first = inode_of(first).map(|first| first.key());
-        let there = inode_of(&path).map(|there| there.key());
-        if there.is_none_or(|there| not_linked.contains(&there) && first != Some(there)) {
+        let [first, there] = [first, &path].map(|path| Some(inode_of(path)?.key()));
+        if there.is_some() && there == first {
+            continue;
+        }
+        if is_lost(&path) {
+            lost_elsewhere(&path, &mut tally);
+        } else if there.is_none_or(|there| not_linked.contains(&there))
+            || written.volumes.is_read_only(&path)
+        {
             error!(
                 "restore {}: hard link not made by another path to it",
                 path.display()
@@ -1175,6 +1189,16 @@ fn restore_metadata(
     }
 
     Ok(tally.errors)
+}
+
+/// BackOtter (QA 32): the name `path` leads to a place whose contents couldn't
+/// be restored by another path to it: an error by this one too.
+fn lost_elsewhere(path: &Path, tally: &mut RestoreTally) {
+    error!(
+        "restore {}: contents not restored by another path to it",
+        path.display()
+    );
+    tally.always();
 }
 
 /// BackOtter: what the metadata pass leaves for the late flags pass: each
@@ -1973,6 +1997,9 @@ pub struct RestorePlan {
     /// broken, or their place is another file's: no contents, no metadata,
     /// and the snapshot's other names for them not linked to them.
     left_alone: BTreeSet<PathBuf>,
+    /// BackOtter: those of them that were read by another path too, and
+    /// changed between the reads: they come as that was read, a warning.
+    as_read: BTreeSet<PathBuf>,
     /// BackOtter: the inodes that such files have
     /// ([`places::Places::left`]): no other name that leads to one gets
     /// anything by it either.

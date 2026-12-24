@@ -668,6 +668,8 @@ pub(super) struct Prepare<'a> {
     /// snapshot: whose hard link couldn't be broken, or whose place is
     /// another file's.
     left_alone: BTreeSet<PathBuf>,
+    /// Those of them that had a warning alone ([`Self::place`]).
+    as_read: BTreeSet<PathBuf>,
     /// The later names of hard-linked files that are linked to the first by
     /// another path to their place.
     linked_elsewhere: BTreeSet<PathBuf>,
@@ -750,6 +752,7 @@ impl<'a> Prepare<'a> {
             dirs,
             replaced: Replaced::default(),
             left_alone: BTreeSet::new(),
+            as_read: BTreeSet::new(),
             linked_elsewhere: BTreeSet::new(),
             places: Places::new(dest_path, filled || dest.clones(), opts, dry_run),
             unread: Some(Vec::new()),
@@ -1082,6 +1085,7 @@ impl<'a> Prepare<'a> {
                 "restore {}: {why}: left as it was read by another path",
                 path.display()
             );
+            _ = self.as_read.insert(path.to_path_buf());
         } else {
             error!(
                 "restore {}: left out: its place is another file's of the snapshot, with other contents",
@@ -1593,6 +1597,7 @@ impl<'a> Prepare<'a> {
     /// errors counted and the files planned.
     pub(super) fn into_plan(mut self, plan: &mut RestorePlan, stats: &mut RestoreStats) {
         plan.left_alone = self.left_alone;
+        plan.as_read = self.as_read;
         plan.linked_elsewhere = self.linked_elsewhere;
         plan.left = std::mem::take(&mut self.places.left);
         plan.left_out = self.left_out;
