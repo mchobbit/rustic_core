@@ -2385,6 +2385,39 @@ fn test_restore_two_names_of_one_entry(set_up_repo: Result<RepoOpen>) -> Result<
     Ok(())
 }
 
+/// BackOtter (QA 32): a file system can take two names for one entry and make
+/// no hard links (FAT): then the first of two names, each a later one of a
+/// file, has the place, with a copy, and the second is an error. That had its
+/// own file's copy in its place, and nothing said that the first was gone.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_two_names_of_one_entry_without_links(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let source = tempdir()?;
+    for (name, other, data) in [("A", "X", "one file"), ("B", "x", "another file")] {
+        fs::write(source.path().join(name), data)?;
+        fs::hard_link(source.path().join(name), source.path().join(other))?;
+    }
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let nodes = latest_nodes(&repo)?;
+    let Some(fat) = loop_fs_of(64, "mkfs.vfat", &[])? else {
+        return Ok(());
+    };
+    for opts in [
+        RestoreOptions::default(),
+        RestoreOptions::default().exact(true),
+    ] {
+        let restored = restore_or_fail(&repo, &fat.mnt, opts, false, &nodes)?;
+        assert_eq!(restored, ([2, 0, 20, 2], 0), "{opts:?}");
+        let t = fat.mnt.join("test");
+        for (name, data) in [("A", "one file"), ("B", "another file"), ("X", "one file")] {
+            assert_eq!(fs::read_to_string(t.join(name))?, data, "{name}: {opts:?}");
+        }
+        assert_eq!(fs::read_dir(&t)?.count(), 3, "{opts:?}");
+        fs::remove_dir_all(t)?;
+    }
+    Ok(())
+}
+
 /// BackOtter (QA 32): what a name leads to is looked at again before it is
 /// written to: another file of the snapshot's by then (here by a hard link
 /// made since the plan) keeps its contents, and the restore fails for the
@@ -3960,6 +3993,12 @@ fn loop_xfs() -> Result<Option<LoopFs>> {
 /// XFS or btrfs) makes; None, with why, where it can't be had.
 #[cfg(target_os = "linux")]
 fn loop_fs(mkfs: &str) -> Result<Option<LoopFs>> {
+    loop_fs_of(320, mkfs, &["-q", "-f"])
+}
+
+/// BackOtter: the same of `mib` MiB, with these arguments of `mkfs`.
+#[cfg(target_os = "linux")]
+fn loop_fs_of(mib: u64, mkfs: &str, args: &[&str]) -> Result<Option<LoopFs>> {
     use std::process::Command;
 
     if !nix::unistd::geteuid().is_root() {
@@ -3968,10 +4007,10 @@ fn loop_fs(mkfs: &str) -> Result<Option<LoopFs>> {
     }
     let scratch = tempdir()?;
     let (img, mnt) = (scratch.path().join("fs.img"), scratch.path().join("mnt"));
-    File::create(&img)?.set_len(320 << 20)?;
+    File::create(&img)?.set_len(mib << 20)?;
     fs::create_dir(&mnt)?;
-    if !ok(Command::new(mkfs).args(["-q", "-f"]).arg(&img)) {
-        eprintln!("skipped: no {mkfs}");
+    if !ok(Command::new(mkfs).args(args).arg(&img)) {
+        eprintln!("skipped: no {mkfs} {args:?}");
         return Ok(None);
     }
     if !mount_loop(&img, &mnt) {
@@ -4752,31 +4791,7 @@ fn test_restore_exact_flags_back_on_other_names(set_up_repo: Result<RepoOpen>) -
 /// (`-O casefold`); None, with why, where it can't be had.
 #[cfg(target_os = "linux")]
 fn loop_ext4_casefold() -> Result<Option<LoopFs>> {
-    use std::process::Command;
-
-    if !nix::unistd::geteuid().is_root() {
-        eprintln!("skipped: needs root, to mount a file system");
-        return Ok(None);
-    }
-    let scratch = tempdir()?;
-    let (img, mnt) = (scratch.path().join("fs.img"), scratch.path().join("mnt"));
-    File::create(&img)?.set_len(64 << 20)?;
-    fs::create_dir(&mnt)?;
-    if !ok(Command::new("mkfs.ext4")
-        .args(["-q", "-F", "-O", "casefold"])
-        .arg(&img))
-    {
-        eprintln!("skipped: no mkfs.ext4 with casefold");
-        return Ok(None);
-    }
-    if !mount_loop(&img, &mnt) {
-        eprintln!("skipped: mount failed");
-        return Ok(None);
-    }
-    Ok(Some(LoopFs {
-        _scratch: scratch,
-        mnt,
-    }))
+    loop_fs_of(64, "mkfs.ext4", &["-q", "-F", "-O", "casefold"])
 }
 
 /// BackOtter: `size` bytes that don't repeat, the same every time.

@@ -1385,6 +1385,8 @@ fn link_or_copy(
         canonical.display()
     );
     pass.tally.always();
+    let there = Inode::at(target).map(|there| written.volumes.file_key(path, &there));
+    pass.made.extend(there.map(|there| (there, key.contents)));
     let copies = pass.copies.entry(key).or_default();
     if copies.len() == COPIES_TRIED {
         _ = copies.remove(0);

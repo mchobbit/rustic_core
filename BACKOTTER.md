@@ -1493,7 +1493,8 @@ that either program restores what the other backed up.
   on FAT), leaves the contents there in a file of its own, which the names
   beside it are linked to, and is an error, where the name was missing
   before; not so where both have one device and inode number there too (a
-  bcachefs snapshot's file and its origin's, restored in place). Under
+  bcachefs snapshot's file and its origin's, restored in place). It keeps
+  its place where another file's name differs by case alone. Under
   `--exact` a hard-linked file that is mounted at one of its names keeps its
   inode, as nothing can take its place there. But where it has a name
   outside the destination, which nothing may reach, it is left as it is
