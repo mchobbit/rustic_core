@@ -2408,7 +2408,8 @@ fn test_restore_over_a_bcachefs_snapshot_and_a_mount(set_up_repo: Result<RepoOpe
 
 /// BackOtter (QA 32): of two names that a case-insensitive directory takes
 /// for one entry, the second isn't cloned over the first (`--clone-from`)
-/// either, without an error, in an empty destination or not. As root, on a
+/// either, without an error, in an empty destination or not: it is left out,
+/// and the restore fails for it, once the first is there. As root, on a
 /// bcachefs, as above.
 #[rstest]
 #[cfg(target_os = "linux")]
@@ -2444,7 +2445,9 @@ fn test_restore_clones_in_a_case_insensitive_bcachefs(set_up_repo: Result<RepoOp
         assert_eq!(plan.stats.errors, 1, "over {there}");
         let cloned = if there == "nothing" { "first".len() } else { 0 };
         assert_eq!(plan.cloned_size, cloned as u64, "over {there}");
-        assert_eq!(repo.restore(plan, &opts, ls, &dest)?.errors, 0);
+        let err = repo.restore(plan, &opts, ls, &dest);
+        let err = err.expect_err("one is left out").to_string();
+        assert!(err.contains("could not be restored"), "over {there}: {err}");
         assert_eq!(fs::read_to_string(dst.join("test/a"))?, "first");
         assert_eq!(fs::read_dir(dst.join("test"))?.count(), 1);
     }
