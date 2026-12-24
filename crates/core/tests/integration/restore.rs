@@ -2547,22 +2547,31 @@ fn test_restore_contents_that_come_with_a_link_not_made(
 /// name couldn't be restored, leaves what is at its place: here another file
 /// of the snapshot's, as if an earlier version had linked them. So does a
 /// name of the file that leads there by another path (`m` is `d`, mounted),
-/// an error too: it set its mode and times on the other file.
+/// an error too: it set its mode and times on the other file. That has the
+/// contents of this one or its own (`old`) until the restore writes to it.
 #[rstest]
+#[case::its_own("its_own", "another file")]
+#[case::this_ones("this_ones", "the same")]
 #[cfg(target_os = "linux")]
-fn test_restore_by_another_path_to_a_link_not_made(set_up_repo: Result<RepoOpen>) -> Result<()> {
+fn test_restore_by_another_path_to_a_link_not_made(
+    set_up_repo: Result<RepoOpen>,
+    #[case] case: &str,
+    #[case] old: &str,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let name = "test_restore_by_another_path_to_a_link_not_made";
+    let nth = if case == "its_own" { 1 } else { 2 };
+    let name = format!("test_restore_by_another_path_to_a_link_not_made::case_{nth}_{case}");
     let make = |dir: &Path| -> Result<()> {
         let t = dir.join("test");
         fs::create_dir_all(t.join("d"))?;
-        fs::write(t.join("a"), "another file")?;
+        fs::write(t.join("a"), old)?;
         fs::hard_link(t.join("a"), t.join("b"))?;
         fs::hard_link(t.join("a"), t.join("d/x"))?;
+        fs::write(t.join("for a"), "another file")?;
         Ok(fs::write(t.join("from"), "the same")?)
     };
-    let Some(dir) = in_bind_mounts(name, make, &[("test/d", "test/m")])? else {
+    let Some(dir) = in_bind_mounts(&name, make, &[("test/d", "test/m")])? else {
         return Ok(());
     };
     let (source, t) = (tempdir()?, dir.join("test"));
@@ -2570,6 +2579,7 @@ fn test_restore_by_another_path_to_a_link_not_made(set_up_repo: Result<RepoOpen>
     for (name, data, mode) in [
         ("a", "another file", 0o600),
         ("b", "the same", 0o666),
+        ("for a", "another file", 0o644),
         ("from", "the same", 0o644),
     ] {
         fs::write(s.join(name), data)?;
@@ -2581,7 +2591,8 @@ fn test_restore_by_another_path_to_a_link_not_made(set_up_repo: Result<RepoOpen>
     }
     let repo = backed_up(set_up_repo?, s)?;
 
-    // b's contents are to come from `from`, which has others by then.
+    // Nothing is read from the repository: b's contents are to come from
+    // `from`, which has others by then.
     let opts = RestoreOptions::default();
     let nodes = latest_nodes(&repo)?;
     let ls = nodes.iter().cloned().map(Ok);
