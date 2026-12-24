@@ -1680,6 +1680,9 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
         " | n>>m | m/f=other#6 n/f n/g | other:m/f,n/f first:n/g | 1, 1 | pdve",
         // A symlink in the snapshot takes no place of a file's either.
         "old:n/f | n>>m | m/f n/f=link#6 | first:m/f,n/f | 2 | pdve",
+        // What a directory replaced in n isn't in its way in m any more, nor
+        // with --dry-run.
+        "old:n/s | n>m | m/s/f n/s/f | first:m/s/f,n/s/f | 0 | pdve",
         // What makes way for a link in n is no file of the snapshot's.
         "old:n/f,n/g | n>z | a/f n/f z/f | first:a/f,n/f,z/f | 0 | pdve",
         // A file mounted at one of its names is one with them. --exact, for
@@ -1863,7 +1866,8 @@ fn test_restore_names_that_share_places(set_up_repo: Result<RepoOpen>) -> Result
             }
             for (_, names) in &there {
                 for name in names {
-                    let is = then.iter().any(|(_, names)| names.contains(name));
+                    let mut left = then.iter().flat_map(|(_, names)| names);
+                    let is = left.any(|left| Path::new(left).starts_with(name));
                     let is = is || !"de".contains(mode);
                     assert_eq!(t.join(name).exists(), is, "{name}: {what}");
                 }

@@ -898,6 +898,11 @@ impl<'a> Prepare<'a> {
         if entry.depth() == 0 {
             return (next_entry(walker), false);
         }
+        // With --dry-run, the restore would have replaced it by another path
+        // by now, with the snapshot's directory there.
+        if node.is_dir() && !self.places.is_left(entry.path()) {
+            return (next_entry(walker), true);
+        }
         let is_dir = entry.file_type().is_dir();
         let removed = self.remove_in_the_way(entry.path(), is_dir, sets);
         if removed && self.dry_run {
