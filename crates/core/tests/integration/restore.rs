@@ -2249,6 +2249,7 @@ fn test_restore_unread_file_at_another_files_place(set_up_repo: Result<RepoOpen>
     for (name, data, mode) in [
         ("unread-a", "another file", 0o600),
         ("unread-b", "the same", 0o755),
+        ("unread-w", "another file", 0o644),
         ("unread-x", "the same", 0o644),
     ] {
         fs::write(s.join(name), data)?;
@@ -2259,9 +2260,11 @@ fn test_restore_unread_file_at_another_files_place(set_up_repo: Result<RepoOpen>
     let target = tempdir()?;
     let t = target.path().join("test");
     fs::create_dir(&t)?;
+    fs::write(t.join("unread-w"), "another file")?;
     fs::write(t.join("unread-x"), "the same")?;
 
-    // b's contents are to come from x, which has others by then.
+    // b's contents are to come from x, which has others by then; a's from w:
+    // were they read from the pack, b's might be with them, if they lie next.
     let opts = RestoreOptions::default();
     let nodes = latest_nodes(&repo)?;
     let ls = nodes.iter().cloned().map(Ok);
