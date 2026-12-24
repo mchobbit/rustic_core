@@ -1836,7 +1836,9 @@ that either program restores what the other backed up.
   and only then says that the server has no room, or the user no quota, for
   it. The drop of a `File` ignores that, so such a file came out in its
   full size, all zeros, with the snapshot's times and exit 0, and the next
-  restore took it for restored. Nothing is synced (`fsync`) for it.
+  restore took it for restored. Nothing is synced (`fsync`) for it. The
+  copy that a name gets whose hard link is refused is closed so too, and
+  removed if that fails (`LocalDestination::copy_file`).
 - `restore --exact` (`RestoreOptions::exact`) and rustic's `--clone-from`
   (its BACKOTTER.md; `Repository::clone_sources` and
   `commands/restore/exact.rs` here), for bko-holt load's shared btrfs

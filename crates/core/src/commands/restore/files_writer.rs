@@ -41,7 +41,7 @@ use log::{debug, error};
 
 use super::places::Held;
 use crate::backend::{
-    local_destination::{LocalDestination, LocalDestinationResult},
+    local_destination::{LocalDestination, LocalDestinationResult, close_file},
     osattrs::{self, Inode},
 };
 
@@ -126,15 +126,6 @@ struct Bucket {
 /// as they are, and the restore's scope passes the panic on.
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Closes `file`, and gives the error of that (on Windows, none).
-fn close_file(file: File) -> io::Result<()> {
-    #[cfg(windows)]
-    drop(file);
-    #[cfg(not(windows))]
-    nix::unistd::close(file)?;
-    Ok(())
 }
 
 /// What `mutex` holds, poisoned or not ([`lock`]).

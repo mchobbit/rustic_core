@@ -122,6 +122,8 @@ pub enum LocalDestinationErrorKind {
     CouldNotSeekToPositionInFile(std::io::Error),
     /// couldn't write to buffer: `{0:?}`
     CouldNotWriteToBuffer(std::io::Error),
+    /// closing file failed: `{0:?}`
+    ClosingFileFailed(std::io::Error),
     /// reading exact length of file contents failed: `{0:?}`
     ReadingExactLengthOfFileFailed(std::io::Error),
     /// setting file permissions failed: `{0:?}`
@@ -1150,12 +1152,25 @@ impl LocalDestination {
     ///
     /// # Errors
     ///
-    /// * If the one could not be read, or the other not made or written.
+    /// * If the one could not be read, or the other not made, written or
+    ///   closed.
     pub(crate) fn copy_file(
         &self,
         source_item: impl AsRef<Path>,
         item: impl AsRef<Path>,
         sparse: bool,
+    ) -> LocalDestinationResult<()> {
+        self.copy_file_with(source_item, item, sparse, close_file)
+    }
+
+    /// BackOtter: [`Self::copy_file`], closing the copy with `close` (for
+    /// tests).
+    fn copy_file_with(
+        &self,
+        source_item: impl AsRef<Path>,
+        item: impl AsRef<Path>,
+        sparse: bool,
+        close: impl FnOnce(File) -> std::io::Result<()>,
     ) -> LocalDestinationResult<()> {
         const PIECE: u64 = 1 << 20;
         let size = fs::metadata(self.sys_path(&source_item)?)
@@ -1175,7 +1190,14 @@ impl LocalDestination {
             }
             offset += length;
         }
-        Ok(())
+        // What was written may fail only now, as in the restore's writer
+        // (`FilesWriter::close`), and a signal is no failure here either.
+        match close(file) {
+            Err(err) if err.kind() != std::io::ErrorKind::Interrupted => {
+                Err(LocalDestinationErrorKind::ClosingFileFailed(err))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1192,6 +1214,16 @@ pub(crate) use bko::is_zero;
 )))]
 use bko::{SystemXattrs, set_xattrs_all};
 use bko::{open_reading, open_to_verify, sparse_writes, write_all_at};
+
+/// BackOtter: closes `file`, and gives the error of that (on Windows, none):
+/// what was written to it may still fail then (`files_writer`).
+pub(crate) fn close_file(file: File) -> std::io::Result<()> {
+    #[cfg(windows)]
+    drop(file);
+    #[cfg(not(windows))]
+    nix::unistd::close(file)?;
+    Ok(())
+}
 
 /// Hardlink `filename` to `source`, replacing a different entry that sits at `filename`.
 ///
@@ -1270,6 +1302,27 @@ mod tests {
         }
         assert!(dest.copy_file("none", "copy", false).is_err());
         assert!(!path("copy").exists());
+        Ok(())
+    }
+
+    /// BackOtter (QA 32+63): a copy in the place of a hard link is an error
+    /// if it fails when it is closed: a full NFS server says only then that
+    /// it had no room for it. It came out in its full size, all zeros, as if
+    /// restored. A signal is none.
+    #[test]
+    fn a_copy_that_fails_when_closed_is_an_error() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::ErrorKind::{Interrupted, StorageFull};
+
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        fs::write(temp.path().join("first"), b"contents")?;
+        for (fails, is_err) in [(StorageFull, true), (Interrupted, false)] {
+            let copied = dest.copy_file_with("first", "copy", false, |file| {
+                close_file(file)?;
+                Err(fails.into())
+            });
+            assert_eq!(copied.is_err(), is_err, "{fails}");
+        }
         Ok(())
     }
 
