@@ -2204,6 +2204,18 @@ restore output and every check without the option are as in .8.
 the index or the backend lacks an error. Nothing else changes: the
 repository format, the nodes, the restore output and every check without
 it are as in .9.
+0.14.0+backotter.11 is .10 with the fixes of the QA round of 2026-12-23,
+each above where it is about. A backup on illumos keeps every ACL but the
+one the mode gives, and warns once of system attributes that UFS can't
+hold; on Linux it waits for a lease on a file, and says when it saves one
+without its flags, project ID and holes. A restore makes different files
+of a snapshot that have the same device and inode numbers files of their
+own; of a pack that is damaged or cut short it leaves out only what can't
+be read, and leaves the other names of such a file as they are; it
+reports a file that fails when it is closed; and on illumos it takes off
+an ACL that the source hadn't, by the version that made the snapshot. The
+repository format is unchanged; an illumos node can have an `illumos.acl`
+where .10 left it out.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
