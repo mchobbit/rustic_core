@@ -1298,7 +1298,9 @@ fn test_restore_not_root_leaves_anothers_file(set_up_repo: Result<RepoOpen>) -> 
     let key = dst.join("test/shared/key");
     fs::create_dir_all(key.parent().unwrap())?;
     fs::create_dir(&tmp)?;
-    fs::write(&key, "anyone's")?;
+    // Not as long as the snapshot's: with its size and time (to the clock's
+    // tick), it would count as unchanged.
+    fs::write(&key, "anyone's own")?;
     chown(&key, Some(4321), Some(4321))?;
     mode(&key, 0o666)?;
     for path in [
@@ -1321,7 +1323,7 @@ fn test_restore_not_root_leaves_anothers_file(set_up_repo: Result<RepoOpen>) -> 
     let said = String::from_utf8_lossy(&child.stdout);
     assert!(child.status.success(), "{said}");
     assert!(said.contains("1 passed"), "{said}");
-    assert_eq!(fs::read(&key)?, b"anyone's");
+    assert_eq!(fs::read(&key)?, b"anyone's own");
     Ok(())
 }
 
@@ -1353,7 +1355,9 @@ fn test_restore_replaces_anothers_file_by_its_bare_name(
     }
     let dir = tempdir()?;
     let key = dir.path().join("key");
-    fs::write(&key, "anyone's")?;
+    // Not as long as the snapshot's: with its size and time (to the clock's
+    // tick), it would count as unchanged.
+    fs::write(&key, "anyone's own")?;
     chown(&key, Some(4321), Some(4321))?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1777))?;
     let child = std::process::Command::new("/proc/self/exe")
@@ -1404,7 +1408,9 @@ fn test_restore_doesnt_make_a_replaced_file_later(set_up_repo: Result<RepoOpen>)
     let key = small.mnt.join("test/key");
     fs::create_dir(small.mnt.join("test"))?;
     fs::set_permissions(small.mnt.join("test"), fs::Permissions::from_mode(0o1777))?;
-    fs::write(&key, "anyone's")?;
+    // Not as long as the snapshot's: with its size and time (to the clock's
+    // tick), it would count as unchanged.
+    fs::write(&key, "anyone's own")?;
     chown(&key, Some(4321), Some(4321))?;
     let held = File::open(&key)?;
     let filled = (0..40).any(|n| File::create(small.mnt.join(n.to_string())).is_err());
