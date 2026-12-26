@@ -2262,6 +2262,9 @@ with the file's blobs before it takes the file's place (above, where
 instead. Up to .11 a file came out with another one's contents if the
 directory cloned from had such a file at its path, of its size. The
 repository format is unchanged.
+0.14.0+backotter.13 is .12 with one fix: a restore as root gets past
+another user's file in a sticky directory that others may write in (above).
+The repository format, the nodes and every other restore are as in .12.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
