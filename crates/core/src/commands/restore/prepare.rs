@@ -8,15 +8,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError, RwLock, RwLockReadGuard},
+    sync::{
+        Mutex, PoisonError, RwLock, RwLockReadGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use log::{debug, error, info, trace, warn};
+use rayon::prelude::*;
 use walkdir::{DirEntry, WalkDir};
 
 use super::{
-    AddFileResult, FileDirStats, FileMatch, HardlinkKey, RestoreOptions, RestorePlan, RestoreStats,
-    exact,
+    AddFileResult, FileDirStats, FileMatch, HardlinkKey, MatchedFile, RestoreOptions, RestorePlan,
+    RestoreStats, exact,
 };
 use crate::{
     backend::{
@@ -517,6 +521,16 @@ fn remove_tree(dir: &Path, replaced: &Replaced) -> std::io::Result<()> {
 /// XFS changes on no file with data).
 static MAKING_ENTRIES: RwLock<()> = RwLock::new(());
 
+/// BackOtter: whether [`put_back_xfs_options`] waits for the entries being
+/// made: a clone still being compared with its file's blobs, which can take
+/// minutes, is given up then.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// BackOtter: whether [`put_back_xfs_options`] was called.
+pub(super) fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
 /// BackOtter: for a restore about to make an entry in the destination, or
 /// write to one: it waits for the exit once [`put_back_xfs_options`] ran.
 pub(crate) fn making_entries() -> RwLockReadGuard<'static, ()> {
@@ -541,6 +555,7 @@ pub fn put_back_xfs_options() {
     {
         return;
     }
+    INTERRUPTED.store(true, Ordering::Relaxed);
     std::mem::forget(
         MAKING_ENTRIES
             .write()
@@ -630,6 +645,25 @@ pub(super) struct Prepare<'a> {
     /// Under `--delete`, the later names of hard-linked files in the way of
     /// the link the metadata pass makes, with other names themselves.
     in_the_way: Vec<(PathBuf, HardlinkKey)>,
+    /// Under `--clone-from`, the files to clone ([`Self::clone_files`]).
+    to_clone: Vec<ToClone>,
+}
+
+/// BackOtter: how many files [`Prepare::to_clone`] holds, with their blobs,
+/// before they are cloned.
+const CLONE_BATCH: usize = 10_000;
+
+/// BackOtter: a file the restore clones from one restored elsewhere, `src`
+/// (`--clone-from`), or else writes.
+#[derive(Debug)]
+struct ToClone {
+    src: PathBuf,
+    target: PathBuf,
+    size: u64,
+    /// Its blobs, as matched against what is there.
+    matched: MatchedFile,
+    /// Whether it is written sparse.
+    sparse: bool,
 }
 
 impl<'a> Prepare<'a> {
@@ -669,6 +703,7 @@ impl<'a> Prepare<'a> {
             groups: Vec::new(),
             group_of: BTreeMap::new(),
             in_the_way: Vec::new(),
+            to_clone: Vec::new(),
         }
     }
 
@@ -1069,7 +1104,7 @@ impl<'a> Prepare<'a> {
     /// Plans the contents of the file `node` at `target`, which was there
     /// (`exists`) or not: what is there, of its size, is matched blob by
     /// blob, and what differs is written, or cloned whole from a file
-    /// restored elsewhere (`--clone-from`). A file there loses the
+    /// restored elsewhere ([`Self::clone_files`]). A file there loses the
     /// restricting flags that would refuse its being rewritten (immutable,
     /// append-only), where its node says what they are, only as the restore
     /// changes it: before it is written, cloned over, or its holes filled;
@@ -1153,7 +1188,23 @@ impl<'a> Prepare<'a> {
             if !fresh && sets {
                 osattrs::clear_restricting_flags(target);
             }
-            if self.cloned(plan, path, node, target, exists) {
+            if let Some(src) = self.clone_source(node) {
+                self.dirs.change_parent(target);
+                if exists {
+                    self.files.modify += 1;
+                } else {
+                    self.files.restore += 1;
+                }
+                self.to_clone.push(ToClone {
+                    src,
+                    target: target.to_path_buf(),
+                    size: node.meta.size,
+                    matched,
+                    sparse,
+                });
+                if self.to_clone.len() >= CLONE_BATCH {
+                    self.clone_files(plan)?;
+                }
                 return Ok(());
             }
         }
@@ -1190,54 +1241,58 @@ impl<'a> Prepare<'a> {
         Ok(())
     }
 
-    /// Under `--exact`, a file restored elsewhere with the same contents
-    /// (`--clone-from`) is cloned, not written; a clone that fails leaves
-    /// the file as it was, for the restore to write only what differs.
-    /// Whether the file `node` at `target` was cloned, and so counted (to
-    /// modify if it was there, `exists`, else to restore).
-    fn cloned(
-        &mut self,
-        plan: &mut RestorePlan,
-        path: &Path,
-        node: &Node,
-        target: &Path,
-        exists: bool,
-    ) -> bool {
-        let clone = (self.opts.exact && exact::clone_ok(node))
-            .then(|| {
-                node.content
-                    .as_deref()
-                    .and_then(|c| self.dest.clone_source(c))
-            })
-            .flatten();
-        let Some(src) = clone else {
-            return false;
-        };
-        self.dirs.change_parent(target);
-        match exact::clone_file(&src, target, node.meta.size) {
-            Ok(()) => {
-                plan.cloned_size += node.meta.size;
-                if exists {
-                    self.files.modify += 1;
-                } else {
-                    self.files.restore += 1;
-                }
-                debug!("cloned: {}", path.display());
-                true
-            }
-            Err(err @ exact::CloneFailed::TempLeft { .. }) => {
-                warn!(
-                    "restore {}: not cloned from {}: {err}",
-                    path.display(),
-                    src.display()
-                );
-                false
-            }
-            Err(err) => {
-                debug!("not cloned from {}: {err}", src.display());
-                false
-            }
+    /// Under `--exact`, a file restored elsewhere with the contents of the
+    /// file `node` (`--clone-from`), if they may come from a clone.
+    fn clone_source(&self, node: &Node) -> Option<PathBuf> {
+        let content = node.content.as_deref()?;
+        (self.opts.exact && exact::clone_ok(node))
+            .then(|| self.dest.clone_source(content))
+            .flatten()
+    }
+
+    /// Clones the files to clone, in the restore's threads, as each clone is
+    /// read and compared with its file's blobs: once there are
+    /// [`CLONE_BATCH`], and the rest once the walk is done. By then a file's
+    /// directory is there, and nothing but its clone changes the file until
+    /// `--delete` and the metadata pass. A clone that fails leaves
+    /// the file as it was, for the restore to write only what differs; one
+    /// that had other contents is in [`RestorePlan::not_cloned`]. Nothing
+    /// goes on a file before its data here ([`exact::clone_ok`]).
+    ///
+    /// # Errors
+    ///
+    /// * If the threads could not be made.
+    fn clone_files(&mut self, plan: &mut RestorePlan) -> RusticResult<()> {
+        let files = std::mem::take(&mut self.to_clone);
+        if files.is_empty() {
+            return Ok(());
         }
+        let clone = |file: &ToClone| {
+            let blobs: Vec<_> = (file.matched.blobs.iter())
+                .map(|(_, _, id, _, length, _)| (*id, *length))
+                .collect();
+            exact::clone_file(&file.src, &file.target, file.size, &blobs)
+        };
+        let cloned: Vec<_> =
+            super::restore_threads()?.install(|| files.par_iter().map(clone).collect());
+        for (file, cloned) in files.into_iter().zip(cloned) {
+            let (path, src) = (file.matched.name.display(), file.src.display());
+            let Err(err) = cloned else {
+                plan.cloned_size += file.size;
+                debug!("cloned: {path}");
+                continue;
+            };
+            if matches!(err, exact::CloneFailed::TempLeft { .. }) {
+                warn!("restore {path}: not cloned from {src}: {err}");
+            } else {
+                debug!("{path} not cloned from {src}: {err}");
+            }
+            if err.other_contents() {
+                plan.not_cloned.push(file.matched.name.clone());
+            }
+            _ = plan.push_file(file.matched, file.sparse);
+        }
+        Ok(())
     }
 
     /// What waits until the walk has seen every name, in this order.
@@ -1245,7 +1300,7 @@ impl<'a> Prepare<'a> {
     /// Under `--exact`, each hard-linked file whose names in the
     /// destination, all seen now, are exactly the snapshot's keeps its
     /// inode; any other gets a name of its own, to be linked to in the
-    /// metadata pass.
+    /// metadata pass. Then the files still to clone are (`--clone-from`).
     ///
     /// What the metadata pass links over that has other names is noted now,
     /// so that `--delete` knows them ([`Replaced`]). It goes only with the
@@ -1263,6 +1318,7 @@ impl<'a> Prepare<'a> {
     /// # Errors
     ///
     /// * If a file could not be matched against what is there.
+    /// * If the threads to clone files in could not be made.
     pub(super) fn finish<S: IndexedFull>(
         &mut self,
         plan: &mut RestorePlan,
@@ -1280,6 +1336,7 @@ impl<'a> Prepare<'a> {
             }
             self.plan_file(plan, repo, &group.path, &group.node, &group.target, true)?;
         }
+        self.clone_files(plan)?;
 
         for (target, key) in std::mem::take(&mut self.in_the_way) {
             let Some(canonical) = plan.hardlink_candidates.get(&key) else {
@@ -1382,6 +1439,10 @@ mod tests {
         put_back_xfs_options();
         // A second call (none should come) returns.
         put_back_xfs_options();
+        // A clone being compared is given up.
+        let empty = std::fs::File::create_new(dir.path().join("empty")).unwrap();
+        let blob = (crate::crypto::hasher::hash(b"").into(), 0);
+        assert!(!exact::holds(&empty, &[blob]));
         let (tx, rx) = std::sync::mpsc::channel();
         let tx2 = tx.clone();
         _ = std::thread::spawn(move || {

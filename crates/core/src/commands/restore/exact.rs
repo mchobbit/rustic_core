@@ -6,7 +6,8 @@
 //! no write reaches an entry that already matches, and none reaches the
 //! other names of a hard-linked file.  `--clone-from` gives it files whose
 //! contents were restored elsewhere on the same file system, cloned whole
-//! instead of written.
+//! instead of written; each clone is compared with the file's blobs before
+//! it takes the file's place.
 
 use std::{
     borrow::Cow,
@@ -30,7 +31,7 @@ use crate::{
         osattrs,
     },
     blob::DataId,
-    commands::restore::SnapshotOrigin,
+    commands::restore::{SnapshotOrigin, prepare::interrupted},
 };
 
 /// Files already restored, by their contents (the blobs a snapshot lists
@@ -105,6 +106,13 @@ pub(super) enum CloneFailed {
 }
 
 impl CloneFailed {
+    /// Whether the clone was made, but hadn't the file's contents
+    /// ([`holds`]).
+    pub(super) fn other_contents(&self) -> bool {
+        let (Self::Failed(err) | Self::TempLeft { err, .. }) = self;
+        err.kind() == io::ErrorKind::InvalidData
+    }
+
     /// BackOtter: this, with a temporary file left in `dst`'s directory
     /// named through `dst`: by the long path, past `PATH_MAX`, of a file
     /// cloned onto through a short path to it (`walkdir::short_path`).
@@ -189,7 +197,7 @@ fn create_temp(dir: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     loop {
         let tmp = dir.join(format!("{CLONE_TEMP_PREFIX}{}", rng().random::<u32>()));
         let mut how = std::fs::OpenOptions::new();
-        _ = how.write(true).create_new(true);
+        _ = how.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -246,6 +254,17 @@ fn clone_over_with(
     }
 }
 
+/// Whether `clone` holds the blobs `blobs`, given by their ids and lengths,
+/// and nothing more: it is read and hashed. Not if it can't be read, nor
+/// once an interrupt waits for it ([`interrupted`]).
+pub(super) fn holds(mut clone: &std::fs::File, blobs: &[(DataId, u64)]) -> bool {
+    let size: u64 = blobs.iter().map(|(_, length)| length).sum();
+    clone.metadata().is_ok_and(|m| m.len() == size)
+        && blobs
+            .iter()
+            .all(|(id, length)| !interrupted() && id.blob_matches_reader(*length, &mut clone))
+}
+
 /// The file `dst` (a regular file, or none) gets the whole contents of
 /// `src`, sharing its extents, if the file system can: the clone is made
 /// in a new temporary file renamed over `dst` ([`clone_over`]), so that a
@@ -253,8 +272,16 @@ fn clone_over_with(
 /// what differs; where the system can't clone at all, nothing is touched.
 /// `size` is what `src`, a regular file opened without following a
 /// symlink or waiting on a FIFO ([`open_regular`]), must hold; and it
-/// mustn't be `dst` itself (by another name too).
-pub(super) fn clone_file(src: &Path, dst: &Path, size: u64) -> Result<(), CloneFailed> {
+/// mustn't be `dst` itself (by another name too). What `src` holds may be
+/// another file's, or change at any time: the clone, which nothing else
+/// writes to, must hold the file's `blobs` ([`holds`]) to be renamed. `src`
+/// itself isn't read, which would move its atime.
+pub(super) fn clone_file(
+    src: &Path,
+    dst: &Path,
+    size: u64,
+    blobs: &[(DataId, u64)],
+) -> Result<(), CloneFailed> {
     // BackOtter: past PATH_MAX, through short paths to them; the errors
     // name `src` and `dst`.
     let (src_sys, dst_sys) = (&*walkdir::short_path(src), &*walkdir::short_path(dst));
@@ -286,7 +313,18 @@ pub(super) fn clone_file(src: &Path, dst: &Path, size: u64) -> Result<(), CloneF
             ))));
         }
     }
-    clone_over(&s, dst_sys).map_err(|failed| failed.beside(dst))
+    let clone = |src: &_, tmp: &_| {
+        osattrs::clone_contents(src, tmp)?;
+        if holds(tmp, blobs) {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "other contents than the snapshot's",
+        ))
+    };
+    clone_over_with(&s, dst_sys, clone, |tmp| std::fs::remove_file(tmp))
+        .map_err(|failed| failed.beside(dst))
 }
 
 /// The existing regular file `path`, which has other names, gets a file of
@@ -1105,9 +1143,17 @@ mod tests {
         let err = open_regular(dir.path(), Path::new("long/x")).unwrap_err();
         assert_eq!(err.to_string(), "long/x isn't a regular file");
         for src in [&l, &p] {
-            assert!(clone_file(src, &dir.path().join("dst"), 1).is_err());
+            assert!(clone_file(src, &dir.path().join("dst"), 1, &blobs(&[b"x"])).is_err());
         }
         assert!(!dir.path().join("dst").exists());
+    }
+
+    /// The ids and lengths of `blobs`.
+    #[cfg(unix)]
+    fn blobs(blobs: &[&[u8]]) -> Vec<(DataId, u64)> {
+        (blobs.iter())
+            .map(|b| (crate::crypto::hasher::hash(b).into(), b.len() as u64))
+            .collect()
     }
 
     /// The temporary files a clone is made in, left in `dir`.
@@ -1185,12 +1231,39 @@ mod tests {
         // The system's own clone: one that fails (no reflinks here) leaves
         // the file as it was.
         std::fs::write(&foo, b"old contents").unwrap();
-        match clone_file(&src, &foo, 12) {
+        match clone_file(&src, &foo, 12, &blobs(&[b"new contents"])) {
             Ok(()) => assert_eq!(std::fs::read(&foo).unwrap(), b"new contents"),
             Err(_) => assert_eq!(std::fs::read(&foo).unwrap(), b"old contents"),
         }
         assert_eq!(std::fs::read(&victim).unwrap(), b"outside");
         assert_eq!(temps(dir.path()), Vec::<String>::new());
+    }
+
+    /// A clone must hold the file's blobs, all of them and nothing after
+    /// them: not another file's contents of that size, nor what the source
+    /// became as it was cloned, longer or shorter.
+    #[test]
+    #[cfg(unix)]
+    fn clone_holds_the_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let want = blobs(&[b"first blob", b"second"]);
+        for (contents, right) in [
+            (&b"first blobsecond"[..], true),
+            (b"First blobsecond", false),
+            (b"first blobseconD", false),
+            (b"first blobsecond, longer", false),
+            (b"first blob", false),
+            (b"", false),
+        ] {
+            let (tmp, t) = create_temp(dir.path()).unwrap();
+            std::fs::write(&tmp, contents).unwrap();
+            assert_eq!(holds(&t, &want), right, "{contents:?}");
+        }
+        // One that can't be read (not opened for it).
+        let unread = dir.path().join("unread");
+        let f = std::fs::File::create(&unread).unwrap();
+        std::fs::write(&unread, b"x").unwrap();
+        assert!(!holds(&f, &blobs(&[b"x"])));
     }
 
     /// D1, E2: breaking a hard link never touches an entry named
@@ -1290,7 +1363,10 @@ mod tests {
         std::fs::hard_link(&f, &g).unwrap();
         for dst in [&f, &g] {
             assert!(
-                matches!(clone_file(&f, dst, 14), Err(CloneFailed::Failed(_))),
+                matches!(
+                    clone_file(&f, dst, 14, &blobs(&[b"snapshot 12345"])),
+                    Err(CloneFailed::Failed(_))
+                ),
                 "{} isn't untouched",
                 dst.display()
             );

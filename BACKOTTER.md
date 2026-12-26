@@ -1841,7 +1841,20 @@ that either program restores what the other backed up.
   file's directory, as above, renamed over it, so a clone that fails
   leaves the file as it was, for the restore to write what differs
   (sparse only if it is new); one whose temporary file can't be removed
-  is a warning naming it. The source is opened
+  is a warning naming it. Before it is renamed the clone is read and
+  hashed against the ids of the file's blobs (`exact::holds`), which are
+  hashes of their contents, so nothing is read from the repository: what
+  the directory has at the file's path, of its size, can be another file
+  (one hidden below a mount point at the backup), or have changed since
+  it was restored. The clone is compared, not the source: nothing else
+  writes to the clone, so what was compared is what stays, and reading
+  the source would move its atime. One with other contents, or that can't
+  be read, is a clone that failed, no error: the file is written, and is
+  in the plan's `not_cloned`, which rustic warns of once, with their
+  number. The files are cloned 10,000 at a time during the walk, and the
+  rest once it is done, in as many threads as the restore reads with. (Up
+  to 0.14.0+backotter.11 a source was trusted on its size, and such a file
+  came out with the other one's contents, exit 0.) The source is opened
   `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` and checked with `fstat` (a regular
   file of its size, not the file cloned onto by any name: S11). A
   directory to clone from that is inside the restore's destination is
@@ -1864,9 +1877,10 @@ that either program restores what the other backed up.
 
   Known limits, as in BackOtter's restic: a kept special file with more
   than one link (a FIFO, a device) gets its metadata in place, which its
-  other names see; a clone source is trusted on its size (it must be
-  unchanged since it was restored), and the guard against cloning from the
-  destination goes by path. Restricting flags that came off stay off when
+  other names see; the guard against cloning from the destination goes by
+  path; a file whose clone had other contents isn't cloned from another
+  that may have them (the first with its blobs is the one tried), but
+  written. Restricting flags that came off stay off when
   the restore stops before the late pass sets them (an interrupt, a fatal
   error, contents that couldn't be read from the repository); a re-run
   sets them. On Linux a clear that fails after `FS_IOC_FSSETXATTR`, at the

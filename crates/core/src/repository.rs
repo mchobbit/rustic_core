@@ -1972,8 +1972,9 @@ impl<S: IndexedFull> Repository<S> {
     /// file), restored at `dir`, by their contents: what `restore --exact`
     /// may clone from ([`LocalDestination::with_clone_sources`]): those that
     /// are there, of their size, but none at or below `dest`, the restore's
-    /// destination, when that is inside `dir`.  `dir` must hold `node` as
-    /// restored, unchanged since; what is in the destination isn't (a
+    /// destination, when that is inside `dir`.  `dir` should hold `node` as
+    /// restored, unchanged since: a file with other contents is found out
+    /// only once it is cloned.  What is in the destination isn't (a
     /// snapper snapshot inside the subvolume cloned from, which holds a
     /// seed until restored): a file there would be cloned onto itself, or
     /// give another file its seeded contents.  A `dir` inside `dest` is

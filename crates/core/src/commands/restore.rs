@@ -16,7 +16,7 @@ use std::{
 };
 
 use itertools::Itertools;
-use rayon::ThreadPoolBuilder;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::{
@@ -1418,6 +1418,32 @@ impl PackInfo {
     }
 }
 
+/// BackOtter: the threads that read, write and clone files' contents; fewer
+/// on a small machine (see the constants).
+///
+/// # Errors
+///
+/// * If the thread pool could not be made.
+fn restore_threads() -> RusticResult<ThreadPool> {
+    let threads =
+        std::thread::available_parallelism().map_or(constants::MAX_READER_THREADS_NUM, |cpus| {
+            cpus.get()
+                .saturating_mul(constants::READER_THREADS_PER_CPU)
+                .min(constants::MAX_READER_THREADS_NUM)
+        });
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "Failed to create the thread pool with `{num_threads}` threads. Please try again.",
+                err,
+            )
+            .attach_context("num_threads", threads.to_string())
+        })
+}
+
 /// [`restore_contents`] restores all files contents as described by `file_infos`
 /// using the [`DecryptReadBackend`] `be` and writing them into the [`LocalDestination`] `dest`.
 ///
@@ -1455,13 +1481,7 @@ fn restore_contents<S: Open>(
 ) -> RusticResult<BTreeSet<PathBuf>> {
     let be = repo.dbe();
 
-    // BackOtter: fewer readers on a small machine (see the constants).
-    let threads =
-        std::thread::available_parallelism().map_or(constants::MAX_READER_THREADS_NUM, |cpus| {
-            cpus.get()
-                .saturating_mul(constants::READER_THREADS_PER_CPU)
-                .min(constants::MAX_READER_THREADS_NUM)
-        });
+    let pool = restore_threads()?;
 
     // BackOtter: each file is written through one handle while it has
     // writes under way, kept open (a bounded number of them) while it has
@@ -1481,7 +1501,7 @@ fn restore_contents<S: Open>(
         sparse,
         &file_lengths,
         file_writes,
-        files_writer::max_idle(threads),
+        files_writer::max_idle(pool.current_num_threads()),
     );
 
     // first create needed empty files, as they are not created later.
@@ -1521,18 +1541,6 @@ fn restore_contents<S: Open>(
         // optimize reading from backend by reading many blobs in a row
         .coalesce(PackInfo::coalesce)
         .collect();
-
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Failed to create the thread pool with `{num_threads}` threads. Please try again.",
-                err,
-            )
-            .attach_context("num_threads", threads.to_string())
-        })?;
 
     let budget = &budget::ByteBudget::new(constants::MAX_RESTORE_BYTES_IN_FLIGHT);
     let reads = &pack_reads::PackReads::new(be);
@@ -1722,6 +1730,10 @@ pub struct RestorePlan {
     pub matched_size: u64,
     /// BackOtter: the total size of the files cloned (`--clone-from`)
     pub cloned_size: u64,
+    /// BackOtter: the files, by their paths in the snapshot, that the
+    /// restore writes, as what was to be cloned hadn't their contents or
+    /// couldn't be read (`--clone-from`).
+    pub not_cloned: Vec<PathBuf>,
     /// Statistics about the restore.
     pub stats: RestoreStats,
 }

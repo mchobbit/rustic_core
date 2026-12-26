@@ -1111,6 +1111,137 @@ fn test_restore_clone_from_holding_the_destination(set_up_repo: Result<RepoOpen>
     Ok(())
 }
 
+/// BackOtter: with root, on a loop XFS, whose files clone: `--clone-from`
+/// clones a file only from one with the snapshot's contents, not from any
+/// file at its path with its size, or its mtime too (one hidden below a
+/// mount point at the backup). The others are written from the repository,
+/// over what is there too, and are in the plan's `not_cloned`; no temporary
+/// file is left.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_clone_from_other_contents(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let Some(xfs) = loop_xfs()? else {
+        return Ok(());
+    };
+    // Three blobs and more each, the last of them another in `other`.
+    let files: Vec<_> = [("mtime", 1), ("over", 3), ("right", 5), ("size", 7)]
+        .map(|(name, seed)| (name, noise(3 << 20, seed)))
+        .into();
+    let other = |data: &[u8]| {
+        let mut data = data.to_vec();
+        *data.last_mut().unwrap() ^= 1;
+        data
+    };
+    let source = tempdir()?;
+    for dir in ["live", "snap"] {
+        fs::create_dir(source.path().join(dir))?;
+        for (name, data) in &files {
+            fs::write(source.path().join(dir).join(name), data)?;
+        }
+    }
+    let repo = backed_up(set_up_repo?, source.path())?;
+    restore_to(&repo, &xfs.mnt, RestoreOptions::default())?;
+
+    let (live, dst) = (xfs.mnt.join("test/live"), xfs.mnt.join("snap"));
+    fs::create_dir(&dst)?;
+    for (name, data) in &files {
+        let (path, mtime) = (live.join(name), fs::metadata(live.join(name))?.modified()?);
+        if *name != "right" {
+            fs::write(&path, other(data))?;
+        }
+        if *name == "mtime" {
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(mtime)?;
+        }
+        if *name == "over" {
+            fs::write(dst.join(name), other(data))?;
+        }
+    }
+
+    let from = repo.node_from_snapshot_path("latest:test/live", |_| true)?;
+    let node = repo.node_from_snapshot_path("latest:test/snap", |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let sources = repo.clone_sources(&from, &live, Some(&dst))?;
+    assert_eq!(sources.len(), files.len(), "all are there, of their size");
+    let dest = LocalDestination::new(dst.to_str().expect("utf-8"), true, false)?
+        .with_clone_sources(sources);
+    let opts = RestoreOptions::default().exact(true);
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    assert_eq!(plan.cloned_size, 3 << 20, "right");
+    let not_cloned: Vec<_> = ["mtime", "over", "size"].map(PathBuf::from).into();
+    assert_eq!(plan.not_cloned, not_cloned);
+    assert_eq!((plan.stats.files.restore, plan.stats.files.modify), (3, 1));
+    assert_eq!(repo.restore(plan, &opts, ls, &dest)?.errors, 0);
+    for (name, data) in &files {
+        assert!(fs::read(dst.join(name))? == *data, "{name}");
+        let same = fs::read(live.join(name))? == *data;
+        assert_eq!(same, *name == "right", "{name} there is as it was");
+    }
+    assert_eq!(fs::read_dir(&dst)?.count(), files.len(), "nothing else");
+    Ok(())
+}
+
+/// BackOtter: `--clone-from` with more files than are cloned at once
+/// (`CLONE_BATCH`, 10,000), the last two only once the walk is done: of
+/// either lot, those with the right contents there are cloned, and one with
+/// others is written. With root, on a loop XFS.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_clone_from_in_batches(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    const SAME: usize = 10_000;
+    let Some(xfs) = loop_xfs()? else {
+        return Ok(());
+    };
+    // In the order of the walk; all of `same` are cloned from one file.
+    let mut files = vec![("first".to_string(), "the first file")];
+    files.extend((0..SAME).map(|n| (format!("same{n:04}"), "same contents")));
+    files.push(("then".to_string(), "the last file"));
+    let source = tempdir()?;
+    let (live, dst) = (xfs.mnt.join("live"), xfs.mnt.join("snap"));
+    for dir in [
+        &source.path().join("live"),
+        &source.path().join("snap"),
+        &live,
+        &dst,
+    ] {
+        fs::create_dir(dir)?;
+    }
+    for (name, data) in &files {
+        fs::write(source.path().join("snap").join(name), data)?;
+    }
+    for (name, there) in [
+        ("first", "THE FIRST FILE"),
+        ("same0000", "same contents"),
+        ("then", "THE LAST FILE"),
+    ] {
+        let in_snap = source.path().join("snap").join(name);
+        _ = fs::copy(in_snap, source.path().join("live").join(name))?;
+        fs::write(live.join(name), there)?;
+    }
+    let repo = backed_up(set_up_repo?, source.path())?;
+
+    let from = repo.node_from_snapshot_path("latest:test/live", |_| true)?;
+    let node = repo.node_from_snapshot_path("latest:test/snap", |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let sources = repo.clone_sources(&from, &live, Some(&dst))?;
+    let dest = LocalDestination::new(dst.to_str().expect("utf-8"), true, false)?
+        .with_clone_sources(sources);
+    let opts = RestoreOptions::default().exact(true);
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    assert_eq!(plan.cloned_size, (SAME * "same contents".len()) as u64);
+    let not_cloned: Vec<_> = ["first", "then"].map(PathBuf::from).into();
+    assert_eq!(plan.not_cloned, not_cloned);
+    assert_eq!(plan.stats.files.restore, files.len() as u64);
+    assert_eq!(repo.restore(plan, &opts, ls, &dest)?.errors, 0);
+    for (name, data) in &files {
+        assert_eq!(fs::read_to_string(dst.join(name))?, *data, "{name}");
+    }
+    assert_eq!(fs::read_dir(&dst)?.count(), files.len(), "nothing else");
+    Ok(())
+}
+
 /// BackOtter: backs up `source` (as `test`) into `repo`, for the `--exact`
 /// tests below.
 #[cfg(not(windows))]
