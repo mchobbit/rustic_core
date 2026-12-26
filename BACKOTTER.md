@@ -2230,6 +2230,12 @@ reports a file that fails when it is closed; and on illumos it takes off
 an ACL that the source hadn't, by the version that made the snapshot. The
 repository format is unchanged; an illumos node can have an `illumos.acl`
 where .10 left it out.
+0.14.0+backotter.12 is .11 with one fix: `--clone-from` compares each clone
+with the file's blobs before it takes the file's place (above, where
+`--clone-from` is), and `RestorePlan::not_cloned` names the files written
+instead. Up to .11 a file came out with another one's contents if the
+directory cloned from had such a file at its path, of its size. The
+repository format is unchanged.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
