@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     backend::{
-        local_destination::LocalDestination,
+        local_destination::{self, LocalDestination},
         node::{Node, NodeType, generic_attributes::XfsOptions},
         osattrs,
     },
@@ -615,8 +615,8 @@ pub(super) struct Prepare<'a> {
     pub(super) dirs: DirChanges,
     /// The files with other names a name of which the restore removed.
     replaced: Replaced,
-    /// The files left shared whose hard link couldn't be broken, by their
-    /// paths in the snapshot.
+    /// The files left shared whose hard link couldn't be broken, and those
+    /// replaced that couldn't be made anew, by their paths in the snapshot.
     unbroken: BTreeSet<PathBuf>,
     /// The failures restic counts as errors (`RestoreStats::errors`).
     errors: u64,
@@ -1114,6 +1114,7 @@ impl<'a> Prepare<'a> {
     /// Upstream's match on what `add_file` found (here
     /// [`RestorePlan::match_file`] and [`RestorePlan::push_file`]), with
     /// its counts of files unchanged, verified, to modify and to restore.
+    #[allow(clippy::too_many_lines)]
     fn plan_file<S: IndexedFull>(
         &mut self,
         plan: &mut RestorePlan,
@@ -1130,7 +1131,7 @@ impl<'a> Prepare<'a> {
         // there now, seen by the walk of the destination or not (a
         // file below a symlinked directory), or left there by
         // a hard link broken, or a file in the way removed.
-        let fresh = if dry_run {
+        let mut fresh = if dry_run {
             !exists
         } else {
             matches!(std::fs::symlink_metadata(walkdir::short_path(target)),
@@ -1139,7 +1140,6 @@ impl<'a> Prepare<'a> {
         if fresh && !dry_run {
             self.dirs.change_parent(target);
         }
-        let sparse = super::write_sparse(opts.sparse, node, fresh);
         // BackOtter: a file left as it is, which had no holes at
         // backup, gets its holes allocated (a swap file left with
         // holes by an interrupted restore): only where the snapshot
@@ -1164,7 +1164,7 @@ impl<'a> Prepare<'a> {
             filled.changed
         };
         // collect blobs needed for restoring
-        let matched = match plan.match_file(
+        let mut matched = match plan.match_file(
             self.dest,
             node,
             path.to_path_buf(),
@@ -1184,6 +1184,21 @@ impl<'a> Prepare<'a> {
             }
             FileMatch::Blobs(matched) => matched,
         };
+        // Not root, the refusal stands: it is the open's error.
+        if matched.changes()
+            && self.root
+            && !fresh
+            && !dry_run
+            && local_destination::create_refused(target)
+            && self.replace_anothers(path, node, target)
+        {
+            if self.unbroken.contains(path) {
+                return Ok(());
+            }
+            matched.replaced();
+            fresh = true;
+        }
+        let sparse = super::write_sparse(opts.sparse, node, fresh);
         if matched.changes() && !dry_run {
             if !fresh && sets {
                 osattrs::clear_restricting_flags(target);
@@ -1239,6 +1254,52 @@ impl<'a> Prepare<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Replaces the file `target`, another user's that Linux lets not even
+    /// root open as the restore does
+    /// ([`local_destination::create_refused`]), by a new, empty one that
+    /// nobody but root may read until its metadata is set, before anything
+    /// is written: whoever has the old one open would read the backup's
+    /// contents. Its other names keep it, with its restricting flags
+    /// ([`remove_held`]); the metadata pass links the snapshot's to the new
+    /// one. Where the new one can't be made, the file is an error, and not
+    /// restored (`unbroken`). Whether the old one is gone: one that can't
+    /// be removed is left as it is, and the restore's open of it is
+    /// refused, an error.
+    fn replace_anothers(&mut self, path: &Path, node: &Node, target: &Path) -> bool {
+        self.dirs.change_parent(target);
+        let sets = osattrs::node_sets_flags(node, self.known_bko());
+        let (removed, put_back) = remove_held(target, sets, &mut self.replaced, |target, _| {
+            let _making = making_entries();
+            std::fs::remove_file(walkdir::short_path(target))
+        });
+        if let Err(err) = put_back {
+            self.put_back_failed(target, &err);
+        }
+        if let Err(err) = removed
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(
+                "restore {}: another user's file, not replaced: {err}",
+                path.display()
+            );
+            return false;
+        }
+        // Flags that only an empty file takes; it makes the file for them.
+        if let Err(err) = osattrs::prepare_file(target, node) {
+            self.prepare_failed(path, &err);
+        }
+        // Where somebody was faster, the restore's open is refused.
+        if let Err(err) = local_destination::create_private(target)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            // Made later, it wouldn't be private.
+            error!("restore {}: not made anew: {err}", path.display());
+            self.count();
+            _ = self.unbroken.insert(path.to_path_buf());
+        }
+        true
     }
 
     /// Under `--exact`, a file restored elsewhere with the contents of the

@@ -3,8 +3,10 @@
 //! file's extended attributes with a node's ([`set_xattrs_all`], through
 //! [`XattrCalls`], the system's or a test's), the writes of a file restored
 //! sparse ([`sparse_writes`]) and the positioned writes ([`write_all_at`]),
-//! and the opens that read a destination file's contents without following
-//! a symlink or moving its atime ([`open_reading`], [`open_to_verify`]).
+//! the opens that read a destination file's contents without following a
+//! symlink or moving its atime ([`open_reading`], [`open_to_verify`]), and
+//! what the plan does about a file that Linux lets not even root open to
+//! write ([`create_refused`], [`create_private`]).
 
 use std::{
     fs::{File, OpenOptions},
@@ -392,6 +394,59 @@ pub(super) fn open_reading(filename: &Path) -> std::io::Result<File> {
         }
     }
     Ok(f)
+}
+
+/// BackOtter: opens the file `path` for writing, making it where nothing is,
+/// its maker's alone to read then (0600); only making it if `new`
+/// (`O_EXCL`). No symlink is followed, no FIFO waited for, no terminal
+/// taken.
+fn open_private(path: &Path, new: bool) -> std::io::Result<File> {
+    let mut how = OpenOptions::new();
+    _ = how.write(true).create(true).truncate(false).create_new(new);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        _ = how
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .mode(0o600);
+    }
+    how.open(path)
+}
+
+/// BackOtter: whether Linux refuses the restore's open of the file that is
+/// at `path`, even to root: with `O_CREAT`, in a sticky directory that others
+/// may write in (`/tmp`), as it is neither the caller's nor the directory's
+/// owner's (`fs.protected_regular`, 1 or 2). It is tried, which changes
+/// nothing.
+pub(crate) fn create_refused(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Past PATH_MAX, through a short path to it.
+        let path = &*walkdir::short_path(path);
+        let shared = |dir: std::fs::Metadata| dir.mode() & 0o1000 != 0 && dir.mode() & 0o022 != 0;
+        // A bare name is in the current directory.
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        std::fs::metadata(dir.unwrap_or_else(|| Path::new("."))).is_ok_and(shared)
+            && open_private(path, false).is_err_and(|err| err.raw_os_error() == Some(libc::EACCES))
+    }
+    #[cfg(not(unix))]
+    {
+        _ = path;
+        false
+    }
+}
+
+/// BackOtter: makes the empty file `path`, its maker's alone to read until
+/// its metadata is set, where nothing is.
+///
+/// # Errors
+///
+/// * If it couldn't be made, or something is there.
+pub(crate) fn create_private(path: &Path) -> std::io::Result<()> {
+    // BackOtter: waits for the exit once XFS options are put back for it.
+    let _making = crate::commands::restore::making_entries();
+    open_private(&walkdir::short_path(path), true).map(drop)
 }
 
 /// Whether `data` is all zeros: by pieces the compiler vectorizes, which

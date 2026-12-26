@@ -1144,7 +1144,6 @@ impl LocalDestination {
 // writes, the opens for reading and their tests are in a file of the
 // fork's own (local_destination/bko.rs).
 mod bko;
-pub(crate) use bko::is_zero;
 #[cfg(not(any(
     windows,
     target_os = "openbsd",
@@ -1152,6 +1151,7 @@ pub(crate) use bko::is_zero;
     target_os = "haiku"
 )))]
 use bko::{SystemXattrs, set_xattrs_all};
+pub(crate) use bko::{create_private, create_refused, is_zero};
 use bko::{open_reading, open_to_verify, sparse_writes, write_all_at};
 
 /// Hardlink `filename` to `source`, replacing a different entry that sits at `filename`.

@@ -1745,6 +1745,32 @@ that either program restores what the other backed up.
   it. The drop of a `File` ignores that, so such a file came out in its
   full size, all zeros, with the snapshot's times and exit 0, and the next
   restore took it for restored. Nothing is synced (`fsync`) for it.
+- A restore as root gets past other users' files in a sticky directory that
+  others may write in (`/tmp`, `/var/tmp`). Linux refuses to open one with
+  `O_CREAT`, even to root (`fs.protected_regular`: systemd sets it to 1,
+  Debian and Ubuntu to 2), and up to 0.14.0+backotter.12 the restore opened
+  every file so, as stock rustic does: such a file that differed kept its
+  old contents (`contents not restored: opening file failed: Permission
+  denied`, exit 1). The rule now: where that open is refused and the restore
+  runs as root, the plan replaces the file, whoever owns it, before anything
+  is written (`Prepare::replace_anothers`). Its name is removed and a new
+  file made with `O_EXCL`, mode 0600, root's until its metadata is set. All
+  of its blobs are written, also those the old file had. So whoever has the
+  old file open reads nothing of the backup's. The old file's other names
+  keep it; the snapshot's hard links are made to the new one.
+  Not root, the error stands, and so it does for what somebody puts there
+  after the plan: it isn't replaced, as the plan may have left out blobs
+  that the old file had. A file whose contents are right already isn't
+  opened, and stays, with its old mode until its metadata is set, as before.
+  Where the open isn't refused (the setting at 0, another directory, a file
+  of the directory's owner), the file is written in place, as before, and
+  whoever has it open can read it. The old contents are gone once the plan
+  is made: a restore that stops after that, or can't read a pack, leaves the
+  name gone, or a file that is empty or not complete; the next restore that
+  succeeds makes it. If the new file can't be made (no room), the file is an
+  error and isn't restored. With `--no-ownership` the new file stays root's,
+  with the backup's mode, as every file that such a restore makes: its user
+  may no longer be able to open it.
 - `restore --exact` (`RestoreOptions::exact`) and rustic's `--clone-from`
   (its BACKOTTER.md; `Repository::clone_sources` and
   `commands/restore/exact.rs` here), for bko-holt load's shared btrfs

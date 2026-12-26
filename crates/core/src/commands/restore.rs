@@ -1783,6 +1783,16 @@ impl MatchedFile {
     const fn changes(&self) -> bool {
         self.has_unmatched || !self.open
     }
+
+    /// The file that was there is replaced by an empty one: every blob is to
+    /// be written.
+    fn replaced(&mut self) {
+        for (.., matches) in &mut self.blobs {
+            *matches = false;
+        }
+        self.has_unmatched = !self.blobs.is_empty();
+        self.open = false;
+    }
 }
 
 /// [`AddFileResult`] indicates the result of adding a file to [`FileLocation`]

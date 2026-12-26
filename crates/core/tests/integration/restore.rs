@@ -1111,6 +1111,317 @@ fn test_restore_clone_from_holding_the_destination(set_up_repo: Result<RepoOpen>
     Ok(())
 }
 
+/// BackOtter: whether Linux lets not even root open another user's file in a
+/// sticky directory with `O_CREAT` (`fs.protected_regular`), and this is root.
+#[cfg(target_os = "linux")]
+fn protected_regular() -> bool {
+    let setting = fs::read_to_string("/proc/sys/fs/protected_regular").unwrap_or_default();
+    let on = nix::unistd::geteuid().is_root() && matches!(setting.trim(), "1" | "2");
+    if !on {
+        eprintln!("skipped: needs root, and fs.protected_regular at 1 or 2");
+    }
+    on
+}
+
+/// BackOtter: another user's changed file in a sticky directory that others
+/// may write in, as `/tmp`, where Linux refuses even root an open with
+/// `O_CREAT` (`fs.protected_regular`), is replaced, not written into, also
+/// if it is of the owner the backup gives it: whoever has it open, as its
+/// mode of 0666 lets anyone, reads nothing of the backup's. The new one is
+/// root's alone until it has its metadata, all of its contents is written,
+/// though the old one had some of it, its holes are holes, and a hard-linked
+/// file's names are all the new one's; other names of the old one keep it.
+/// One whose contents are right isn't opened, and stays. With and without
+/// `--exact`, and with `--clone-from`. What somebody puts there after the
+/// plan is refused, and gets none of the backup's contents. With root, where
+/// that setting is on.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_replaces_anothers_file_in_a_sticky_directory(
+    set_up_repo: Result<RepoOpen>,
+    #[values("exact", "plain", "clone")] how: &str,
+) -> Result<()> {
+    use std::{
+        io::Read,
+        os::unix::fs::{PermissionsExt, chown},
+    };
+
+    if !protected_regular() {
+        return Ok(());
+    }
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    let all = |path: &Path| -> Result<_> {
+        let m = fs::symlink_metadata(path)?;
+        let owner = (m.uid(), m.gid(), m.mode(), m.nlink());
+        Ok((owner, m.mtime(), m.mtime_nsec(), fs::read(path)?))
+    };
+
+    let source = tempdir()?;
+    let shared = source.path().join("shared");
+    fs::create_dir(&shared)?;
+    let names = [
+        "empty", "holes", "linked", "linked2", "part", "root", "same",
+    ];
+    for (seed, name) in (1..).zip(names) {
+        let path = shared.join(name);
+        match name {
+            "empty" => fs::write(&path, "")?,
+            "holes" => File::create(&path)?.set_len(3 << 20)?,
+            "linked2" => fs::hard_link(shared.join("linked"), &path)?,
+            _ => fs::write(&path, noise(3 << 20, seed))?,
+        }
+        if matches!(name, "linked" | "part") {
+            chown(&path, Some(1234), Some(1235))?;
+        }
+        mode(&path, 0o600)?;
+    }
+    mode(&shared, 0o1777)?;
+    let want: Vec<_> = (names.iter().map(|name| all(&shared.join(name)))).collect::<Result<_>>()?;
+
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let scratch = tempdir()?;
+    let [live, restored] = ["live", "restored"].map(|dir| scratch.path().join(dir));
+    for dir in [&live, &restored] {
+        fs::create_dir(dir)?;
+        restore_to(&repo, dir, RestoreOptions::default().numeric_id(true))?;
+    }
+    let dst = restored.join("test/shared");
+    // Each is somebody else's now but "part", and anyone may have it open;
+    // the first byte differs.
+    let mut old = Vec::new();
+    for name in names {
+        let path = dst.join(name);
+        let mtime = fs::metadata(&path)?.modified()?;
+        let mut f = File::options().read(true).write(true).open(&path)?;
+        match name {
+            "same" | "linked2" => {}
+            _ => f.write_all(b"x")?,
+        }
+        if name == "same" {
+            f.set_modified(mtime)?;
+        }
+        let owner = if name == "part" { 1234 } else { 4321 };
+        chown(&path, Some(owner), Some(owner))?;
+        mode(&path, 0o666)?;
+        old.push((f, fs::metadata(&path)?.ino(), fs::read(&path)?));
+    }
+    fs::hard_link(dst.join("root"), scratch.path().join("outside"))?;
+
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let mut dest = LocalDestination::new(restored.to_str().expect("utf-8"), true, false)?;
+    if how == "clone" {
+        dest = dest.with_clone_sources(repo.clone_sources(&node, &live, Some(&restored))?);
+    }
+    let opts = RestoreOptions::default()
+        .exact(how != "plain")
+        .numeric_id(true);
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    let planned = fs::metadata(dst.join("empty"))?;
+    assert_eq!((planned.len(), planned.uid()), (0, 0));
+    assert_eq!(planned.mode() & 0o7777, 0o600);
+    assert_eq!(repo.restore(plan, &opts, ls.clone(), &dest)?.errors, 0);
+    for ((name, want), (mut f, ino, contents)) in names.iter().zip(&want).zip(old) {
+        assert!(all(&dst.join(name))? == *want, "{name}");
+        let now = fs::metadata(dst.join(name))?;
+        assert_eq!(now.ino() == ino, *name == "same", "{name}");
+        _ = f.rewind();
+        let mut seen = Vec::new();
+        _ = f.read_to_end(&mut seen)?;
+        assert!(seen == contents, "{name}: the old file is written to");
+        if *name == "holes" {
+            assert!(now.blocks() <= fs::metadata(live.join("test/shared/holes"))?.blocks());
+        }
+    }
+    let linked = |name: &str| fs::metadata(dst.join(name)).map(|m| m.ino());
+    assert_eq!(linked("linked")?, linked("linked2")?);
+    let outside = fs::metadata(scratch.path().join("outside"))?;
+    assert_eq!((outside.uid(), outside.mode() & 0o7777), (4321, 0o666));
+    assert_eq!(fs::read_dir(&dst)?.count(), names.len(), "nothing else");
+
+    // Somebody is faster than the restore: "part" is gone when the plan
+    // looks, "root" is another file after it. (Clones are the plan's.)
+    if how == "clone" {
+        return Ok(());
+    }
+    fs::remove_file(dst.join("part"))?;
+    File::options()
+        .write(true)
+        .open(dst.join("root"))?
+        .write_all(b"x")?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    for name in ["part", "root"] {
+        _ = fs::remove_file(dst.join(name));
+        fs::write(dst.join(name), "somebody's")?;
+        chown(dst.join(name), Some(4321), Some(4321))?;
+    }
+    assert!(repo.restore(plan, &opts, ls, &dest).is_err());
+    for name in ["part", "root"] {
+        assert_eq!(fs::read(dst.join(name))?, b"somebody's", "{name}");
+    }
+    Ok(())
+}
+
+/// BackOtter: a restore that isn't root's leaves another user's file in a
+/// sticky directory as it is, an error, as Linux refuses its open with
+/// `O_CREAT` (`fs.protected_regular`), though a mode of 0666 would let it
+/// write there: its owner would read the contents. In a child of this test
+/// program under another uid; with root, where that setting is on.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_not_root_leaves_anothers_file(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::{
+        os::unix::{
+            fs::{PermissionsExt, chown},
+            process::CommandExt,
+        },
+        process::Command,
+    };
+
+    const CHILD: &str = "BKO_TEST_NOT_ROOT_CHILD";
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let source = tempdir()?;
+        fs::create_dir(source.path().join("shared"))?;
+        fs::write(source.path().join("shared/key"), "a secret")?;
+        mode(&source.path().join("shared/key"), 0o600)?;
+        let repo = backed_up(set_up_repo?, source.path())?;
+        let restored = restore_to(&repo, Path::new(&dir), RestoreOptions::default());
+        assert!(restored.is_err(), "no error");
+        return Ok(());
+    }
+    if !protected_regular() {
+        return Ok(());
+    }
+    let dir = tempdir()?;
+    let (tmp, dst) = (dir.path().join("tmp"), dir.path().join("dst"));
+    let key = dst.join("test/shared/key");
+    fs::create_dir_all(key.parent().unwrap())?;
+    fs::create_dir(&tmp)?;
+    fs::write(&key, "anyone's")?;
+    chown(&key, Some(4321), Some(4321))?;
+    mode(&key, 0o666)?;
+    for path in [
+        dir.path(),
+        &tmp,
+        &dst,
+        &dst.join("test"),
+        key.parent().unwrap(),
+    ] {
+        mode(path, 0o1777)?;
+    }
+    let child = Command::new("/proc/self/exe")
+        .args(["not_root_leaves_anothers_file", "--test-threads=1"])
+        .env(CHILD, &dst)
+        .env("TMPDIR", &tmp)
+        .current_dir("/")
+        .uid(1234)
+        .gid(1234)
+        .output()?;
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "{said}");
+    assert_eq!(fs::read(&key)?, b"anyone's");
+    Ok(())
+}
+
+/// BackOtter: another user's file in a sticky directory is replaced
+/// (`fs.protected_regular`) also where the restore of that one file names it
+/// without a directory. In a child of this test program, in that directory;
+/// with root, where that setting is on.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_replaces_anothers_file_by_its_bare_name(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, chown};
+
+    if !protected_regular() {
+        return Ok(());
+    }
+    if std::env::var_os("BKO_TEST_BARE_NAME_CHILD").is_some() {
+        let source = tempdir()?;
+        fs::write(source.path().join("key"), "a secret")?;
+        let repo = backed_up(set_up_repo?, source.path())?;
+        let node = repo.node_from_snapshot_path("latest:test/key", |_| true)?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let dest = LocalDestination::new("key", true, true)?;
+        let opts = RestoreOptions::default();
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        assert_eq!(repo.restore(plan, &opts, ls, &dest)?.errors, 0);
+        return Ok(());
+    }
+    let dir = tempdir()?;
+    let key = dir.path().join("key");
+    fs::write(&key, "anyone's")?;
+    chown(&key, Some(4321), Some(4321))?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1777))?;
+    let child = std::process::Command::new("/proc/self/exe")
+        .args([
+            "replaces_anothers_file_by_its_bare_name",
+            "--test-threads=1",
+        ])
+        .env("BKO_TEST_BARE_NAME_CHILD", "1")
+        .current_dir(dir.path())
+        .output()?;
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{said}");
+    assert_eq!(fs::read(&key)?, b"a secret");
+    Ok(())
+}
+
+/// BackOtter: where the new file that replaces another user's can't be made
+/// (a tmpfs with no inode left, as the old one is held open), it is an error
+/// of the plan's, and the file isn't made later, when it could be, as that
+/// one wouldn't be private. With root, where `fs.protected_regular` is on.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn test_restore_doesnt_make_a_replaced_file_later(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, chown};
+
+    if !protected_regular() {
+        return Ok(());
+    }
+    let scratch = tempdir()?;
+    let mnt = scratch.path().join("mnt");
+    fs::create_dir(&mnt)?;
+    let mut mount = std::process::Command::new("mount");
+    if !ok(mount
+        .args(["-t", "tmpfs", "-o", "mode=1777,nr_inodes=20", "none"])
+        .arg(&mnt))
+    {
+        eprintln!("skipped: mount failed");
+        return Ok(());
+    }
+    let small = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    let source = tempdir()?;
+    fs::write(source.path().join("key"), "a secret")?;
+    fs::set_permissions(source.path(), fs::Permissions::from_mode(0o1777))?;
+    let repo = backed_up(set_up_repo?, source.path())?;
+    let key = small.mnt.join("test/key");
+    fs::create_dir(small.mnt.join("test"))?;
+    fs::set_permissions(small.mnt.join("test"), fs::Permissions::from_mode(0o1777))?;
+    fs::write(&key, "anyone's")?;
+    chown(&key, Some(4321), Some(4321))?;
+    let held = File::open(&key)?;
+    let filled = (0..40).any(|n| File::create(small.mnt.join(n.to_string())).is_err());
+    assert!(filled, "inodes left");
+
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let dest = LocalDestination::new(small.mnt.to_str().expect("utf-8"), true, false)?;
+    let opts = RestoreOptions::default();
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    assert_eq!(plan.stats.errors, 1);
+    drop(held);
+    _ = repo.restore(plan, &opts, ls, &dest);
+    assert!(!key.exists(), "made after all");
+    Ok(())
+}
+
 /// BackOtter: with root, on a loop XFS, whose files clone: `--clone-from`
 /// clones a file only from one with the snapshot's contents, not from any
 /// file at its path with its size, or its mtime too (one hidden below a
