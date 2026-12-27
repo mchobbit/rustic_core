@@ -36,17 +36,45 @@ that either program restores what the other backed up.
     ID as it is. Accepted difference (both tools): a bcachefs file given its
     directory's project ID by hand comes back inheriting it.
   - `freebsd.file_flags`: FreeBSD's `chflags(1)` flags (`st_flags`). ZFS
-    (`statfs(2)`'s `f_fstypename` `zfs`, or, under another name, a file or
-    directory that answers ZFS's project ioctl, `ZFS_IOC_FSGETXATTR`, which
-    other file systems refuse with `ENOTTY`: a nullfs mount of a ZFS
-    dataset, as a jail's, is `nullfs` to `statfs(2)` and its files are
-    ZFS's all the same; looked up once per file system; a symlink's is its
-    directory's) sets `uarch` on every file it writes, as
-    Linux's ZFS its archive DOS flag, so there a file with `uarch` alone gets
-    no attribute, and one with no flags at all gets 0 (archive cleared),
-    which the restore sets, as any value it finds. On other file systems
-    (UFS) no flags get no attribute, and `uarch` alone, which only
-    `chflags(1)` sets there, is kept.
+    sets `uarch` on every file it writes, as Linux's ZFS its archive DOS
+    flag, so there a file with `uarch` alone gets no attribute, and one with
+    no flags at all gets 0 (archive cleared, as `install(1)` leaves a file it
+    copies from UFS), which the restore sets, as any value it finds. On other
+    file systems (UFS) no flags get no attribute, and `uarch` alone, which
+    only `chflags(1)` sets there, is kept. What is on ZFS is looked up once
+    per file system, by any of:
+    - `statfs(2)`'s `f_fstypename` is `zfs` (a symlink's is its
+      directory's);
+    - `lpathconf(2)` gives 512 for `_PC_MIN_HOLE_SIZE`, as ZFS before
+      OpenZFS 2.4 always does (FreeBSD 13 and 14, MidnightBSD 4). UFS gives
+      its block size, 4096 or more;
+    - a file or directory (of another type of file, its directory) answers
+      ZFS's project ioctl, `ZFS_IOC_FSGETXATTR`, which ZFS has on FreeBSD
+      from OpenZFS 2.4 on, and other file systems refuse with `ENOTTY`.
+
+    The last two are for a nullfs mount of a ZFS dataset, as a jail's: it is
+    `nullfs` to `statfs(2)`, but passes both calls through, in a jail too.
+    The second is new in 0.14.0+backotter.14: until then a backup through
+    nullfs on ZFS before OpenZFS 2.4 lost every cleared archive flag.
+    - Snapshots made that way don't have the flags: restored by any version,
+      onto any mount, those files come back with `uarch`. A new backup keeps
+      them.
+    - Such a snapshot has `uarch` alone recorded for the other files, which
+      never matches on ZFS, so every `restore --exact` of it sets their
+      metadata again. That is harmless.
+    - The first such backup after the upgrade writes the directories' tree
+      blobs again, since `uarch` alone is no longer recorded and a cleared
+      flag is. File data isn't written again.
+    - A restore onto a nullfs mount of such a ZFS no longer clears the flags
+      of a file without the attribute. Where times are set, the restored
+      files are the same: setting them, which comes later, has ZFS set
+      `uarch` again. Where none are (a file whose contents couldn't be
+      restored, a node without an mtime), `uarch` now stays; until then the
+      file was left with it cleared.
+    - Not known to be ZFS, so a cleared archive flag is still lost: ZFS over
+      NFS; and, from OpenZFS 2.4 on, through nullfs, a file that can't be
+      opened (or whose directory can't), until another file of that file
+      system could be.
   - `freebsd.acl_access`, `freebsd.acl_default`: POSIX.1e ACLs (UFS mounted
     `acls`), access and directories' default. A symlink's own ACL is kept
     and restored too (`setfacl -h`; on UFS a symlink made in a directory

@@ -182,8 +182,13 @@ pub(super) fn file_flags(
 /// it), and under any other name where it answers ZFS's project ioctl
 /// ([`answers_as_zfs`]): a nullfs mount of a ZFS dataset, as a jail's, is
 /// `nullfs` there and passes the files' flags, projects and ioctls through.
-/// When neither can be told (`statfs(2)` fails, nothing to open), it isn't,
-/// and the next file of that file system is asked again.
+/// ZFS before OpenZFS 2.4 (FreeBSD 13 and 14, `MidnightBSD` 4) has no project
+/// ioctl here, but is told by its holes ([`holes_as_old_zfs`]).
+///
+/// Only an answer is remembered for the device. `ENOTTY` is one, "not ZFS",
+/// NFS's for a ZFS dataset too. Where there is none (OpenZFS 2.4 or later
+/// under another name, and the file can't be opened), this file is taken not
+/// to be on ZFS, and the next one of that file system is asked again.
 fn on_zfs(path: &Path, typ: &NodeType, m: &std::fs::Metadata) -> bool {
     static ZFS: Mutex<BTreeMap<u64, bool>> = Mutex::new(BTreeMap::new());
     // Not held while the file system is asked: two threads may both ask.
@@ -207,7 +212,7 @@ fn on_zfs(path: &Path, typ: &NodeType, m: &std::fs::Metadata) -> bool {
     let named_zfs = fs_type(&on)
         .inspect_err(|err| debug!("statfs {}: {err}", on.display()))
         .is_ok_and(|name| name == "zfs");
-    let zfs = if named_zfs {
+    let zfs = if named_zfs || holes_as_old_zfs(path) {
         Some(true)
     } else if matches!(typ, NodeType::File | NodeType::Dir) {
         answers_as_zfs(path, typ, m)
@@ -218,11 +223,21 @@ fn on_zfs(path: &Path, typ: &NodeType, m: &std::fs::Metadata) -> bool {
     zfs.is_some_and(|zfs| *known().entry(m.st_dev()).or_insert(zfs))
 }
 
+/// Whether the file at `path` of any type (a symlink itself) is on a ZFS
+/// before OpenZFS 2.4, by the smallest hole `lpathconf(2)` gives it: always
+/// `SPA_MINBLOCKSIZE`, 512 bytes, there (`zfs_vnops_os.c` of 2.1 to 2.3),
+/// through nullfs too, and in a jail. UFS gives its block size, 4096 or
+/// more, tmpfs a page, NFS 0 or its I/O size, msdosfs and cd9660 `EINVAL`.
+/// From OpenZFS 2.4 on it is the file's block size, or `EINVAL`.
+fn holes_as_old_zfs(path: &Path) -> bool {
+    freebsd_netbsd::path_conf(path, libc::_PC_MIN_HOLE_SIZE).is_ok_and(|size| size == 512)
+}
+
 /// Whether the regular file or directory at `path`, of type `typ`, answers
-/// ZFS's project ioctl (`ZFS_IOC_FSGETXATTR`), which only ZFS has: another
-/// file system says `ENOTTY`. `None` when that can't be told: it can't be
-/// opened, isn't of type `typ`, isn't on the device of `m`, or the ioctl
-/// fails some other way.
+/// ZFS's project ioctl (`ZFS_IOC_FSGETXATTR`), which only ZFS has, from
+/// OpenZFS 2.4 on: another file system says `ENOTTY`. `None` when that can't
+/// be told: it can't be opened, isn't of type `typ`, isn't on the device of
+/// `m`, or the ioctl fails some other way.
 fn answers_as_zfs(path: &Path, typ: &NodeType, m: &std::fs::Metadata) -> Option<bool> {
     let f = open_for_project(path, typ, None)
         .inspect_err(|err| debug!("open {} to tell its file system: {err}", path.display()))
@@ -390,8 +405,9 @@ mod tests {
     /// calls its mount: with `TMPDIR` under a nullfs mount of a ZFS dataset
     /// (`BKO_TEST_NULLFS_LOWER=zfs` says so; of another file system, any
     /// other value), a file, a directory and a symlink are on ZFS, so a new
-    /// file's archive flag gets no attribute and it is opened for its
-    /// project. On ZFS itself and on UFS as before.
+    /// file's archive flag gets no attribute, a cleared one gets 0, and it is
+    /// opened for its project. On ZFS itself and on UFS as before. ZFS
+    /// answers by its holes or, from OpenZFS 2.4 on, the project ioctl.
     #[test]
     fn on_zfs_by_what_the_file_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -414,16 +430,13 @@ mod tests {
 
         // Not through on_zfs's memory of the device: each asked itself.
         let m = lstat(&file);
-        assert_eq!(
-            answers_as_zfs(&file, &NodeType::File, &m),
-            Some(zfs),
-            "{name}"
-        );
-        assert_eq!(
-            answers_as_zfs(dir.path(), &NodeType::Dir, &m),
-            Some(zfs),
-            "{name}"
-        );
+        for (path, typ) in [(&*file, &NodeType::File), (dir.path(), &NodeType::Dir)] {
+            if holes_as_old_zfs(path) {
+                assert!(zfs, "{name}");
+            } else {
+                assert_eq!(answers_as_zfs(path, typ, &m), Some(zfs), "{name}");
+            }
+        }
         // Not the file `m` is of, by its type or its device.
         assert_eq!(answers_as_zfs(&file, &NodeType::Dir, &m), None);
         assert_eq!(answers_as_zfs(Path::new("/dev"), &NodeType::Dir, &m), None);
@@ -450,6 +463,10 @@ mod tests {
         // ZFS gave the new file its archive flag: nothing to record there.
         let flags = file_flags(&file, &NodeType::File, &m, None).unwrap();
         assert_eq!(flags, None, "{name}: st_flags {:#x}", m.st_flags());
+        // The archive flag cleared, as install(1) leaves it: 0 on ZFS.
+        restore_file_flags(&file, &NodeType::File, 0, &[]).unwrap();
+        let flags = file_flags(&file, &NodeType::File, &lstat(&file), None).unwrap();
+        assert_eq!(flags, zfs.then_some(0), "{name}");
     }
 
     /// G4-06: a symlink gets its node's permissions as on the other BSDs,

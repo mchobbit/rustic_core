@@ -205,7 +205,7 @@ fn delete_default_acl(path: &Path) -> io::Result<()> {
 ///
 /// * If `path` holds a NUL, or `lpathconf(2)` fails: its errno, without the
 ///   path.
-fn path_conf(path: &Path, name: i32) -> io::Result<libc::c_long> {
+pub(super) fn path_conf(path: &Path, name: i32) -> io::Result<libc::c_long> {
     let p = c_path(path)?;
     // SAFETY: p is a C string.
     check(unsafe { sys::lpathconf(p.as_ptr(), name) })
