@@ -2366,8 +2366,8 @@ Rust", below):
   `opendal:fs` and Dropbox that could give a part of the files, or none, as
   if it were all; `prune` then deleted packs that were in use. And a folder
   that an FTP server refuses with 550 is an error of the listing, and so is a
-  repository file there that is a link; `init` over FTP stops if it can't tell
-  whether there is a `config`.
+  repository file there that is a link, but for `config`; `init` over FTP
+  stops if it can't tell whether there is a `config`.
 
 So rustic-bko still has to take rustic_backend from here, not from crates.io.
 The repository format, the nodes and what a restore writes are as in .17.
@@ -2423,11 +2423,15 @@ dropped in a rebase onto it:
     file whose own name starts like that is one, though.
   - Over FTP a `config` that is "not found" is confirmed in the same way.
     `init` took a config that it couldn't see for missing, and wrote a new
-    one over it; now it stops before it writes anything.
-  - A repository file that is a link on an FTP server (an ID, or `config`) is
-    an error, as the server doesn't say whether what it leads to is there. A
-    link with an ID was left out without one. Links with other names still
-    are, and one to a folder below `data/` isn't followed.
+    one over it; now it stops before it writes anything. As a server can show
+    a folder that it can't read as an empty one, the file is asked for, too
+    (RETR). A `config` that can't be read either still counts as missing
+    there.
+  - A repository file on an FTP server that is a link and has an ID for a name
+    is an error, as the server doesn't say whether what it leads to is there.
+    It was left out without one. Links with other names still are, and one to
+    a folder below `data/` isn't followed. A `config` that is a link is used,
+    as in .17.
 
   `a_broken_listing_starts_again`, `a_dropbox_page_that_fails_is_no_end`,
   `a_link_that_cannot_be_looked_up_is_an_error`,
@@ -2451,8 +2455,10 @@ dropped in a rebase onto it:
     whatever the page: OneDrive, Azure Files and Data Lake, Dropbox, Yandex
     Disk, WebHDFS, and Google Drive if it doesn't find the folder again.
   - An FTP server that answers LIST of a folder it can't open with success
-    and no lines. vsftpd should be one ("226 Transfer done (but failed to
-    open directory)"); that wasn't tried.
+    and no lines. By its source vsftpd is one ("226 Transfer done (but failed
+    to open directory)"); that wasn't tried. If `snapshots/` is such a folder,
+    `prune` takes every pack for unused, and it or a later one deletes them:
+    before `prune` over FTP, see that `snapshots` lists every snapshot.
   - An FTP server whose lines have a form that is neither that of `ls` nor
     that of DOS, if suppaftp can't read them.
 

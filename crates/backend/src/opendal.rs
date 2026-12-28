@@ -13,7 +13,7 @@ use bytesize::ByteSize;
 use http::{Request, Response, StatusCode};
 use log::{error, trace, warn};
 use opendal::{
-    Buffer, Entry, EntryMode, HttpBody, HttpTransport, HttpTransporter, Metadata, OperationContext,
+    Buffer, Entry, HttpBody, HttpTransport, HttpTransporter, Metadata, OperationContext,
     blocking::{Operator, StdReader},
     layers::{
         ConcurrentLimitLayer, LoggingLayer, RetryEvent, RetryInterceptor, RetryLayer, ThrottleLayer,
@@ -461,10 +461,20 @@ impl OpenDALBackend {
 
     /// What is known of `config`, or `None` if it isn't there: `init` writes a
     /// new one then.
+    ///
+    /// An FTP server can show a folder that it can't read as an empty one, as
+    /// vsftpd does, so there the file itself is asked for, too.
     fn config(&self) -> opendal::Result<Option<Metadata>> {
         match self.operator.stat("config") {
             Err(err) if err.kind() == opendal::ErrorKind::NotFound => {
-                if self.is_missing("config")? {
+                let mut missing = self.is_missing("config")?;
+                if missing && self.is_ftp() {
+                    missing = match self.operator.read("config") {
+                        Err(err) if err.kind() == opendal::ErrorKind::NotFound => true,
+                        read => read.map(|_| false)?,
+                    };
+                }
+                if missing {
                     return Ok(None);
                 }
                 Err(opendal::Error::new(
@@ -472,9 +482,6 @@ impl OpenDALBackend {
                     "`config` was not found, but it may be there",
                 )
                 .set_source(err))
-            }
-            Ok(meta) if self.is_ftp() && meta.mode() == EntryMode::Unknown => {
-                Err(ftp_link("config"))
             }
             result => result.map(Some),
         }
@@ -1616,15 +1623,15 @@ mod tests {
         assert!(sized.is_err(), "got {sized:?}");
     }
 
-    /// BackOtter: an FTP server on this machine whose folders hold the lines
-    /// that `list` gives, and which refuses (550) those it gives none for; and
-    /// the commands it got.
+    /// BackOtter: an FTP server on this machine whose folders and files hold
+    /// the lines that `holds` gives, and which refuses (550) those it gives
+    /// none for; and the commands it got.
     fn ftp_server(
-        list: impl Fn(&str) -> Option<String> + Clone + Send + 'static,
+        holds: impl Fn(&str) -> Option<String> + Clone + Send + 'static,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
         fn serve(
             stream: TcpStream,
-            list: impl Fn(&str) -> Option<String>,
+            holds: impl Fn(&str) -> Option<String>,
             commands: &Mutex<Vec<String>>,
         ) -> std::io::Result<()> {
             let mut stream = BufReader::new(stream);
@@ -1643,8 +1650,8 @@ mod tests {
                         let port = data.local_addr()?.port();
                         format!("227 ready (127,0,0,1,{},{})", port / 256, port % 256)
                     }
-                    "LIST" => {
-                        if let Some(lines) = list(argument) {
+                    "LIST" | "RETR" => {
+                        if let Some(lines) = holds(argument) {
                             stream.get_mut().write_all(b"150 here it is\r\n")?;
                             data.accept()?.0.write_all(lines.as_bytes())?;
                             "226 done".to_string()
@@ -1654,7 +1661,6 @@ mod tests {
                             "550 no".to_string()
                         }
                     }
-                    "RETR" => "550 no".to_string(),
                     "CWD" => "250 done".to_string(),
                     _ => "200 done".to_string(),
                 };
@@ -1668,8 +1674,8 @@ mod tests {
         let got = commands.clone();
         _ = thread::spawn(move || {
             for stream in listener.incoming() {
-                let (list, got) = (list.clone(), got.clone());
-                _ = thread::spawn(move || serve(stream.unwrap(), list, &got));
+                let (holds, got) = (holds.clone(), got.clone());
+                _ = thread::spawn(move || serve(stream.unwrap(), holds, &got));
             }
         });
         (url, commands)
@@ -1736,9 +1742,12 @@ mod tests {
     /// `init` then writes nothing. It took it for missing, and wrote a new one.
     #[test]
     fn an_ftp_config_that_may_be_there_is_an_error() {
-        let init = |lines: Option<&str>| {
-            let lines = lines.map(ToString::to_string);
-            let (url, commands) = ftp_server(move |_| lines.clone());
+        let init = |lines: Option<&str>, config: Option<&str>| {
+            let [lines, config] = [lines, config].map(|holds| holds.map(ToString::to_string));
+            let (url, commands) = ftp_server(move |path| {
+                let holds = if path == "config" { &config } else { &lines };
+                holds.clone()
+            });
             let options = options([("endpoint", &url), ("retry", "off")]);
             let backend = OpenDALBackend::new("ftp", options).unwrap();
             let listed = backend.list(FileType::Config);
@@ -1754,33 +1763,49 @@ mod tests {
                 &ConfigOptions::default(),
             );
             assert!(made.is_err());
-            let commands = commands.lock().unwrap();
             let wrote = commands
+                .lock()
+                .unwrap()
                 .iter()
                 .any(|c| c.starts_with("MKD") || c.starts_with("STOR"));
             (listed, sized, wrote)
         };
-        for lines in [
-            Some("-rw-r--r--. 1 me me 7 Dec 28 2026 config\r\n"),
-            Some("-rw-r--r-- 1 me domain users 7 Dec 28 2026 config\r\n"),
-            Some("12-28-2026  03:19PM  7 config\r\n"),
-            Some("lrwxrwxrwx 1 me me 9 Dec 28 2026 config -> /away/config\r\n"),
-            None,
+        for (lines, config) in [
+            (Some("-rw-r--r--. 1 me me 7 Dec 28 2026 config\r\n"), None),
+            (
+                Some("-rw-r--r-- 1 me domain users 7 Dec 28 2026 config\r\n"),
+                None,
+            ),
+            (Some("12-28-2026  03:19PM  7 config\r\n"), None),
+            (None, None),
+            // The folder can't be read, and vsftpd shows it as an empty one.
+            (Some(""), Some("{}")),
         ] {
-            let (listed, sized, wrote) = init(lines);
+            let (listed, sized, wrote) = init(lines, config);
             assert!(listed.is_err(), "{lines:?}: {listed:?}");
             assert!(sized.is_err(), "{lines:?}: {sized:?}");
             assert!(!wrote, "{lines:?}");
         }
-        let (listed, sized, wrote) = init(Some("-rw-r--r-- 1 me me 7 Dec 28 2026 config\r\n"));
-        assert_eq!(listed.unwrap(), [Id::default()]);
-        assert_eq!(sized.unwrap(), [(Id::default(), 7)]);
-        assert!(!wrote);
+        // A link is one, too; the server follows it when it is read.
+        for (line, size) in [
+            ("-rw-r--r-- 1 me me 7 Dec 28 2026 config\r\n", 7),
+            (
+                "lrwxrwxrwx 1 me me 9 Dec 28 2026 config -> /away/config\r\n",
+                0,
+            ),
+        ] {
+            let (listed, sized, wrote) = init(Some(line), None);
+            assert_eq!(listed.unwrap(), [Id::default()]);
+            assert_eq!(sized.unwrap(), [(Id::default(), size)]);
+            assert!(!wrote, "{line}");
+        }
         // Without one `init` begins to write; this server takes nothing.
-        let (listed, sized, wrote) = init(Some("total 0\r\n"));
-        assert_eq!(listed.unwrap(), []);
-        assert_eq!(sized.unwrap(), []);
-        assert!(wrote);
+        for lines in ["", "total 0\r\n"] {
+            let (listed, sized, wrote) = init(Some(lines), None);
+            assert_eq!(listed.unwrap(), []);
+            assert_eq!(sized.unwrap(), []);
+            assert!(wrote);
+        }
     }
 
     /// BackOtter: a line of an FTP server that isn't understood is an error,
