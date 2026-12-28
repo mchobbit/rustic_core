@@ -13,7 +13,7 @@ use bytesize::ByteSize;
 use http::{Request, Response, StatusCode};
 use log::{error, trace, warn};
 use opendal::{
-    Buffer, Entry, HttpBody, HttpTransport, HttpTransporter, Metadata, OperationContext,
+    Buffer, Entry, EntryMode, HttpBody, HttpTransport, HttpTransporter, Metadata, OperationContext,
     blocking::{Operator, StdReader},
     layers::{
         ConcurrentLimitLayer, LoggingLayer, RetryEvent, RetryInterceptor, RetryLayer, ThrottleLayer,
@@ -397,12 +397,16 @@ impl OpenDALBackend {
                 // A folder's path ends with '/', but for a link to one, which
                 // isn't followed. 0.59.5's ipmfs calls folders files.
                 if path.ends_with('/') {
-                    // Some services give the folder itself, too.
-                    if !options.recursive && path != folder {
+                    // Some services give the folder itself, too, and FTP
+                    // servers `.` and `..`.
+                    let itself = path == folder || matches!(entry.name(), "./" | "../");
+                    if !options.recursive && !itself {
                         folders.push(path.to_string());
                     }
                 } else if entry.metadata().is_file() {
                     files.push(entry);
+                } else if self.is_ftp() && Id::parse_some(entry.name(), tpe).is_some() {
+                    return Err(failed(ftp_link(path)));
                 }
             }
         }
@@ -423,7 +427,7 @@ impl OpenDALBackend {
         folder: &str,
         options: &ListOptions,
     ) -> opendal::Result<Vec<opendal::Result<Entry>>> {
-        let ftp = self.operator.info().scheme() == "ftp";
+        let ftp = self.is_ftp();
         let list = || {
             let mut entries = Vec::new();
             for entry in self.lister.lister_options(folder, options.clone())? {
@@ -451,17 +455,42 @@ impl OpenDALBackend {
         .call()
     }
 
-    /// Whether `folder`, which was "not found", isn't there. An FTP server
+    fn is_ftp(&self) -> bool {
+        self.operator.info().scheme() == "ftp"
+    }
+
+    /// What is known of `config`, or `None` if it isn't there: `init` writes a
+    /// new one then.
+    fn config(&self) -> opendal::Result<Option<Metadata>> {
+        match self.operator.stat("config") {
+            Err(err) if err.kind() == opendal::ErrorKind::NotFound => {
+                if self.is_missing("config")? {
+                    return Ok(None);
+                }
+                Err(opendal::Error::new(
+                    opendal::ErrorKind::Unexpected,
+                    "`config` was not found, but it may be there",
+                )
+                .set_source(err))
+            }
+            Ok(meta) if self.is_ftp() && meta.mode() == EntryMode::Unknown => {
+                Err(ftp_link("config"))
+            }
+            result => result.map(Some),
+        }
+    }
+
+    /// Whether `path`, which was "not found", isn't there. An FTP server
     /// says "not found" (550) of a folder that it refuses, too, so there the
     /// folder above has to show it.
-    fn is_missing(&self, folder: &str) -> opendal::Result<bool> {
-        if self.operator.exists(folder)? {
+    fn is_missing(&self, path: &str) -> opendal::Result<bool> {
+        if self.operator.exists(path)? {
             return Ok(false);
         }
         // `exists` is false as well if the folder above is refused, or if the
-        // line for `folder` wasn't understood.
-        if self.operator.info().scheme() == "ftp" {
-            for entry in self.entries(get_parent(folder), &ListOptions::default())? {
+        // line for `path` wasn't understood.
+        if self.is_ftp() {
+            for entry in self.entries(get_parent(path), &ListOptions::default())? {
                 match entry {
                     Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(false),
                     entry => _ = entry?,
@@ -472,6 +501,15 @@ impl OpenDALBackend {
     }
 }
 
+/// BackOtter: the error for a repository file that is a link on an FTP server,
+/// which doesn't say what the link leads to.
+fn ftp_link(path: &str) -> opendal::Error {
+    opendal::Error::new(
+        opendal::ErrorKind::Unsupported,
+        format!("`{path}` is a link, which isn't supported over FTP"),
+    )
+}
+
 /// BackOtter: `entry` of `folder` on an FTP server, or an error if it is a
 /// line that wasn't understood. suppaftp 10.0.2 makes such a line a file that
 /// is called what the whole line says, for example where the group's name has
@@ -480,6 +518,10 @@ impl OpenDALBackend {
 /// Other lines, such as `total 8`, aren't entries. The folder itself and the
 /// one above it, which some servers list too, aren't needed.
 fn understood(entry: Entry, folder: &str) -> opendal::Result<Entry> {
+    // A folder or a link was understood.
+    if !entry.metadata().is_file() {
+        return Ok(entry);
+    }
     let path = entry.path();
     let line = path.strip_prefix(folder).unwrap_or(path);
     let starts_like = |form: &[&[u8]]| {
@@ -492,7 +534,13 @@ fn understood(entry: Entry, folder: &str) -> opendal::Result<Entry> {
     let (mode, digit): (&[u8], &[u8]) = (b"-rwxsStT", b"0123456789");
     let ls = [&[b"-dl", mode, mode, mode][..], &[mode; 6]].concat();
     let dos = [digit, digit, b"-", digit, digit, b"-", digit, digit];
-    if (starts_like(&ls) || starts_like(&dos)) && !line.ends_with(" .") && !line.ends_with(" ..") {
+    // A name can start with a date, too, so a time has to follow it.
+    let time = line.split_whitespace().nth(1).unwrap_or_default();
+    let time = time.starts_with(|c: char| c.is_ascii_digit()) && time.contains(':');
+    if (starts_like(&ls) || starts_like(&dos) && time)
+        && !line.ends_with(" .")
+        && !line.ends_with(" ..")
+    {
         return Err(opendal::Error::new(
             opendal::ErrorKind::Unexpected,
             format!("the FTP server's line `{line}` was not understood"),
@@ -539,7 +587,8 @@ impl ReadBackend for OpenDALBackend {
     fn list(&self, tpe: FileType) -> RusticResult<Vec<Id>> {
         trace!("listing tpe: {tpe:?}");
         if tpe == FileType::Config {
-            return Ok(if config_exists(self.operator.exists("config"))? {
+            let found = self.config().map(|config| config.is_some());
+            return Ok(if config_exists(found)? {
                 vec![Id::default()]
             } else {
                 Vec::new()
@@ -569,9 +618,9 @@ impl ReadBackend for OpenDALBackend {
 
         trace!("listing tpe: {tpe:?}");
         if tpe == FileType::Config {
-            return match self.operator.stat("config") {
-                Ok(meta) => Ok(vec![(Id::default(), length(&meta, "config", tpe).unwrap_or_default())]),
-                Err(err) if err.kind() == opendal::ErrorKind::NotFound => Ok(Vec::new()),
+            return match self.config() {
+                Ok(Some(meta)) => Ok(vec![(Id::default(), length(&meta, "config", tpe).unwrap_or_default())]),
+                Ok(None) => Ok(Vec::new()),
                 Err(err) => Err(err).map_err(|err|
                     RusticError::with_source(
                         ErrorKind::Backend,
@@ -798,6 +847,9 @@ mod tests {
         },
     };
     use rstest::rstest;
+    use rustic_core::{
+        ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+    };
     use serde::Deserialize;
     use std::{
         error::Error,
@@ -1322,6 +1374,27 @@ mod tests {
         assert_eq!(backend.list(FileType::Snapshot).unwrap(), []);
     }
 
+    /// BackOtter: `.` and `..` aren't gone into, and what is neither a file
+    /// nor a folder is left out, whatever its name.
+    #[test]
+    fn what_is_no_file_of_the_repository_is_left_out() {
+        let ids: [Id; 2] = std::array::from_fn(|_| Id::random());
+        let backend = lists(0, move |folder| {
+            assert!(!folder.contains("/."), "{folder}");
+            let around = ["./", "../"].map(|name| {
+                let path = format!("{folder}{name}");
+                Ok(oio::Entry::with(path, MetadataBuilder::dir().build()))
+            });
+            let mut answers = Vec::from(around);
+            let link = format!("{folder}{}", ids[1].to_hex().as_str());
+            let unknown = MetadataBuilder::unknown().build();
+            answers.push(Ok(oio::Entry::with(link, unknown)));
+            answers.push(Ok(file(folder, &ids[0])));
+            answers
+        });
+        assert_eq!(backend.list(FileType::Pack).unwrap(), [ids[0]]);
+    }
+
     /// BackOtter: Dropbox, which lists recursively by itself, page by page.
     /// opendal 0.59.5 takes any error for the last page, so when it was asked
     /// again the listing was at its end.
@@ -1617,7 +1690,12 @@ mod tests {
         let folder = |name| format!("drwxr-xr-x 2 me me 4096 Dec 28 2026 {name}\r\n");
         let pack = format!("-rw-r--r-- 1 me me 7 Dec 28 2026 {hex}\r\n");
 
-        let whole = backend(&[("data", folder("ab")), ("data/ab", pack)]);
+        // `.` and `..` lead to no folder of the repository.
+        let around = folder(".") + &folder("..");
+        let whole = backend(&[
+            ("data", format!("{around}{}", folder("ab"))),
+            ("data/ab", around + &pack),
+        ]);
         assert_eq!(whole.list_with_size(FileType::Pack).unwrap(), [(id, 7)]);
         let below = backend(&[("data", folder("ab"))]);
         assert!(below.list(FileType::Pack).is_err());
@@ -1629,6 +1707,15 @@ mod tests {
         assert!(all_refused.list_with_size(FileType::Pack).is_err());
         let missing = backend(&[("", folder("data"))]);
         assert_eq!(missing.list(FileType::Snapshot).unwrap(), []);
+
+        // A link that would be listed is an error, any other one isn't.
+        let link =
+            |name: &str| format!("lrwxrwxrwx 1 me me 9 Dec 28 2026 {name} -> /away/{name}\r\n");
+        let linked = backend(&[("snapshots", link(&hex)), ("index", link("latest"))]);
+        let err = linked.list(FileType::Snapshot).unwrap_err().to_string();
+        assert!(err.contains("is a link"), "{err}");
+        assert!(linked.list_with_size(FileType::Snapshot).is_err());
+        assert_eq!(linked.list(FileType::Index).unwrap(), []);
 
         // Nor if its line for the folder isn't understood.
         for line in [
@@ -1643,6 +1730,57 @@ mod tests {
             let err = refused.list(FileType::Snapshot).unwrap_err().to_string();
             assert!(err.contains(line), "{line}: {err}");
         }
+    }
+
+    /// BackOtter: a config that may be there on an FTP server is an error, and
+    /// `init` then writes nothing. It took it for missing, and wrote a new one.
+    #[test]
+    fn an_ftp_config_that_may_be_there_is_an_error() {
+        let init = |lines: Option<&str>| {
+            let lines = lines.map(ToString::to_string);
+            let (url, commands) = ftp_server(move |_| lines.clone());
+            let options = options([("endpoint", &url), ("retry", "off")]);
+            let backend = OpenDALBackend::new("ftp", options).unwrap();
+            let listed = backend.list(FileType::Config);
+            let sized = backend.list_with_size(FileType::Config);
+            let made = Repository::new(
+                &RepositoryOptions::default().no_cache(true),
+                &RepositoryBackends::new(Arc::new(backend), None),
+            )
+            .unwrap()
+            .init(
+                &Credentials::password("x"),
+                &KeyOptions::default(),
+                &ConfigOptions::default(),
+            );
+            assert!(made.is_err());
+            let commands = commands.lock().unwrap();
+            let wrote = commands
+                .iter()
+                .any(|c| c.starts_with("MKD") || c.starts_with("STOR"));
+            (listed, sized, wrote)
+        };
+        for lines in [
+            Some("-rw-r--r--. 1 me me 7 Dec 28 2026 config\r\n"),
+            Some("-rw-r--r-- 1 me domain users 7 Dec 28 2026 config\r\n"),
+            Some("12-28-2026  03:19PM  7 config\r\n"),
+            Some("lrwxrwxrwx 1 me me 9 Dec 28 2026 config -> /away/config\r\n"),
+            None,
+        ] {
+            let (listed, sized, wrote) = init(lines);
+            assert!(listed.is_err(), "{lines:?}: {listed:?}");
+            assert!(sized.is_err(), "{lines:?}: {sized:?}");
+            assert!(!wrote, "{lines:?}");
+        }
+        let (listed, sized, wrote) = init(Some("-rw-r--r-- 1 me me 7 Dec 28 2026 config\r\n"));
+        assert_eq!(listed.unwrap(), [Id::default()]);
+        assert_eq!(sized.unwrap(), [(Id::default(), 7)]);
+        assert!(!wrote);
+        // Without one `init` begins to write; this server takes nothing.
+        let (listed, sized, wrote) = init(Some("total 0\r\n"));
+        assert_eq!(listed.unwrap(), []);
+        assert_eq!(sized.unwrap(), []);
+        assert!(wrote);
     }
 
     /// BackOtter: a line of an FTP server that isn't understood is an error,
@@ -1667,6 +1805,15 @@ mod tests {
             whole.list_with_size(FileType::Snapshot).unwrap(),
             [(first, 7)]
         );
+        // Lines that are understood, of names that start with a date.
+        let whole = backend(format!(
+            "drwxr-xr-x 2 me me 4096 Dec 28 2026 12-28-2026\r\n\
+             drwxr-xr-x 2 me me 4096 Dec 28 2026 12-28-26 10:30\r\n\
+             -rw-r--r-- 1 me me 7 Dec 28 2026 12-28-2026\r\n\
+             -rw-r--r-- 1 me me 7 Dec 28 2026 01-02-26 notes.txt\r\n{}\r\n",
+            line(" 1 me me", &first)
+        ));
+        assert!(whole.is_missing("snapshots/").unwrap());
         for rest in [" 1 me domain users", "+ 1 me me", ". 1 me me"] {
             let (good, bad) = (line(" 1 me me", &first), line(rest, &second));
             let short = backend(format!("{good}\r\n{bad}\r\n"));

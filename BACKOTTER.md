@@ -2365,7 +2365,9 @@ Rust", below):
   beginning. Up to .17 opendal went on with the broken one, and over
   `opendal:fs` and Dropbox that could give a part of the files, or none, as
   if it were all; `prune` then deleted packs that were in use. And a folder
-  that an FTP server refuses with 550 is an error of the listing.
+  that an FTP server refuses with 550 is an error of the listing, and so is a
+  repository file there that is a link; `init` over FTP stops if it can't tell
+  whether there is a `config`.
 
 So rustic-bko still has to take rustic_backend from here, not from crates.io.
 The repository format, the nodes and what a restore writes are as in .17.
@@ -2405,7 +2407,8 @@ dropped in a rebase onto it:
     others), the backend goes through the folders itself: opendal 0.59.5's
     own recursion (`ServicerFlatLister`) asks without an end for a folder
     that is "not found". A folder is known by the `/` at the end of its path,
-    as 0.59.5's ipmfs calls folders files.
+    as 0.59.5's ipmfs calls folders files. `.` and `..`, which some FTP
+    servers list, aren't gone into.
   - A folder that is "not found" is looked up once more. If it is there, it
     was refused, and that is an error: an FTP server gives the same answer
     (550) for both. If an FTP server refuses the folder above as well, or that
@@ -2416,12 +2419,22 @@ dropped in a rebase onto it:
     or a `.` (SELinux) follows the mode. suppaftp makes it a file that is
     called what the whole line says, so a snapshot was left out, and a refused
     folder counted as missing. Such a line is known by its start: a mode as
-    `ls` writes it, or a date as DOS does. `total 8` is no error.
+    `ls` writes it, or a date and a time as DOS does. `total 8` is no error. A
+    file whose own name starts like that is one, though.
+  - Over FTP a `config` that is "not found" is confirmed in the same way.
+    `init` took a config that it couldn't see for missing, and wrote a new
+    one over it; now it stops before it writes anything.
+  - A repository file that is a link on an FTP server (an ID, or `config`) is
+    an error, as the server doesn't say whether what it leads to is there. A
+    link with an ID was left out without one. Links with other names still
+    are, and one to a folder below `data/` isn't followed.
 
   `a_broken_listing_starts_again`, `a_dropbox_page_that_fails_is_no_end`,
   `a_link_that_cannot_be_looked_up_is_an_error`,
   `a_folder_that_is_called_a_file_is_listed`,
   `an_ftp_folder_that_is_refused_is_an_error`,
+  `an_ftp_config_that_may_be_there_is_an_error`,
+  `what_is_no_file_of_the_repository_is_left_out`,
   `an_ftp_line_that_is_not_understood_is_an_error` and
   `a_page_that_is_not_there_is_an_error` fail, or never end, without them:
   run them before you drop any of it for a newer opendal.
