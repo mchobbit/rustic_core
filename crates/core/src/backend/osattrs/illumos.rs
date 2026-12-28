@@ -724,11 +724,13 @@ pub(super) fn restore_owner(path: &Path, node: &Node) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// The first of, each tried whatever the others gave:
+/// Each of these is tried whatever the others gave. The error is the one that
+/// failed, or one that holds them all ([`RestoreErrors`]), so that one the
+/// restore doesn't count never hides one it does:
 ///
 /// * the ZFS project: an [`Unsupported`] error on a file system without
 ///   one (a warning once per restore, not counted), or the ioctl's;
-/// * the attributes' metadata: the first that couldn't be set, else a
+/// * the attributes' metadata: all that couldn't be set, and a
 ///   [`SidUnmapped`] error about an owner or ACL entry that got nobody;
 /// * the system attributes' reset: as [`restore_file_flags`].
 pub(super) fn restore_attributes(
@@ -748,9 +750,13 @@ pub(super) fn restore_attributes(
     } else {
         Ok(())
     };
-    restore_zfs_project(path, node, known_bko)
-        .and(xattr_meta)
-        .and(flags)
+    let project = restore_zfs_project(path, node, known_bko);
+    RestoreErrors::result(
+        [project, xattr_meta, flags]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect(),
+    )
 }
 
 /// Takes the ACL off the file at `path`, and off each of its extended
@@ -1301,7 +1307,8 @@ fn read_xattr_meta(
 /// their metadata. One `node` has no value for (none was kept, or the
 /// restore left it out) is left alone, as is a file system without them.
 /// Each attribute's are tried even when another's failed; the error is the
-/// first failure, or a [`SidUnmapped`] one about an ACL entry.
+/// failure, or a [`SidUnmapped`] one about an owner or ACL entry, or one that
+/// holds them all ([`RestoreErrors`]).
 ///
 /// Its owner and group only with `owners`, as the file's own: not under
 /// `--no-ownership`, and one that was its file's owner's or group's follows
@@ -1328,7 +1335,7 @@ fn restore_xattr_meta(path: &Path, node: &Node, owners: bool) -> io::Result<()> 
     } else {
         None
     };
-    let (mut failed, mut unmapped) = (None, None);
+    let (mut errors, mut unmapped) = (Vec::new(), None);
     for (name, meta) in &metas {
         if !node
             .meta
@@ -1351,10 +1358,11 @@ fn restore_xattr_meta(path: &Path, node: &Node, owners: bool) -> io::Result<()> 
             (uid, gid)
         });
         if let Err(err) = restore_one_xattr_meta(&dir, path, name, meta, owner, &mut unmapped) {
-            _ = failed.get_or_insert(err);
+            errors.push(err);
         }
     }
-    failed.or(unmapped).map_or(Ok(()), Err)
+    errors.extend(unmapped);
+    RestoreErrors::result(errors)
 }
 
 /// Gives the attribute `name` in `dir`, the attribute directory of `path`,
@@ -1362,9 +1370,10 @@ fn restore_xattr_meta(path: &Path, node: &Node, owners: bool) -> io::Result<()> 
 /// left as they are), mode, ACL (after the mode, which rewrites it; without
 /// one, the trivial ACL of the mode, where it has another: [`strip_acl`]),
 /// then the times, last, as for the file itself. Each is tried even when one
-/// before it failed; the error is the first. A warning about a SID in the
-/// ACL that idmap couldn't map goes to `unmapped`. A change of owner refused
-/// to a restore not running as root is no error, as for the file itself.
+/// before it failed; the error is the failure, or one that holds them all. A
+/// warning about a SID in the ACL that idmap couldn't map goes to `unmapped`.
+/// A change of owner refused to a restore not running as root is no error, as
+/// for the file itself.
 fn restore_one_xattr_meta(
     dir: &File,
     path: &Path,
@@ -1434,7 +1443,12 @@ fn restore_one_xattr_meta(
     let times = check(unsafe { libc::utimensat(fd, n.as_ptr(), times.as_ptr(), 0) })
         .map(drop)
         .map_err(|err| path_error("utimensat", &at, &err));
-    owner.and(mode).and(acl).and(times)
+    RestoreErrors::result(
+        [owner, mode, acl, times]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -2192,6 +2206,55 @@ mod tests {
         assert!(!illumos_acl::is_trivial(
             &get_ace(AclOf::Path(&file)).unwrap()
         ));
+    }
+
+    /// A failure to restore one group of attributes doesn't hide another's:
+    /// the ZFS project's and the extended attributes' metadata's here, both
+    /// malformed, which needs no file system of a kind. Before, only the
+    /// project's was given, which may be one that isn't counted.
+    #[test]
+    fn restore_attributes_gives_every_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"").unwrap();
+        let mut node = file_node(0o644, 0, 0);
+        let attributes = &mut node.meta.generic_attributes;
+        attributes.set(ILLUMOS_ZFS_PROJECT, &"no project").unwrap();
+        attributes.set(ILLUMOS_XATTR_META, &"no metadata").unwrap();
+        let err = restore_attributes(&file, &node, false, false).unwrap_err();
+        let errors = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<RestoreErrors>());
+        assert_eq!(errors.map(|errors| errors.0.len()), Some(2), "{err}");
+    }
+
+    /// The same for two extended attributes: here two whose names a restore
+    /// refuses. Before, only the first's error was given.
+    #[test]
+    fn restore_xattr_meta_gives_every_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"").unwrap();
+        let mut node = file_node(0o644, 0, 0);
+        node.meta.extended_attributes = vec![xattr("..", b""), xattr("a/b", b"")];
+        let metas = BTreeMap::from([
+            ("..".to_string(), XattrMeta::default()),
+            ("a/b".to_string(), XattrMeta::default()),
+        ]);
+        node.meta
+            .generic_attributes
+            .set(ILLUMOS_XATTR_META, &metas)
+            .unwrap();
+        if attr_dir(&file).unwrap().is_none() {
+            eprintln!("no extended attributes in {}", dir.path().display());
+            return;
+        }
+        let err = restore_xattr_meta(&file, &node, false).unwrap_err();
+        assert_eq!(
+            err.to_string().matches("not restored on illumos").count(),
+            2,
+            "{err}"
+        );
     }
 
     /// ForkAudit1 G5-02: an attribute file whose metadata has no ACL loses

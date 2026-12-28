@@ -943,6 +943,11 @@ that either program restores what the other backed up.
   ioctls `'X'` 31 and 32 (`0x4008581f`, `0x80085820`) with an 8-byte struct
   of the flags, of which only inheritance (`0x20000000`) is used, and the
   project ID (checked on OmniOS r151058, with `truss` and `zfs project`).
+  A failure to set the attributes' metadata, or to reset the system
+  attributes, is warned about and counted beside it (up to
+  0.14.0+backotter.14 the project's warning hid both, and `--strict-exit`
+  could exit 0), and so is each failure of the attributes' metadata, not
+  the first alone.
 - **SIDs on illumos.** A file owned by a SID (a Windows user or group, as
   the SMB server and ZFS keep them) has an ephemeral uid or gid, which
   idmapd hands out when asked and forgets at a reboot: restored as a number
