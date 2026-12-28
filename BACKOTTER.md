@@ -2310,6 +2310,14 @@ backup through a nullfs mount of ZFS before OpenZFS 2.4 keeps a cleared
 archive flag (`freebsd.file_flags`, above, with what changes for older
 snapshots and for the first backup after the upgrade). The repository
 format is unchanged.
+0.14.0+backotter.15 is .14 with two fixes on illumos, both above. An ACL
+that a backup may not read (one that denies the user `read_acl`) is warned
+about and counted in `items_incomplete`, so with `--strict-exit` the backup
+exits 3; up to .14 the node said that the file had no ACL, without a
+warning. A restore warns too about an ACL that should come off but may not
+be read. And a restore gives every error of a file's attributes, not only
+the first, so that one that isn't counted no longer hides one that is. The
+repository format, the nodes and what a restore writes are as in .14.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
