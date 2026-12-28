@@ -1311,7 +1311,7 @@ mod tests {
             );
             (200, page)
         };
-        let (first, last) = (page(&ids[0], true), page(&ids[1], false));
+        let (first, second) = (page(&ids[0], true), page(&ids[1], false));
         let busy = (503, String::new());
         let list = |answers| {
             let (url, _) = server(answers);
@@ -1325,10 +1325,10 @@ mod tests {
                 .unwrap()
                 .list(FileType::Snapshot)
         };
-        assert_eq!(list(vec![first.clone(), last.clone()]).unwrap(), ids);
-        let again = vec![busy.clone(), first.clone(), last.clone()];
+        assert_eq!(list(vec![first.clone(), second.clone()]).unwrap(), ids);
+        let again = vec![busy.clone(), first.clone(), second.clone()];
         assert_eq!(list(again).unwrap(), ids);
-        let again = vec![first.clone(), busy.clone(), first.clone(), last];
+        let again = vec![first.clone(), busy.clone(), first.clone(), second];
         assert_eq!(list(again).unwrap(), ids);
         for answers in [vec![busy.clone()], vec![first, busy]] {
             let listed = list(answers);
