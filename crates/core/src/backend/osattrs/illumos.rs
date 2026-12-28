@@ -370,9 +370,8 @@ impl SidNamer {
             (node.meta.uid, false, ILLUMOS_OWNER_SID),
             (node.meta.gid, true, ILLUMOS_GROUP_SID),
         ] {
-            if let Some(sid) = id
-                .filter(|&id| id > illumos_acl::MAX_UID)
-                .and_then(|id| self.sid(id, group))
+            if let Some(id) = id.filter(|&id| id > illumos_acl::MAX_UID)
+                && let Some(sid) = self.sid(id, group)
             {
                 _ = node.meta.generic_attributes.set(attr, &sid);
             }
@@ -447,9 +446,8 @@ const ZFS_IOC_FSGETXATTR: u32 = 0x4008_581f; // _IORN('X', 31, 8)
 const ZFS_IOC_FSSETXATTR: u32 = 0x8008_5820; // _IOWN('X', 32, 8)
 
 fn zfs_xattr(f: &File, request: u32, zx: &mut ZfsXattr) -> io::Result<()> {
-    let request = libc::c_int::from_ne_bytes(request.to_ne_bytes());
     // SAFETY: both ioctls take a ZfsXattr.
-    check(unsafe { libc::ioctl(f.as_raw_fd(), request, ptr::from_mut(zx)) }).map(drop)
+    check(unsafe { libc::ioctl(f.as_raw_fd(), request.cast_signed(), ptr::from_mut(zx)) }).map(drop)
 }
 
 /// Opens the regular file or directory at `path`, of type `typ`, for its

@@ -278,7 +278,7 @@ pub(super) mod tests {
 
         fn read_at(&mut self, buf: &mut [u8], off: u64) -> io::Result<usize> {
             _ = self.call();
-            if self.interrupt && self.calls % 2 == 0 {
+            if self.interrupt && self.calls.is_multiple_of(2) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let Some(rest) = usize::try_from(off)

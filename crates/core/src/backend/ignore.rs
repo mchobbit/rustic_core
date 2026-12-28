@@ -214,7 +214,8 @@ impl LocalSource {
 
                 // exclude-if-present: skip directories containing a marker file
                 if !exclude_if_present.is_empty()
-                    && entry.file_type().is_some_and(|tpe| tpe.is_dir())
+                    && let Some(tpe) = entry.file_type()
+                    && tpe.is_dir()
                     && exclude_if_present
                         .iter()
                         .any(|file| walkdir::short_path(&entry.path().join(file)).exists())
@@ -540,10 +541,9 @@ impl Iterator for LocalSourceWalker {
             // it starts, and a restored one has nobody listening. So are
             // illumos' doors (skipped_type).
             #[cfg(unix)]
-            while let Some(Ok(entry)) = &next {
-                let Some(what) = entry.file_type().and_then(skipped_type) else {
-                    break;
-                };
+            while let Some(Ok(entry)) = &next
+                && let Some(what) = entry.file_type().and_then(skipped_type)
+            {
                 debug!("{} is {what}, ignoring", entry.path().display());
                 next = self.walker.next();
             }
@@ -565,10 +565,8 @@ impl Iterator for LocalSourceWalker {
                 item => item,
             }?;
             // BackOtter: ignore files the ignore crate couldn't read.
-            if let Some(entry) = next
-                .as_ref()
-                .ok()
-                .filter(|entry| entry.file_type().is_some_and(|t| t.is_dir()))
+            if let Ok(entry) = &next
+                && entry.file_type().is_some_and(|t| t.is_dir())
             {
                 let unread = unread_ignore_files(entry.path(), &self.ignore_files);
                 if !unread.is_empty() {

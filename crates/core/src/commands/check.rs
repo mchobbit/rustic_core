@@ -435,7 +435,9 @@ pub(crate) fn check_repository_with<S: Open>(
     let hot_be = &repo.be_hot;
     let raw_be = repo.dbe();
     let collector = CheckResultsCollector::default().log(true);
-    if let (false, Some(cache)) = (opts.trust_cache, &cache) {
+    if !opts.trust_cache
+        && let Some(cache) = &cache
+    {
         for file_type in [FileType::Snapshot, FileType::Index] {
             // list files in order to clean up the cache
             //

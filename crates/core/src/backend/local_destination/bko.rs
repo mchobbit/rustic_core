@@ -478,7 +478,7 @@ mod sparse_tests {
             );
             for at in [range.start, range.end] {
                 assert!(
-                    at == 0 || at == data.len() || (offset + at as u64) % block == 0,
+                    at == 0 || at == data.len() || (offset + at as u64).is_multiple_of(block),
                     "{writes:?}"
                 );
             }

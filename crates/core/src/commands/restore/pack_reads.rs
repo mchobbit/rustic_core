@@ -517,7 +517,7 @@ mod tests {
     }
 
     /// Longer than any test takes, and over at once.
-    const LONG: Duration = Duration::from_secs(3600);
+    const LONG: Duration = Duration::from_hours(1);
     const NONE: Duration = Duration::ZERO;
 
     /// All of a pack.

@@ -73,12 +73,12 @@ pub(crate) mod constants {
     pub(crate) const PACK_READ_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
     /// BackOtter: how long the restore waits for a backend that doesn't answer
     /// (a server that restarts, a network that is down).
-    pub(crate) const READ_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
+    pub(crate) const READ_PATIENCE: std::time::Duration = std::time::Duration::from_mins(5);
     /// BackOtter: how long nothing can be read from a backend that answers
     /// before each part left is tried once only (a server whose disk has
     /// failed), if [`PACK_READ_TRIES`] parts in a row failed. The blobs of
     /// the first two of them are read on until [`HOPELESS_PARTS`] did.
-    pub(crate) const READ_HOPE: std::time::Duration = std::time::Duration::from_secs(900);
+    pub(crate) const READ_HOPE: std::time::Duration = std::time::Duration::from_mins(15);
     /// BackOtter: see [`READ_HOPE`].
     pub(crate) const HOPELESS_PARTS: u32 = 20;
 }
@@ -889,9 +889,9 @@ fn restore_metadata(
             continue;
         }
         // Create hardlink directly, if this is one.
-        if let Some((key, canonical)) = hardlink_key(&node)
-            .and_then(|key| hardlink_candidates.get(&key).map(|name| (key, name)))
-            .filter(|(_, canonical)| *canonical != &path)
+        if let Some(key) = hardlink_key(&node)
+            && let Some(canonical) = hardlink_candidates.get(&key)
+            && canonical != &path
         {
             if unbroken.contains(canonical) {
                 error!(
@@ -1265,7 +1265,7 @@ fn set_metadata(
 ) -> bool {
     debug!("setting metadata for {}", path.display());
     // BackOtter: not a special file kept as it was (--exact).
-    if let Some(Err(err)) = create.then(|| dest.create_special(path, node)) {
+    if create && let Err(err) = dest.create_special(path, node) {
         warn!(
             "restore {}: creating special file failed: {err}",
             path.display()
@@ -1828,7 +1828,7 @@ impl RestorePlan {
 
         // Empty files which exists with correct size should always return Ok(Existing)!
         if file.meta.size == 0
-            && open_file
+            && let Some(meta) = open_file
                 .as_ref()
                 .map(std::fs::File::metadata)
                 .transpose()
@@ -1840,14 +1840,14 @@ impl RestorePlan {
                     )
                     .attach_context("path", name.display().to_string())
                 )?
-                .is_some_and(|meta| meta.len() == 0) {
+                && meta.len() == 0 {
                     // Empty file exists
                     return Ok(FileMatch::Existing);
                 }
 
-        if let Some(meta) = open_file
+        if !ignore_mtime
+            && let Some(meta) = open_file
                 .as_ref()
-                .filter(|_| !ignore_mtime)
                 .map(std::fs::File::metadata)
                 .transpose()
                 .map_err(|err|

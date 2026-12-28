@@ -216,7 +216,7 @@ pub(crate) fn fill(
         warn!("ignoring attributes of {}: {err}", path.display());
         incomplete = true;
     }
-    if let Some(Err(err)) = xattrs.then(|| passed_over(os::fill_xattr_meta(sys, node))) {
+    if xattrs && let Err(err) = passed_over(os::fill_xattr_meta(sys, node)) {
         warn!("ignoring attributes of {}: {err}", path.display());
         incomplete = true;
     }

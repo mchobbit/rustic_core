@@ -147,7 +147,9 @@ impl SnapshotModification {
 
 #[allow(clippy::ref_option)]
 fn set_check<T: PartialEq + Clone>(a: &mut T, b: &Option<T>) -> bool {
-    if let Some(b) = b.as_ref().filter(|b| *a != **b) {
+    if let Some(b) = b
+        && *a != *b
+    {
         *a = b.clone();
         return true;
     }

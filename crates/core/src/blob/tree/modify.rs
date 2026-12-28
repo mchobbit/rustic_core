@@ -54,7 +54,9 @@ pub trait Visitor {
         Ok(TreeAction::ProcessUnchangedTree(tree?))
     }
     fn process_node(&mut self, _path: &PathBuf, node: Node, _id: TreeId) -> NodeAction {
-        if let (true, Some(subtree)) = (node.is_dir(), node.subtree) {
+        if node.is_dir()
+            && let Some(subtree) = node.subtree
+        {
             NodeAction::VisitTree(subtree, node, false)
         } else {
             NodeAction::Node(node, false)
