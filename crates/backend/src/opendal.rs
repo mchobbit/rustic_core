@@ -263,9 +263,7 @@ impl OpenDALBackend {
             })?
             .filter_map(|entry| {
                 // Ignore not needed root path
-                if let Ok(e) = &entry
-                    && e.path() == "/"
-                {
+                if entry.as_ref().is_ok_and(|e| e.path() == "/") {
                     return None;
                 }
                 entry

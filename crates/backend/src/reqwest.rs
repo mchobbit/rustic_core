@@ -15,7 +15,7 @@ pub(super) mod constants {
 
     /// Default timeout for the client
     /// This is set to 10 minutes
-    pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_mins(10);
+    pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 }
 
 fn read_file_contents(log_name: &str, path: &str) -> RusticResult<Vec<u8>> {

@@ -509,16 +509,15 @@ mod tests {
             _ = every_json_mutation::<Vec<AclEntry>>(what, json, |acl| {
                 _ = nfs4_mode_from_acl(acl);
                 _ = nfs4_is_trivial(acl);
-                if let Some(p) = posix_owning_group_perms(acl)
-                    && p > POSIX_PERMS
-                {
+                if let Some(p) = posix_owning_group_perms(acl).filter(|&p| p > POSIX_PERMS) {
                     return Err(format!("owning group perms {p:#o}"));
                 }
                 for typ in [AclType::Access, AclType::Default, AclType::Nfs4] {
                     let mut attrs = GenericAttributes::default();
                     keep_acl(&FREEBSD, &mut attrs, typ, acl).map_err(|e| e.to_string())?;
-                    if let Some(kept) = attrs.get::<Vec<AclEntry>>(FREEBSD.attribute(typ))
-                        && kept.as_deref().ok() != Some(&acl[..])
+                    if let Some(kept) = attrs
+                        .get::<Vec<AclEntry>>(FREEBSD.attribute(typ))
+                        .filter(|kept| kept.as_deref().ok() != Some(&acl[..]))
                     {
                         return Err(format!("{typ:?} kept as {kept:?}"));
                     }

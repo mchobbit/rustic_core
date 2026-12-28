@@ -703,9 +703,7 @@ fn same_birth_time(now: &Node, node: &Node, lowered: bool) -> bool {
     if !lowered {
         return have == want;
     }
-    if let Some(mtime) = node.meta.mtime
-        && mtime < want
-    {
+    if let Some(mtime) = node.meta.mtime.filter(|&mtime| mtime < want) {
         want = mtime;
     }
     have <= want

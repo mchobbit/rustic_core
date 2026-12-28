@@ -688,8 +688,9 @@ mod tests {
 
         // One with holes that can't be opened for writing (not as root):
         // the error says so, and nothing changed.
-        if !nix::unistd::geteuid().is_root()
-            && let Some(ro) = sparse_file(dir.path(), "ro", len)
+        if let Some(ro) = (!nix::unistd::geteuid().is_root())
+            .then(|| sparse_file(dir.path(), "ro", len))
+            .flatten()
         {
             std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
             // --dry-run doesn't open it for writing, and can't tell.
@@ -1348,12 +1349,13 @@ mod tests {
     /// 64-bit glibc; unsigned on musl and Android.
     #[test]
     fn magic_is_f_types_low_32_bits() {
+        let signed = |magic: u32| i32::from_ne_bytes(magic.to_ne_bytes());
         for (name, want) in [
             ("bcachefs", BCACHEFS_SUPER_MAGIC),
             ("btrfs", BTRFS_SUPER_MAGIC),
             ("ZFS", ZFS_SUPER_MAGIC),
         ] {
-            assert_eq!(magic(i128::from(want.cast_signed())), want, "{name}: i32");
+            assert_eq!(magic(i128::from(signed(want))), want, "{name}: i32");
             assert_eq!(magic(i128::from(i64::from(want))), want, "{name}: i64");
             assert_eq!(
                 magic(i128::from(u64::from(want))),
@@ -1361,7 +1363,7 @@ mod tests {
                 "{name}: unsigned long"
             );
         }
-        assert!(BCACHEFS_SUPER_MAGIC.cast_signed() < 0 && BTRFS_SUPER_MAGIC.cast_signed() < 0);
+        assert!(signed(BCACHEFS_SUPER_MAGIC) < 0 && signed(BTRFS_SUPER_MAGIC) < 0);
     }
 
     /// `fstatfs(2)` of a file and `statfs(2)` of its directory name the same

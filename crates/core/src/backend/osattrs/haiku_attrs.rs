@@ -555,9 +555,7 @@ mod tests {
             let name = name.to_bytes();
             // Attribute::Create with O_TRUNC truncates an attribute inode,
             // and leaves small data as it is.
-            if let Some(a) = attrs.get_mut(name)
-                && a.own_inode
-            {
+            if let Some(a) = attrs.get_mut(name).filter(|a| a.own_inode) {
                 a.attr.value.clear();
             }
             // common_user_io: nothing more for 0 bytes.

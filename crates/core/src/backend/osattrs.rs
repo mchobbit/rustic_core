@@ -200,7 +200,7 @@ pub(crate) fn fill(path: &Path, node: &mut Node, m: &std::fs::Metadata, xattrs: 
         warn!("ignoring attributes of {}: {err}", path.display());
         incomplete = true;
     }
-    if xattrs && let Err(err) = os::fill_xattr_meta(sys, node) {
+    if let Some(Err(err)) = xattrs.then(|| os::fill_xattr_meta(sys, node)) {
         warn!("ignoring attributes of {}: {err}", path.display());
         incomplete = true;
     }

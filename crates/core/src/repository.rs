@@ -383,7 +383,7 @@ impl<S> Repository<S> {
         credentials: &Credentials,
         use_hot: bool,
     ) -> RusticResult<Repository<OpenStatus>> {
-        let config_id = if use_hot && let Some(be) = &self.be_hot {
+        let config_id = if let (true, Some(be)) = (use_hot, &self.be_hot) {
             self.config_id_with_backend(be)?
         } else {
             self.config_id()?
@@ -2125,10 +2125,10 @@ impl<S: IndexedFull> Repository<S> {
 /// there, as both resolve (symlinks, `..`, relative paths) where they can,
 /// or else as they are written.
 fn path_below(dir: &Path, path: &Path) -> Option<PathBuf> {
-    if let (Ok(d), Ok(p)) = (dir.canonicalize(), path.canonicalize())
-        && let Ok(rel) = p.strip_prefix(&d)
-    {
-        return Some(rel.to_path_buf());
+    if let (Ok(d), Ok(p)) = (dir.canonicalize(), path.canonicalize()) {
+        if let Ok(rel) = p.strip_prefix(&d) {
+            return Some(rel.to_path_buf());
+        }
     }
     path.strip_prefix(dir).ok().map(Path::to_path_buf)
 }

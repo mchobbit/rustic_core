@@ -76,8 +76,9 @@ impl ReadBackend for CachedBackend {
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         let list = self.be.list_with_size(tpe)?;
 
-        if tpe.is_cacheable()
-            && let Err(err) = self.cache.remove_not_in_list(tpe, &list)
+        if let Some(Err(err)) = tpe
+            .is_cacheable()
+            .then(|| self.cache.remove_not_in_list(tpe, &list))
         {
             warn!(
                 "Error in cache backend removing files {tpe:?}: {}",
@@ -119,8 +120,9 @@ impl ReadBackend for CachedBackend {
                 ),
             }
             let res = self.be.read_full(tpe, id);
-            if let Ok(data) = &res
-                && let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into())
+            if let Ok(Err(err)) = res
+                .as_ref()
+                .map(|data| self.cache.write_bytes(tpe, id, &data.clone().into()))
             {
                 warn!(
                     "Error in cache backend writing {tpe:?},{id}: {}",
@@ -395,8 +397,9 @@ impl Cache {
             .inspect(|r| {
                 if let Err(err) = r {
                     if err.depth() == 0
-                        && let Some(io_err) = err.io_error()
-                        && io_err.kind() == io::ErrorKind::NotFound
+                        && err
+                            .io_error()
+                            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::NotFound)
                     {
                         // ignore errors if root path doesn't exist => this should return an empty list without error
                         return;
@@ -440,8 +443,9 @@ impl Cache {
         let mut list_cache = self.list_with_size(tpe)?;
         // remove present files from the cache list
         for (id, size) in list {
-            if let Some(cached_size) = list_cache.remove(id)
-                && &cached_size != size
+            if list_cache
+                .remove(id)
+                .is_some_and(|cached_size| &cached_size != size)
             {
                 // remove cache files with non-matching size
                 self.remove(tpe, id)?;

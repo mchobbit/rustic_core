@@ -568,15 +568,19 @@ impl WriteBackend for LocalBackend {
         })?;
 
         // Replacing the config bypasses `remove`, so invoke its hook explicitly.
-        if replaces_existing_config
-            && let Some(command) = &self.post_delete_command
-            && let Err(err) = Self::call_command(tpe, id, &filename, command)
+        if let Some(Err(err)) = self
+            .post_delete_command
+            .as_ref()
+            .filter(|_| replaces_existing_config)
+            .map(|command| Self::call_command(tpe, id, &filename, command))
         {
             warn!("post-delete: {}", err.display_log());
         }
 
-        if let Some(command) = &self.post_create_command
-            && let Err(err) = Self::call_command(tpe, id, &filename, command)
+        if let Some(Err(err)) = self
+            .post_create_command
+            .as_ref()
+            .map(|command| Self::call_command(tpe, id, &filename, command))
         {
             warn!("post-create: {}", err.display_log());
         }
@@ -605,8 +609,10 @@ impl WriteBackend for LocalBackend {
             )
             .attach_context("path", filename.to_string_lossy())
         )?;
-        if let Some(command) = &self.post_delete_command
-            && let Err(err) = Self::call_command(tpe, id, &filename, command)
+        if let Some(Err(err)) = self
+            .post_delete_command
+            .as_ref()
+            .map(|command| Self::call_command(tpe, id, &filename, command))
         {
             warn!("post-delete: {}", err.display_log());
         }

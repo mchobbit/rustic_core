@@ -516,8 +516,10 @@ pub(super) fn fill_attributes(path: &Path, node: &mut Node, f: Option<&File>) ->
             node.meta
                 .generic_attributes
                 .set_number(LINUX_PROJECT_ID, file_projid(f, &attr));
-            if is_on(f, XFS_SUPER_MAGIC).unwrap_or(false)
-                && let Some(opts) = xfs_options(&attr, node.is_dir())
+            if let Some(opts) = is_on(f, XFS_SUPER_MAGIC)
+                .unwrap_or(false)
+                .then(|| xfs_options(&attr, node.is_dir()))
+                .flatten()
             {
                 node.meta
                     .generic_attributes
@@ -1421,11 +1423,11 @@ fn restore_project_id(path: &Path, node: &Node, known_bko: bool) -> io::Result<(
     let projid = match node.meta.generic_attributes.number(LINUX_PROJECT_ID) {
         None if !known_bko => return Ok(()),
         None | Some(0) => {
-            if matches!(node.node_type, NodeType::File | NodeType::Dir)
-                && is_bcachefs_path(path)
-                && let Err(err) = open_for_flags(path, &node.node_type, None)
-                    .and_then(|f| set_projid(path, &f, 0))
-            {
+            if let Some(Err(err)) = (matches!(node.node_type, NodeType::File | NodeType::Dir)
+                && is_bcachefs_path(path))
+            .then(|| {
+                open_for_flags(path, &node.node_type, None).and_then(|f| set_projid(path, &f, 0))
+            }) {
                 debug!("project ID 0 not restored on {}: {err}", path.display());
             }
             return Ok(());

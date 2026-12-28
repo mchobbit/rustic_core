@@ -32,6 +32,13 @@ use crate::{
     repository::{IndexedFull, Repository},
 };
 
+/// BackOtter: the error number of `io::ErrorKind::InvalidFilename`, which has
+/// no stable name before Rust 1.87.
+#[cfg(not(windows))]
+const NAME_TOO_LONG: i32 = libc::ENAMETOOLONG;
+#[cfg(windows)]
+const NAME_TOO_LONG: i32 = 206; // ERROR_FILENAME_EXCED_RANGE
+
 /// BackOtter: the existing directories whose XFS options came off before the
 /// restore put entries in them ([`XfsCleared::clear`]), by path in the
 /// snapshot ("" for the destination itself), with their target and the
@@ -82,13 +89,14 @@ impl XfsCleared {
 
     /// The late pass sets the options of the directory at `path`.
     pub(super) fn take(&mut self, path: &Path) {
-        if let Some((target, _)) = self.0.remove(path)
-            && let Some(pending) = XFS_PENDING
+        if let Some((target, _)) = self.0.remove(path) {
+            if let Some(pending) = XFS_PENDING
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_mut()
-        {
-            _ = pending.remove(&target);
+            {
+                _ = pending.remove(&target);
+            }
         }
     }
 
@@ -274,7 +282,7 @@ pub(super) fn remove_held(
     let gone = removed
         .as_ref()
         .map_or_else(|err| err.kind() == std::io::ErrorKind::NotFound, |()| true);
-    if gone && let Some((id, true)) = id {
+    if let (true, Some((id, true))) = (gone, id) {
         _ = replaced.0.insert(id);
     }
     (removed, held.put_back())
@@ -832,8 +840,9 @@ impl<'a> Prepare<'a> {
         let mut exists = exists;
         if self.may_alias && !exists && matches!(node.node_type, NodeType::Dir | NodeType::File) {
             let below = self.aliases.below_alias(target);
-            if let Ok(meta) = std::fs::symlink_metadata(walkdir::short_path(target))
-                && (below || self.no_symlink_to(target))
+            if let Some(meta) = std::fs::symlink_metadata(walkdir::short_path(target))
+                .ok()
+                .filter(|_| below || self.no_symlink_to(target))
             {
                 debug!("{} is there under another name", target.display());
                 let right_type = if node.is_dir() {
@@ -867,7 +876,7 @@ impl<'a> Prepare<'a> {
                 // BackOtter: past PATH_MAX, which no canonical path is given
                 // for (ENAMETOOLONG): each directory below the destination
                 // looked at, through a short path to it.
-                Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename => {
+                Err(err) if err.raw_os_error() == Some(NAME_TOO_LONG) => {
                     no_symlink_below(self.dest_path, rel)
                 }
                 Err(_) => false,
@@ -1044,7 +1053,7 @@ impl<'a> Prepare<'a> {
         let one =
             |other: &&PathBuf| (self.dest.path(other)).is_ok_and(|o| exact::same_file(&o, target));
         let own = !others.iter().any(one) || self.break_shared(path, node, target, &others);
-        if made && let Err(err) = std::fs::remove_file(sys) {
+        if let Some(Err(err)) = made.then(|| std::fs::remove_file(sys)) {
             warn!("restore {}: {err}", path.display());
         }
         own
@@ -1248,7 +1257,7 @@ impl<'a> Prepare<'a> {
                 // BackOtter: flags a file system only takes on an
                 // empty file (btrfs's no-copy-on-write) go on before
                 // the contents.
-                if !dry_run && let Err(err) = osattrs::prepare_file(target, node) {
+                if let Some(Err(err)) = (!dry_run).then(|| osattrs::prepare_file(target, node)) {
                     self.prepare_failed(path, &err);
                 }
             }
@@ -1277,8 +1286,9 @@ impl<'a> Prepare<'a> {
         if let Err(err) = put_back {
             self.put_back_failed(target, &err);
         }
-        if let Err(err) = removed
-            && err.kind() != std::io::ErrorKind::NotFound
+        if let Some(err) = removed
+            .err()
+            .filter(|err| err.kind() != std::io::ErrorKind::NotFound)
         {
             warn!(
                 "restore {}: another user's file, not replaced: {err}",
@@ -1291,8 +1301,9 @@ impl<'a> Prepare<'a> {
             self.prepare_failed(path, &err);
         }
         // Where somebody was faster, the restore's open is refused.
-        if let Err(err) = local_destination::create_private(target)
-            && err.kind() != std::io::ErrorKind::AlreadyExists
+        if let Some(err) = local_destination::create_private(target)
+            .err()
+            .filter(|err| err.kind() != std::io::ErrorKind::AlreadyExists)
         {
             // Made later, it wouldn't be private.
             error!("restore {}: not made anew: {err}", path.display());

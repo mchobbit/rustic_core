@@ -99,9 +99,7 @@ fn write_executable_script(path: &Path, content: &str) -> Result<()> {
         perms.set_mode(0o755);
         fs::set_permissions(path, perms)?;
 
-        if let Some(parent) = path.parent()
-            && let Ok(dir_file) = File::open(parent)
-        {
+        if let Some(Ok(dir_file)) = path.parent().map(File::open) {
             let _ = dir_file.sync_all();
         }
     }
@@ -120,9 +118,11 @@ fn parse_log_files(log_dir: &Path) -> Result<(usize, Vec<Vec<String>>)> {
         let path = entry.path();
 
         if path.is_file()
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.starts_with("warmup_")
-            && Path::new(name)
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("warmup_"))
+            && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
         {
@@ -356,9 +356,7 @@ sleep 0.2
         fs::set_permissions(&script_path, perms)?;
 
         // Sync the parent directory to ensure metadata changes are committed
-        if let Some(parent) = script_path.parent()
-            && let Ok(dir_file) = File::open(parent)
-        {
+        if let Some(Ok(dir_file)) = script_path.parent().map(File::open) {
             let _ = dir_file.sync_all();
         }
     }

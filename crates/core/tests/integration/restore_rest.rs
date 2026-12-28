@@ -99,7 +99,7 @@ fn answer(repo: &Path, faults: &Faults, stream: TcpStream) -> Result<()> {
         for entry in WalkDir::new(repo.join(path)) {
             let entry = entry?;
             if entry.file_type().is_file() {
-                let (name, size) = (entry.file_name().display(), entry.metadata()?.len());
+                let (name, size) = (entry.file_name().to_string_lossy(), entry.metadata()?.len());
                 list.push(format!(r#"{{"name":"{name}","size":{size}}}"#));
             }
         }
@@ -128,8 +128,9 @@ fn answer(repo: &Path, faults: &Faults, stream: TcpStream) -> Result<()> {
     if range.start > body.len() || status.starts_with("206") && range.is_empty() {
         (status, range) = ("416 Range Not Satisfiable", 0..0);
     }
-    if let (Some(pack), Some(half)) = (pack, &faults.half)
-        && half.lock().expect("no panic").insert(pack)
+    if pack
+        .zip(faults.half.as_ref())
+        .is_some_and(|(pack, half)| half.lock().expect("no panic").insert(pack))
     {
         range.end = range.start + range.len() / 2;
     }

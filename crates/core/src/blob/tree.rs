@@ -626,9 +626,7 @@ where
                 let ignored = self.overrides.as_ref().is_some_and(|overrides| {
                     matches!(overrides.matched(&path, false), Match::Ignore(_))
                 });
-                if self.recursive
-                    && let Some(id) = node.subtree
-                {
+                if let (true, Some(id)) = (self.recursive, node.subtree) {
                     self.path.push(node.name());
                     let be = self.be.clone();
                     let tree = match Tree::from_backend(&be, self.index, id) {

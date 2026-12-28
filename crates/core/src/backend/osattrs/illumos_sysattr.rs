@@ -217,7 +217,7 @@ impl<'a> View<'a> {
             return None;
         }
         // Two's complement, as the kernel's time_t.
-        let sec = be64(v.value, 4)?.cast_signed();
+        let sec = i64::from_ne_bytes(be64(v.value, 4)?.to_ne_bytes());
         let nsec = i32::try_from(be64(v.value, 12)?).ok()?;
         Timestamp::new(sec, nsec).ok()
     }
@@ -229,7 +229,7 @@ pub(super) fn crtime_nvlist(t: Timestamp) -> Vec<u8> {
     // Two's complement, as the kernel's time_t.
     encode(&[(
         "crtime",
-        Nv::Uint64Array(vec![sec.cast_unsigned(), nsec.into()]),
+        Nv::Uint64Array(vec![u64::from_ne_bytes(sec.to_ne_bytes()), nsec.into()]),
     )])
 }
 

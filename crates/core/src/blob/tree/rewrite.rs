@@ -86,9 +86,7 @@ impl Visitor for RewriteVisitor {
             NodeAction::Removed
         } else {
             let changed = self.node_modification.modify_node(&mut node) | self.all_trees;
-            if node.is_dir()
-                && let Some(subtree) = node.subtree
-            {
+            if let (true, Some(subtree)) = (node.is_dir(), node.subtree) {
                 NodeAction::VisitTree(subtree, node, changed)
             } else {
                 NodeAction::Node(node, changed)
@@ -100,9 +98,7 @@ impl Visitor for RewriteVisitor {
         let mut summary = Summary::default();
         summary.dirs += 1;
         for node in &tree.nodes {
-            if node.is_dir()
-                && let Some(subtree) = node.subtree
-            {
+            if let (true, Some(subtree)) = (node.is_dir(), node.subtree) {
                 let tree_summary = self
                     .summary
                     .get(&subtree)
