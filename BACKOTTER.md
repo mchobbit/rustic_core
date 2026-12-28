@@ -2350,7 +2350,11 @@ dropped in a rebase onto it:
   backend goes through the folders itself: opendal 0.57's own recursion
   leaves out a folder that it may not read (0.59.5 gives the error). Not
   covered, as upstream: a backup source on OpenDAL (`opendal:...`), which is
-  backed up as far as it could be listed, with a warning.
+  backed up as far as it could be listed, with a warning. Nor can the
+  backend see it where opendal takes "not found" for the end of the listing
+  itself, whatever the page: OneDrive, Azure Files and Data Lake, Dropbox
+  and Yandex Disk, with 0.59.5 too. The rest is then missing without an
+  error.
 
 ### Upstream fixes taken before 0.14.0
 
@@ -2526,6 +2530,10 @@ in 0.59.5 is there in 0.57:
   of a listing into the request as it is. If the root has a character that
   means something else there (`+`, `&`, `#`, `%`), a listing of more than
   one page can repeat a page or never end.
+- Over `opendal:fs` and `opendal:sftp` a repository file that is a symlink
+  isn't listed, nor what is in a folder below `data/` that is one: opendal
+  says neither file nor folder of it, and 0.59.5 asks again. A local
+  repository, without `opendal:`, never followed them.
 - Fixes for OneDrive (upload, listing, the root), pCloud and ipmfs (the
   root), and COS (an endpoint's port).
 

@@ -722,6 +722,8 @@ mod tests {
             .unwrap();
         let snapshots = repo.join("snapshots");
         fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o000)).unwrap();
+        // BackOtter: root may read it all the same.
+        let refused = fs::read_dir(&snapshots).is_err();
         let listed = backend.list(FileType::Snapshot);
         let sized = backend.list_with_size(FileType::Snapshot);
         fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o755)).unwrap();
@@ -732,8 +734,8 @@ mod tests {
         );
         fs::remove_dir_all(&repo).unwrap();
 
-        assert!(listed.is_err(), "got {listed:?}");
-        assert!(sized.is_err(), "got {sized:?}");
+        assert_eq!(listed.is_err(), refused, "got {listed:?}");
+        assert_eq!(sized.is_err(), refused, "got {sized:?}");
         assert!(
             missing.0.is_empty() && missing.1.is_empty(),
             "a missing folder lists nothing"
