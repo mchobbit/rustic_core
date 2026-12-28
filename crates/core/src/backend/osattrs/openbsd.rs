@@ -126,7 +126,9 @@ pub(super) fn restore_birthtime(_path: &Path, _node: &Node, _birth: Timestamp) -
 }
 
 /// Extended attributes have no metadata of their own here.
-pub(super) fn fill_xattr_meta(_path: &Path, _node: &mut Node) {}
+pub(super) fn fill_xattr_meta(_path: &Path, _node: &mut Node) -> io::Result<()> {
+    Ok(())
+}
 
 /// OpenBSD has no extended attributes: nothing reads them here, nor
 /// through the xattr crate, which has no OpenBSD backend.

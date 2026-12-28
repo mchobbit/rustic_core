@@ -136,6 +136,13 @@ that either program restores what the other backed up.
     off, since the source had none. An ACL that says a mode's rights in
     other entries, as OpenSolaris gave every file, is kept too: that costs
     a little space, never metadata.
+    An ACL the backup may not read (`EACCES`, `EPERM`: one that denies the
+    user `read_acl`) is warned about and counted in `items_incomplete`, as
+    `freebsd.acl_nfs4` above, and so is an extended attribute's; only a
+    file system without such ACLs (`ENOSYS`, `ENOTSUP`, `EINVAL`) is passed
+    over quietly. A restore warns about an ACL that should come off but may
+    not be read: it stays on the file. Up to 0.14.0+backotter.14 only the
+    debug log had any of these, and the node said the file had no ACL.
     Two kinds of file in a dataset that OpenZFS wrote on Linux with
     `acltype=posix` don't come back as they were there, as with earlier
     versions. One whose ACL is narrower than its mode (`chmod 644 f;

@@ -200,8 +200,9 @@ pub(crate) fn fill(path: &Path, node: &mut Node, m: &std::fs::Metadata, xattrs: 
         warn!("ignoring attributes of {}: {err}", path.display());
         incomplete = true;
     }
-    if xattrs {
-        os::fill_xattr_meta(sys, node);
+    if xattrs && let Err(err) = os::fill_xattr_meta(sys, node) {
+        warn!("ignoring attributes of {}: {err}", path.display());
+        incomplete = true;
     }
     // The birth time of every type of file, where the lstat has one (on
     // illumos it is in the system attribute view, which `fill_attributes`

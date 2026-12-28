@@ -141,7 +141,9 @@ pub(super) fn restore_birthtime(path: &Path, node: &Node, birth: Timestamp) -> i
 }
 
 /// Extended attributes have no metadata of their own here.
-pub(super) fn fill_xattr_meta(_path: &Path, _node: &mut Node) {}
+pub(super) fn fill_xattr_meta(_path: &Path, _node: &mut Node) -> io::Result<()> {
+    Ok(())
+}
 
 /// Extended attributes go through the xattr crate here.
 pub(super) fn xattrs(_path: &Path) -> io::Result<Vec<ExtendedAttribute>> {

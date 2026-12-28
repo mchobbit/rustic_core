@@ -1654,7 +1654,13 @@ pub(super) fn restore_birthtime(_path: &Path, _node: &Node, _birth: Timestamp) -
 }
 
 /// Extended attributes have no metadata of their own here.
-pub(super) fn fill_xattr_meta(_path: &Path, _node: &mut Node) {}
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature every system's module has"
+)]
+pub(super) fn fill_xattr_meta(_path: &Path, _node: &mut Node) -> io::Result<()> {
+    Ok(())
+}
 
 /// Extended attributes go through the xattr crate here.
 pub(super) fn xattrs(_path: &Path) -> io::Result<Vec<ExtendedAttribute>> {

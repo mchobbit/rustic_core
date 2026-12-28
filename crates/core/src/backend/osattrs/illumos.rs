@@ -186,13 +186,22 @@ fn set_ace(of: AclOf<'_>, entries: &[AceEntry]) -> io::Result<()> {
     Ok(())
 }
 
-/// Errors that mean the file system or the user can't have this kind of
-/// metadata, rather than that reading it failed.
-fn unsupported(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOSYS | libc::ENOTSUP | libc::EINVAL | libc::EPERM | libc::EACCES)
-    )
+/// The ACEs of `of`, or none on a file system without such ACLs.
+///
+/// # Errors
+///
+/// * If they couldn't be read, an ACL that the user may not read among them
+///   ([`illumos_acl::no_acls`]): with the call and the file.
+fn read_acl(of: AclOf<'_>) -> io::Result<Vec<AceEntry>> {
+    match get_ace(of) {
+        Err(err) if illumos_acl::no_acls(&err) => {
+            debug!("no ACL for {}: {err}", of.path().display());
+            Ok(Vec::new())
+        }
+        result => {
+            result.map_err(|err| path_error(&format!("{} ACE_GETACL", of.op()), of.path(), &err))
+        }
+    }
 }
 
 /// Opens the `SUNWattr_rw` view of the file at `path`, a regular file or
@@ -305,8 +314,9 @@ pub(super) fn file_flags(
 /// # Errors
 ///
 /// * If the ACL or the view couldn't be read (not: a file system without
-///   them). What could be read is recorded all the same; the backup warns
-///   with the error and counts the file as incomplete.
+///   them), or both ([`RestoreErrors`]). What could be read is recorded all
+///   the same; the backup warns with the error and counts the file as
+///   incomplete.
 pub(super) fn fill_attributes(path: &Path, node: &mut Node, f: Option<&File>) -> io::Result<()> {
     let mut sids = SidNamer::default();
     sids.owner(node);
@@ -323,21 +333,14 @@ pub(super) fn fill_attributes(path: &Path, node: &mut Node, f: Option<&File>) ->
     let acl = fill_acl(path, node, &mut sids);
     fill_zfs_project(path, node);
     sids.report(path);
-    acl.and(view)
+    RestoreErrors::result([acl, view].into_iter().filter_map(Result::err).collect())
 }
 
 fn fill_acl(path: &Path, node: &mut Node, sids: &mut SidNamer) -> io::Result<()> {
     if node.is_symlink() {
         return Ok(());
     }
-    let entries = match get_ace(AclOf::Path(path)) {
-        Ok(entries) => entries,
-        Err(err) if unsupported(&err) => {
-            debug!("no ACL for {}: {err}", path.display());
-            return Ok(());
-        }
-        Err(err) => return Err(path_error("acl ACE_GETACL", path, &err)),
-    };
+    let entries = read_acl(AclOf::Path(path))?;
     illumos_acl::record(node, entries, |acl| sids.aces(acl)).map_err(io::Error::other)
 }
 
@@ -808,22 +811,10 @@ fn clear_acl(of: AclOf<'_>, mode: u32, dir: bool) {
 /// its directory, and under `restricted` it fails. Setting an ACL sets the
 /// mode's permission bits to what it says, which are `mode`'s, and leaves
 /// the setuid, setgid and sticky bits. A file system without NFSv4 ACLs
-/// (UFS, tmpfs) is left alone.
+/// (UFS, tmpfs) is left alone. An ACL that may not be read stays, with an
+/// error: it may give access that the snapshot doesn't.
 fn strip_acl(of: AclOf<'_>, mode: u32, dir: bool) -> io::Result<()> {
-    let entries = match get_ace(of) {
-        Ok(entries) => entries,
-        Err(err) if unsupported(&err) => {
-            debug!("no ACL for {}: {err}", of.path().display());
-            return Ok(());
-        }
-        Err(err) => {
-            return Err(path_error(
-                &format!("{} ACE_GETACL", of.op()),
-                of.path(),
-                &err,
-            ));
-        }
-    };
+    let entries = read_acl(of)?;
     if entries.is_empty() || illumos_acl::is_trivial(&entries) {
         return Ok(());
     }
@@ -1206,40 +1197,55 @@ fn attr_path(path: &Path, name: &str) -> PathBuf {
 
 /// Records the owner, group, mode, times and ACL of each extended attribute
 /// of the file at `path`, a regular file or directory. An attribute that
-/// can't be read is left out, as its value is; an ACL that can't be read
-/// too.
-pub(super) fn fill_xattr_meta(path: &Path, node: &mut Node) {
+/// can't be read is left out, as its value is, which the backup warns about.
+///
+/// # Errors
+///
+/// * If the ACL of an attribute that can be opened couldn't be read: each
+///   such error ([`RestoreErrors`]). The rest of its metadata is recorded.
+pub(super) fn fill_xattr_meta(path: &Path, node: &mut Node) -> io::Result<()> {
     let dir = match attr_dir(path) {
         Ok(Some(dir)) => dir,
-        Ok(None) => return,
+        Ok(None) => return Ok(()),
         Err(err) => {
             debug!("no extended attributes for {}: {err}", path.display());
-            return;
+            return Ok(());
         }
     };
     let names = match attr_names(&dir) {
         Ok(names) => names,
         Err(err) => {
             debug!("no extended attributes for {}: {err}", path.display());
-            return;
+            return Ok(());
         }
     };
     let mut sids = SidNamer::default();
+    let mut errors = Vec::new();
     let metas: BTreeMap<_, _> = names
         .iter()
         .filter_map(|name| {
-            read_xattr_meta(&dir, path, name, &mut sids).map(|meta| (node_name(name), meta))
+            read_xattr_meta(&dir, path, name, &mut sids, &mut errors)
+                .map(|meta| (node_name(name), meta))
         })
         .collect();
     if !metas.is_empty() {
         _ = node.meta.generic_attributes.set(ILLUMOS_XATTR_META, &metas);
     }
     sids.report(path);
+    RestoreErrors::result(errors)
 }
 
 /// The metadata of the attribute `name` in `dir`, the attribute directory
-/// of `path`, if it can be read.
-fn read_xattr_meta(dir: &File, path: &Path, name: &CStr, sids: &mut SidNamer) -> Option<XattrMeta> {
+/// of `path`, if it can be read. The error of an ACL that can't be read goes
+/// to `errors`; not one that opening the attribute gives, as reading its
+/// value gives that too.
+fn read_xattr_meta(
+    dir: &File,
+    path: &Path,
+    name: &CStr,
+    sids: &mut SidNamer,
+    errors: &mut Vec<io::Error>,
+) -> Option<XattrMeta> {
     let at = attr_path(path, &node_name(name));
     let mut st = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: name is a C string, st a stat buffer.
@@ -1279,12 +1285,13 @@ fn read_xattr_meta(dir: &File, path: &Path, name: &CStr, sids: &mut SidNamer) ->
         atime: time(st.st_atime, st.st_atime_nsec)?,
         acl: Vec::new(),
     };
-    match open_attr(dir, name, libc::O_RDONLY | libc::O_NONBLOCK)
-        .and_then(|f| get_ace(AclOf::File(&f, &at)))
-    {
-        Ok(entries) => {
-            meta.acl = illumos_acl::recorded(entries, meta.mode, false, |acl| sids.aces(acl));
-        }
+    match open_attr(dir, name, libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(f) => match read_acl(AclOf::File(&f, &at)) {
+            Ok(entries) => {
+                meta.acl = illumos_acl::recorded(entries, meta.mode, false, |acl| sids.aces(acl));
+            }
+            Err(err) => errors.push(err),
+        },
         Err(err) => debug!("no ACL for {}: {err}", at.display()),
     }
     Some(meta)
@@ -1592,7 +1599,7 @@ mod tests {
             [xattr("caf\u{fffd}", b"latin-1"), xattr("plain", b"p")]
         );
         let mut node = file_node(0o644, 0, 0);
-        fill_xattr_meta(&file, &mut node);
+        fill_xattr_meta(&file, &mut node).unwrap();
         let metas = node
             .meta
             .generic_attributes
@@ -1937,7 +1944,7 @@ mod tests {
         // The backup keeps both SIDs beside the numbers.
         let mut node = file_node(0o644, 0, 0);
         node.meta.extended_attributes = attrs.to_vec();
-        fill_xattr_meta(&file, &mut node);
+        fill_xattr_meta(&file, &mut node).unwrap();
         let mut metas = node
             .meta
             .generic_attributes

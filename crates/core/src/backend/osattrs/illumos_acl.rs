@@ -49,6 +49,18 @@ const fn is_zero(v: &u16) -> bool {
     *v == 0
 }
 
+/// Errors reading an ACL that mean the file system has no such ACLs, rather
+/// than that reading it failed. A refusal (`EACCES` where the ACL denies the
+/// user `read_acl`, `EPERM`) is not among them: such an ACL is there, and
+/// whoever can't read it says so.
+#[cfg(unix)]
+pub(super) fn no_acls(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::ENOTSUP | libc::EINVAL)
+    )
+}
+
 /// One ACE of an illumos ACL (`ace_t`), as BackOtter's restic keeps it: ids
 /// are numeric, as the file's owner and group are, but an ACE for a SID (an
 /// ephemeral id, [`names_sid`]) has the SID too, which a restore maps to the
@@ -315,6 +327,20 @@ mod tests {
         backend::node::{Metadata, NodeType},
         crypto::hasher::hash,
     };
+
+    /// Only a file system without ACLs is passed over: an ACL that may not be
+    /// read is an error, not "no ACL".
+    #[test]
+    #[cfg(unix)]
+    fn a_refused_acl_read_is_an_error() {
+        let no_acls = |code| no_acls(&std::io::Error::from_raw_os_error(code));
+        for code in [libc::ENOSYS, libc::ENOTSUP, libc::EINVAL] {
+            assert!(no_acls(code), "{code}");
+        }
+        for code in [libc::EACCES, libc::EPERM, libc::EIO] {
+            assert!(!no_acls(code), "{code}");
+        }
+    }
 
     /// ForkAudit1 G5-02: the trivial ACL of a mode, as illumos'
     /// `acl_trivial_create()` builds it (`ls -V` of new files on OmniOS).
