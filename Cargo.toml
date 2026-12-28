@@ -29,7 +29,7 @@ opendal-service-azfile = { path = "vendor/opendal-service-azfile" }
 quick-xml = { path = "vendor/quick-xml" }
 
 [workspace.package]
-rust-version = "1.91.0"
+rust-version = "1.85.0" # BackOtter: Debian 13's (BACKOTTER.md, "Rust 1.85")
 
 [workspace.dependencies]
 # Internal Dependencies
