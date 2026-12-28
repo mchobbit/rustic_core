@@ -355,6 +355,62 @@ impl OpenDALBackend {
     }
 }
 
+/// BackOtter: what `list` and `list_with_size` list.
+impl OpenDALBackend {
+    /// The files in the folder of `tpe` and in those below it: all of them, or
+    /// an error; none if it isn't there.
+    ///
+    /// A service that can't list recursively is listed folder by folder here.
+    /// opendal would do that by itself, but 0.57 leaves out a folder that it
+    /// may not read, with only a line in the log.
+    fn files(&self, tpe: FileType) -> RusticResult<Vec<Entry>> {
+        let options = ListOptions {
+            recursive: self.operator.info().native_capability().list_with_recursive,
+            ..Default::default()
+        };
+        let mut folders = vec![tpe.dirname().to_string() + "/"];
+        let mut files = Vec::new();
+        while let Some(folder) = folders.pop() {
+            let lister = match self.operator.lister_options(&folder, options.clone()) {
+                Err(err) if err.kind() == opendal::ErrorKind::NotFound => continue,
+                lister => lister.map_err(|err| {
+                    RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
+                        .attach_context("type", tpe.to_string())
+                })?,
+            };
+            let mut begun = false;
+            for entry in lister {
+                // An error ends opendal's listing. So "not found" is the
+                // folder, if it comes first; a file that goes meanwhile is
+                // left out by opendal.
+                let entry = match listed(entry, tpe) {
+                    Some(entry) => entry?,
+                    None if !begun => break,
+                    None => {
+                        return Err(RusticError::new(
+                            ErrorKind::Backend,
+                            "Listing `{type}` broke off: the rest was not found.",
+                        )
+                        .attach_context("type", tpe.to_string()));
+                    }
+                };
+                begun = true;
+                let path = entry.path();
+                if entry.metadata().is_file() {
+                    files.push(entry);
+                } else if entry.metadata().is_dir()
+                    && !options.recursive
+                    // not the folder itself, which some services give too
+                    && path != folder
+                {
+                    folders.push(path.to_string());
+                }
+            }
+        }
+        Ok(files)
+    }
+}
+
 /// One entry of a listing: `None` where it is not there, and the error
 /// otherwise, so a listing that could not be read whole, such as a refused
 /// or failed page, fails rather than coming back short
@@ -400,32 +456,11 @@ impl ReadBackend for OpenDALBackend {
             });
         }
 
-        let path = tpe.dirname().to_string() + "/";
-        let list_options = ListOptions {
-            recursive: true,
-            ..Default::default()
-        };
-
-        let lister = self
-            .operator
-            .lister_options(&path, list_options)
-            .map_err(|err| {
-                RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
-                    .attach_context("type", tpe.to_string())
-            })?;
-        lister
-            .filter_map(|r| {
-                let entry = match listed(r, tpe)? {
-                    Ok(entry) => entry,
-                    Err(err) => return Some(Err(err)),
-                };
-                let metadata = entry.metadata();
-                if !metadata.is_file() {
-                    return None;
-                }
-                Id::parse_some(entry.name(), tpe).map(Ok)
-            })
-            .collect()
+        Ok(self
+            .files(tpe)?
+            .iter()
+            .filter_map(|entry| Id::parse_some(entry.name(), tpe))
+            .collect())
     }
 
     /// Lists all files with their size of the given type.
@@ -458,34 +493,16 @@ impl ReadBackend for OpenDALBackend {
             };
         }
 
-        let path = tpe.dirname().to_string() + "/";
-        let list_options = ListOptions {
-            recursive: true,
-            ..Default::default()
-        };
-        let lister = self
-            .operator
-            .lister_options(&path, list_options)
-            .map_err(|err| {
-                RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
-                    .attach_context("type", tpe.to_string())
-            })?;
-        lister
-            .filter_map(|r| {
-                let entry = match listed(r, tpe)? {
-                    Ok(entry) => entry,
-                    Err(err) => return Some(Err(err)),
-                };
-                let metadata = entry.metadata();
-                if !metadata.is_file() {
-                    return None;
-                }
+        Ok(self
+            .files(tpe)?
+            .iter()
+            .filter_map(|entry| {
                 let name = entry.name();
                 let id = Id::parse_some(name, tpe)?;
-                let length = length(metadata, name, tpe)?;
-                Some(Ok((id, length)))
+                let length = length(entry.metadata(), name, tpe)?;
+                Some((id, length))
             })
-            .collect()
+            .collect())
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
@@ -1010,6 +1027,77 @@ mod tests {
         let err = azblob(&url, "off").list(FileType::Snapshot).unwrap_err();
         assert!(err.to_string().contains("busy"), "{err}");
         assert_eq!(given.load(Ordering::SeqCst), 1);
+    }
+
+    /// BackOtter: a folder that may not be read is an error, though opendal
+    /// 0.57's own recursion leaves it out: `prune` would take every pack for unused.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_may_not_be_read_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rustic-opendal-refused-{}", Id::random()));
+        let root = dir.to_str().unwrap();
+        let backend = OpenDALBackend::new("fs", options([("root", root)])).unwrap();
+        backend.create().unwrap();
+        for (tpe, folder) in [
+            (FileType::Snapshot, "snapshots"),
+            (FileType::Pack, "data/ab"),
+        ] {
+            let folder = dir.join(folder);
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+            // root may read it all the same
+            let refused = fs::read_dir(&folder).is_err();
+            let (listed, sized) = (backend.list(tpe), backend.list_with_size(tpe));
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(listed.is_err(), refused, "got {listed:?}");
+            assert_eq!(sized.is_err(), refused, "got {sized:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// BackOtter: "not found" is a folder that isn't there, but the end of a
+    /// listing that had begun is an error.
+    #[test]
+    fn a_page_that_is_not_there_is_an_error() {
+        let id = Id::random();
+        let (url, _) = server(vec![(200, azblob_page(&id, "more")), (404, String::new())]);
+        let listed = azblob(&url, "off").list(FileType::Snapshot);
+        assert!(listed.is_err(), "got {listed:?}");
+        let (url, _) = server(vec![(404, String::new())]);
+        let listed = azblob(&url, "off").list(FileType::Snapshot);
+        assert_eq!(listed.unwrap(), []);
+    }
+
+    /// BackOtter: packs are found in all their folders, and what isn't one is
+    /// left out.
+    #[test]
+    fn packs_are_listed_in_every_folder() {
+        let dir = std::env::temp_dir().join(format!("rustic-opendal-packs-{}", Id::random()));
+        let root = dir.to_str().unwrap();
+        let backend = OpenDALBackend::new("fs", options([("root", root)])).unwrap();
+        assert_eq!(backend.list(FileType::Pack).unwrap(), []);
+        backend.create().unwrap();
+        assert_eq!(backend.list(FileType::Pack).unwrap(), []);
+        let mut packs: Vec<_> = (0u32..20).map(|n| (Id::random(), n)).collect();
+        for (id, n) in &packs {
+            let contents = Bytes::from(vec![0; *n as usize]);
+            backend
+                .write_bytes(FileType::Pack, id, false, contents.into())
+                .unwrap();
+        }
+        fs::write(dir.join("data/note"), "no pack").unwrap();
+        let (mut listed, mut sized) = (
+            backend.list(FileType::Pack).unwrap(),
+            backend.list_with_size(FileType::Pack).unwrap(),
+        );
+        let snapshots = backend.list(FileType::Snapshot);
+        fs::remove_dir_all(&dir).unwrap();
+        packs.sort_unstable();
+        listed.sort_unstable();
+        sized.sort_unstable();
+        assert_eq!(listed, packs.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        assert_eq!(sized, packs);
+        assert_eq!(snapshots.unwrap(), []);
     }
 
     #[test]
