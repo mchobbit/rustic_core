@@ -96,11 +96,26 @@ impl HttpFetch for TryAgainLater {
     }
 }
 
+/// BackOtter (RUSTSEC-2026-0271): whether `text`, sent to an FTP server,
+/// would end the command it is in and start another. suppaftp 8, which
+/// opendal 0.57 has, sends it as it is; suppaftp 10 refuses it.
+fn breaks_the_line(text: &str) -> bool {
+    text.contains(['\r', '\n'])
+}
+
 /// BackOtter: refuses the options in `options` that the service `scheme`
 /// must not be given. opendal takes the scheme and the names in any case.
 fn refuse_options(scheme: &str, options: &BTreeMap<String, String>) -> RusticResult<()> {
     let scheme = scheme.to_lowercase();
-    for option in options.keys() {
+    for (option, value) in options {
+        // Said without the value, which may be the password.
+        if scheme == "ftp" && breaks_the_line(value) {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "The FTP option `{option}` has a line break in it. What follows would be an FTP command of its own.",
+            )
+            .attach_context("option", option.as_str()));
+        }
         // New in opendal 0.58: 0.57 would ignore it.
         if scheme == "s3" && ["profile", "aws_profile"].contains(&&*option.to_lowercase()) {
             return Err(RusticError::new(
@@ -852,6 +867,50 @@ mod tests {
         }
     }
 
+    /// BackOtter (RUSTSEC-2026-0271): no option starts an FTP command of its
+    /// own, and the error doesn't show the password.
+    #[test]
+    fn an_ftp_option_with_a_line_break_is_refused() {
+        let ftp = |scheme: &str, option: &str, value: &str| {
+            let options = options([("endpoint", "ftp://127.0.0.1:1"), (option, value)]);
+            OpenDALBackend::new(scheme, options)
+        };
+        assert!(ftp("ftp", "password", "secret, with spaces").is_ok());
+        for (scheme, option) in [
+            ("ftp", "root"),
+            ("ftp", "user"),
+            ("ftp", "password"),
+            ("FTP", "PassWord"),
+        ] {
+            for value in [
+                "secret\r\nDELE x",
+                "secret\nDELE x",
+                "secret\rDELE x",
+                "secret\n",
+            ] {
+                let err = ftp(scheme, option, value).unwrap_err().to_string();
+                assert!(err.contains("line break") && err.contains(option), "{err}");
+                assert!(!err.contains("secret") && !err.contains("DELE"), "{err}");
+            }
+        }
+        // Elsewhere a line break is no command.
+        let memory = options([("root", "a\nb")]);
+        assert!(OpenDALBackend::new("memory", memory).is_ok());
+    }
+
+    /// BackOtter (RUSTSEC-2026-0271): nor does the name of a file that a
+    /// backup reads over FTP. Nothing is sent, so no server is needed.
+    #[test]
+    fn an_ftp_name_with_a_line_break_is_not_opened() {
+        let options = options([("endpoint", "ftp://127.0.0.1:1"), ("retry", "off")]);
+        let backend = Arc::new(OpenDALBackend::new("ftp", options).unwrap());
+        let open = |name: &str| OpenFile(backend.clone(), name.to_string()).open();
+        let err = open("a\rDELE b").err().unwrap().to_string();
+        assert!(err.contains("line break"), "{err}");
+        let err = open("a").err().unwrap().to_string();
+        assert!(!err.contains("line break"), "{err}");
+    }
+
     /// BackOtter: every service that Cargo.toml turns on is there. Most want
     /// options, and say so; one left out has no such scheme.
     #[test]
@@ -1140,6 +1199,13 @@ impl ReadSourceOpen for OpenFile {
     /// * If the file could not be opened.
     fn open(self) -> RusticResult<Self::Reader> {
         let path = self.1;
+        if breaks_the_line(&path) && self.0.operator.info().scheme() == "ftp" {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Refused to open `{path}` over FTP: its name has a line break in it. What follows would be an FTP command of its own.",
+            )
+            .attach_context("path", path.escape_debug().to_string()));
+        }
 
         let reader = || self.0.operator.reader(&path)?.into_std_read(..);
 
