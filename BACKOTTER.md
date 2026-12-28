@@ -2293,6 +2293,11 @@ repository format is unchanged.
 0.14.0+backotter.13 is .12 with one fix: a restore as root gets past
 another user's file in a sticky directory that others may write in (above).
 The repository format, the nodes and every other restore are as in .12.
+0.14.0+backotter.14 is .13 with one fix: on FreeBSD and MidnightBSD, a
+backup through a nullfs mount of ZFS before OpenZFS 2.4 keeps a cleared
+archive flag (`freebsd.file_flags`, above, with what changes for older
+snapshots and for the first backup after the upgrade). The repository
+format is unchanged.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
