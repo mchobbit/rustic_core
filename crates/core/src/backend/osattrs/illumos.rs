@@ -33,7 +33,7 @@ use log::{debug, warn};
 
 use super::{
     NATIVE_XATTR_MAX, RestoreErrors, SidUnmapped, Unsupported, XattrErrors, XattrsRead,
-    acl_set_error, c_path, check,
+    acl_read_error, acl_set_error, c_path, check,
     illumos_acl::{self, AceEntry, NOBODY},
     illumos_idmap,
     illumos_project::ZfsProject,
@@ -191,16 +191,16 @@ fn set_ace(of: AclOf<'_>, entries: &[AceEntry]) -> io::Result<()> {
 /// # Errors
 ///
 /// * If they couldn't be read, an ACL that the user may not read among them
-///   ([`illumos_acl::no_acls`]): with the call and the file.
+///   ([`illumos_acl::no_acls`], [`acl_read_error`]): with the call and the
+///   file.
 fn read_acl(of: AclOf<'_>) -> io::Result<Vec<AceEntry>> {
     match get_ace(of) {
         Err(err) if illumos_acl::no_acls(&err) => {
             debug!("no ACL for {}: {err}", of.path().display());
             Ok(Vec::new())
         }
-        result => {
-            result.map_err(|err| path_error(&format!("{} ACE_GETACL", of.op()), of.path(), &err))
-        }
+        result => result
+            .map_err(|err| acl_read_error(&format!("{} ACE_GETACL", of.op()), of.path(), &err)),
     }
 }
 

@@ -54,6 +54,39 @@ fn path_error_keeps_the_errno() {
     )));
 }
 
+// `restore --exact` passes over an ACL that the user may not read, alone or
+// among other errors, and over nothing else. A backup is told of each: the
+// error reads and counts as any other.
+#[test]
+#[cfg(unix)]
+fn only_a_refused_acl_is_passed_over() {
+    let acl = |code| acl_read_error("acl", Path::new("f"), &io::Error::from_raw_os_error(code));
+    let plain = |code| path_error("read", Path::new("f"), &io::Error::from_raw_os_error(code));
+    for code in [libc::EACCES, libc::EPERM] {
+        let err = acl(code);
+        let raw = io::Error::from_raw_os_error(code);
+        assert_eq!(err.to_string(), format!("acl f: {raw}"));
+        assert_eq!(err.kind(), raw.kind());
+        assert!(restore_error_counts(&err, NotRoot::Forgiven, true));
+        assert!(!restore_error_counts(&err, NotRoot::Forgiven, false));
+
+        without_refused_acls(Err(err)).unwrap();
+        without_refused_acls(RestoreErrors::result(vec![acl(code), acl(code)])).unwrap();
+        // The same refusal of something else, beside it and alone.
+        let both = RestoreErrors::result(vec![acl(code), plain(code)]);
+        let rest = without_refused_acls(both).unwrap_err();
+        assert_eq!(rest.to_string(), format!("read f: {raw}"));
+        assert!(without_refused_acls(Err(plain(code))).is_err());
+    }
+    let rest = without_refused_acls(Err(acl(libc::EIO))).unwrap_err();
+    assert_eq!(errno(&rest), Some(libc::EIO));
+    let more = vec![plain(libc::EIO), acl(libc::EACCES), acl(libc::EBUSY)];
+    let text = format!("{}; {}", more[0], more[2]);
+    let rest = without_refused_acls(RestoreErrors::result(more)).unwrap_err();
+    assert_eq!(rest.to_string(), text);
+    without_refused_acls(Ok(())).unwrap();
+}
+
 // An ACL the file system can't hold is unsupported metadata, with the
 // text and the errno it had.
 #[test]

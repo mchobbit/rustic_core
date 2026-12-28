@@ -22,7 +22,7 @@ use jiff::Timestamp;
 use crate::{
     LocalDestination,
     backend::{
-        ignore::{Incomplete, mapper::LocalSourceSaveOptions},
+        ignore::{Incomplete, LocalSourceSaveOptions, ReadFor},
         node::{
             ExtendedAttribute, Node,
             generic_attributes::{UNIX_BIRTHTIME, UNIX_SPARSE},
@@ -436,7 +436,8 @@ pub(super) fn has_other_names(path: &Path) -> bool {
 }
 
 /// What a backup would record for what is at `target` now, if it can all
-/// be read.
+/// be read, but for an ACL that the user may not read: that is taken for
+/// none ([`ReadFor::Exact`]).
 fn node_now(target: &Path) -> Option<Node> {
     // BackOtter: past PATH_MAX, through a short path to it (map_path makes
     // its own for each call).
@@ -446,13 +447,17 @@ fn node_now(target: &Path) -> Option<Node> {
     let opts = LocalSourceSaveOptions::default()
         .set_atime(TimeOption::Yes)
         .set_xattrs(XattrOption::Yes);
-    let now = opts.map_path(target, name, &m, &incomplete, false).ok()?;
+    let now = opts
+        .map_path(target, name, &m, &incomplete, ReadFor::Exact)
+        .ok()?;
     (incomplete.get() == 0).then_some(now)
 }
 
 /// Whether what is at `target` is already `node`'s type: for a special
-/// file, the same symlink target or device.
-pub(super) fn same_type(target: &Path, node: &Node) -> bool {
+/// file, the same symlink target or device. `exact` says whether the restore
+/// is `--exact`, which isn't warned about an ACL it may not read
+/// ([`node_now`]).
+pub(super) fn same_type(target: &Path, node: &Node, exact: bool) -> bool {
     // BackOtter: past PATH_MAX, through a short path to it (map_path makes
     // its own for each call).
     let Ok(m) = std::fs::symlink_metadata(walkdir::short_path(target)) else {
@@ -460,7 +465,12 @@ pub(super) fn same_type(target: &Path, node: &Node) -> bool {
     };
     let name = target.file_name().unwrap_or_else(|| OsStr::new(""));
     let opts = LocalSourceSaveOptions::default().set_xattrs(XattrOption::No);
-    opts.map_path(target, name, &m, &Incomplete::default(), false)
+    let read_for = if exact {
+        ReadFor::Exact
+    } else {
+        ReadFor::Backup
+    };
+    opts.map_path(target, name, &m, &Incomplete::default(), read_for)
         .is_ok_and(|now| now.node_type == node.node_type)
 }
 
@@ -524,7 +534,8 @@ pub(super) struct Compared {
 /// change time, the inode, the device, the link count, the owner's names).
 /// `how` says how the restore sets it ([`Compared`]): where it sets owners
 /// (`ownership`) by name (not `numeric`), nothing matches, and nothing is
-/// read. Anything that can't be read doesn't match.
+/// read. Anything that can't be read doesn't match, but for an ACL that the
+/// user may not read ([`node_now`]).
 pub(super) fn already_matches(target: &Path, node: &Node, how: Compared) -> bool {
     if how.ownership && !how.numeric {
         return false;
@@ -788,6 +799,140 @@ mod tests {
         let mut b = node(0o644, &[("user.a", b"1")]);
         b.meta.mtime = Some(Timestamp::from_second(1_700_000_001).unwrap());
         assert!(!same_metadata(&a, &b, how(true, true)));
+    }
+
+    /// An ACL that another user's file, directory or (illumos) extended
+    /// attribute denies this user to read is taken for none here, and the
+    /// entry matches as before it was put on; a backup counts it. Any other
+    /// ACL is a difference. In a child of this test binary, which runs as
+    /// that user; needs root, and a file system with NFSv4 ACLs (ZFS, UFS
+    /// mounted `nfsv4acls`, `FFSv2ea` mounted `nfs4acls`).
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "illumos"))]
+    #[test]
+    fn a_refused_acl_is_taken_for_none() {
+        use std::{
+            fs::{self, Permissions},
+            os::unix::{fs::PermissionsExt, process::CommandExt},
+            process::Command,
+        };
+
+        const DIR: &str = "BKO_TEST_REFUSED_ACL_DIR";
+        const USER: u32 = 60001;
+        let how = how(false, true);
+        let nodes = |dir: &Path| dir.join("nodes");
+        let names: &[&str] = if cfg!(target_os = "illumos") {
+            &["file", "dir", "attr"]
+        } else {
+            &["file", "dir"]
+        };
+        if let Some(dir) = std::env::var_os(DIR) {
+            // The child: not root.
+            let dir = PathBuf::from(dir);
+            let before: Vec<Node> =
+                serde_json::from_slice(&fs::read(nodes(&dir)).unwrap()).unwrap();
+            for (name, node) in names.iter().zip(&before) {
+                let path = dir.join(name);
+                assert!(node_now(&path).is_some(), "{name}");
+                // The attribute's atime moves whenever its value is read.
+                assert!(
+                    *name == "attr" || already_matches(&path, node, how),
+                    "{name}"
+                );
+                let mut other = node.clone();
+                other.meta.mode = Some(0o600);
+                assert!(!already_matches(&path, &other, how), "{name}: its mode");
+
+                let incomplete = Incomplete::default();
+                let m = fs::symlink_metadata(&path).unwrap();
+                _ = LocalSourceSaveOptions::default()
+                    .map_path(&path, OsStr::new(name), &m, &incomplete, ReadFor::Backup)
+                    .unwrap();
+                assert_eq!(incomplete.get(), 1, "{name}: a backup");
+            }
+            return;
+        }
+        if !osattrs::is_root() {
+            eprintln!("not root: nothing tested");
+            return;
+        }
+        let run = |program: &str, args: &[&str]| {
+            Command::new(program)
+                .args(args)
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        // Has PATH deny USER read_acl: with chmod(1) on illumos.
+        let deny = |path: &Path| {
+            let path = path.to_str().unwrap();
+            if cfg!(target_os = "illumos") {
+                let ace = format!("A+user:{USER}:read_acl:deny");
+                if path.ends_with("attr") {
+                    run("/usr/bin/runat", &[path, "/usr/bin/chmod", &ace, "note"])
+                } else {
+                    run("/usr/bin/chmod", &[&ace, path])
+                }
+            } else {
+                let ace = format!("user:{USER}:read_acl::deny");
+                run("setfacl", &["-a", "0", &ace, path])
+            }
+        };
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path();
+        fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(dir.join("dir")).unwrap();
+        for name in names.iter().filter(|name| **name != "dir") {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        #[cfg(target_os = "illumos")]
+        assert!(run(
+            "/usr/bin/runat",
+            &[
+                dir.join("attr").to_str().unwrap(),
+                "/usr/bin/cp",
+                "/etc/passwd",
+                "note"
+            ]
+        ));
+        let before: Vec<Node> = names
+            .iter()
+            .map(|name| node_now(&dir.join(name)).unwrap())
+            .collect();
+        fs::write(nodes(dir), serde_json::to_vec(&before).unwrap()).unwrap();
+        for name in names {
+            let path = dir.join(name);
+            let m = fs::symlink_metadata(&path).unwrap();
+            if !deny(&path) {
+                eprintln!("no NFSv4 ACLs in {}: nothing tested", dir.display());
+                return;
+            }
+            // NetBSD's setfacl moves the mtime.
+            let mtime = filetime::FileTime::from_last_modification_time(&m);
+            filetime::set_file_mtime(&path, mtime).unwrap();
+        }
+        // Root reads the ACL: a difference.
+        for (name, node) in names.iter().zip(&before) {
+            assert!(!already_matches(&dir.join(name), node, how), "{name}: root");
+        }
+        // A copy of the binary, where USER may run it.
+        let exe = dir.join("test");
+        _ = fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::set_permissions(&exe, Permissions::from_mode(0o755)).unwrap();
+        let name = "commands::restore::exact::tests::a_refused_acl_is_taken_for_none";
+        let out = Command::new(&exe)
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(DIR, dir)
+            .current_dir("/")
+            .uid(USER)
+            .gid(USER)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("test result: ok. 1 passed"), "{text}");
     }
 
     /// D9: a node without an atime matches a file whose atime is its mtime,

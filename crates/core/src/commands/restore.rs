@@ -675,8 +675,8 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         // (an abort, a power loss) leaves an installed
                         // system its /lib and /bin links. One that differs
                         // is removed here and made in the metadata pass.
-                        let kept_special =
-                            node.is_special() && exact::same_type(destination.path(), node);
+                        let kept_special = node.is_special()
+                            && exact::same_type(destination.path(), node, opts.exact);
                         if (node.is_dir() && !destination.file_type().is_dir())
                             || (node.is_file() && !destination.file_type().is_file())
                             || (node.is_special() && !kept_special)
@@ -818,8 +818,10 @@ fn restore_metadata(
             // BackOtter: a special file kept by the plan, the same as the
             // node's (Ordering::Equal in collect_and_prepare), isn't made
             // again: it gets its metadata where it is.
-            let create =
-                !(node.is_special() && dest.path(path).is_ok_and(|t| exact::same_type(&t, node)));
+            let create = !(node.is_special()
+                && dest
+                    .path(path)
+                    .is_ok_and(|t| exact::same_type(&t, node, opts.exact)));
             // BackOtter: a file whose contents couldn't be restored, by
             // any of its names (a hard link's later names aren't in the
             // plan: their first name is), gets no times (set_metadata).

@@ -40,6 +40,21 @@ pub enum BlockdevOption {
     File,
 }
 
+/// BackOtter: what [`LocalSourceSaveOptions::map_path`] reads an entry's
+/// metadata for, which says what it passes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadFor {
+    /// A backup: nothing.
+    Backup,
+    /// A backup, of a directory above the backed-up paths: extended
+    /// attributes that it may not list are warned about, but not counted,
+    /// as restic ignores that error there.
+    Above,
+    /// `restore --exact`, which compares the entry with the snapshot's: an
+    /// ACL that the user may not read is taken for none, without a warning.
+    Exact,
+}
+
 #[serde_as]
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
 #[cfg_attr(feature = "merge", derive(conflate::Merge))]
@@ -116,7 +131,7 @@ impl LocalSourceSaveOptions {
         // BackOtter: an entry past PATH_MAX is read through a short path to
         // it (walkdir::short_path, in each call map_path makes), and its
         // messages and errors name its own.
-        let node = self.map_path(entry.path(), name, &m, incomplete, false)?;
+        let node = self.map_path(entry.path(), name, &m, incomplete, ReadFor::Backup)?;
         let path = entry.into_path();
         // BackOtter: a file with holes is read by its data extents.
         let open = Some(OpenFile::new(path.clone(), osattrs::is_sparse(&node)));
@@ -130,9 +145,8 @@ impl LocalSourceSaveOptions {
     ///
     /// Each part of the metadata it couldn't read and left out (file flags,
     /// attributes, extended attributes, each one that couldn't be read) is
-    /// warned about and counted in `incomplete`; but not, for a directory
-    /// `above` the backed-up paths, extended attributes it may not list, as
-    /// restic ignores that error there.
+    /// warned about and counted in `incomplete`, but for what `read_for`
+    /// passes over ([`ReadFor`]).
     ///
     /// # Errors
     ///
@@ -143,7 +157,7 @@ impl LocalSourceSaveOptions {
         name: &OsStr,
         m: &std::fs::Metadata,
         incomplete: &Incomplete,
-        above: bool,
+        read_for: ReadFor,
     ) -> IgnoreResult<Node> {
         let mtime = m.modified().ok().and_then(|t| Timestamp::try_from(t).ok());
         let atime = || m.accessed().ok().and_then(|t| Timestamp::try_from(t).ok());
@@ -166,7 +180,7 @@ impl LocalSourceSaveOptions {
         let xattr = || match Self::xattrs(path) {
             Err(err) => {
                 warn!("ignoring error obtaining xargs: {err}");
-                if !(above && xattr_list_refused(&err)) {
+                if !(read_for == ReadFor::Above && xattr_list_refused(&err)) {
                     incomplete.add();
                 }
                 Vec::new()
@@ -220,7 +234,13 @@ impl LocalSourceSaveOptions {
         // BackOtter: the extended attributes' values after osattrs, which on
         // illumos reads their metadata first: reading a value moves its atime.
         let set_xattrs = self.set_xattrs.unwrap_or_default();
-        if osattrs::fill(path, &mut node, m, set_xattrs == XattrOption::Yes) {
+        if osattrs::fill(
+            path,
+            &mut node,
+            m,
+            set_xattrs == XattrOption::Yes,
+            read_for == ReadFor::Exact,
+        ) {
             incomplete.add();
         }
         // BackOtter: a file illumos quarantined (av_quarantined) can't be
@@ -476,12 +496,12 @@ mod tests {
         let m = std::fs::symlink_metadata(&path).unwrap();
         let name = OsStr::new("file");
         let node = LocalSourceSaveOptions::default()
-            .map_path(&path, name, &m, &Incomplete::default(), false)
+            .map_path(&path, name, &m, &Incomplete::default(), ReadFor::Backup)
             .unwrap();
         assert_eq!(node.meta.atime, node.meta.mtime);
         let real = LocalSourceSaveOptions::default().set_atime(TimeOption::Yes);
         let node = real
-            .map_path(&path, name, &m, &Incomplete::default(), false)
+            .map_path(&path, name, &m, &Incomplete::default(), ReadFor::Backup)
             .unwrap();
         assert_eq!(
             node.meta.atime.map(Timestamp::as_second),

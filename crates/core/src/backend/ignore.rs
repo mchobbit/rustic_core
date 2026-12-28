@@ -1,5 +1,6 @@
 pub mod mapper;
 pub use mapper::LocalSourceSaveOptions;
+pub(crate) use mapper::ReadFor;
 
 use std::{
     ffi::OsString,
@@ -410,7 +411,7 @@ impl ReadSource for LocalSource {
             return None;
         }
         self.save_opts
-            .map_path(&read_path, name, &m, &self.incomplete, true)
+            .map_path(&read_path, name, &m, &self.incomplete, ReadFor::Above)
             .inspect_err(|err| {
                 warn!("{}: {err}, saved without its metadata", path.display());
                 self.incomplete.add();
@@ -457,7 +458,7 @@ impl ReadSource for LocalSource {
             })
             .and_then(|m| {
                 self.save_opts
-                    .map_path(file, name, &m, &self.incomplete, false)
+                    .map_path(file, name, &m, &self.incomplete, ReadFor::Backup)
                     .map_err(|err| {
                         context(RusticError::with_source(
                             ErrorKind::InputOutput,

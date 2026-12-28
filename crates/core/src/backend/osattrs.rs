@@ -162,10 +162,19 @@ pub(crate) fn warn_on_short_path_errors() {
 /// are read (illumos has no `O_NOATIME`, and a read moves an attribute's
 /// atime).
 ///
+/// `exact` says that `restore --exact` compares the node: an ACL that the
+/// user may not read is then taken for none, and not warned about.
+///
 /// Returns whether it warned that file flags or attributes couldn't be read
 /// (left out of the node), which BackOtter's restic counts toward its exit
 /// status 3.
-pub(crate) fn fill(path: &Path, node: &mut Node, m: &std::fs::Metadata, xattrs: bool) -> bool {
+pub(crate) fn fill(
+    path: &Path,
+    node: &mut Node,
+    m: &std::fs::Metadata,
+    xattrs: bool,
+    exact: bool,
+) -> bool {
     // BackOtter: past PATH_MAX, through a short path to it (`sys`); the
     // warnings name `path`.
     let sys = &*walkdir::short_path(path);
@@ -196,11 +205,18 @@ pub(crate) fn fill(path: &Path, node: &mut Node, m: &std::fs::Metadata, xattrs: 
             }
         }
     }
-    if let Err(err) = os::fill_attributes(sys, node, f.as_ref()) {
+    let passed_over = |result| {
+        if exact {
+            without_refused_acls(result)
+        } else {
+            result
+        }
+    };
+    if let Err(err) = passed_over(os::fill_attributes(sys, node, f.as_ref())) {
         warn!("ignoring attributes of {}: {err}", path.display());
         incomplete = true;
     }
-    if let Some(Err(err)) = xattrs.then(|| os::fill_xattr_meta(sys, node)) {
+    if let Some(Err(err)) = xattrs.then(|| passed_over(os::fill_xattr_meta(sys, node))) {
         warn!("ignoring attributes of {}: {err}", path.display());
         incomplete = true;
     }

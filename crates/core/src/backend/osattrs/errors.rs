@@ -4,7 +4,8 @@
 //! ([`SidUnmapped`]), each warned about once; several errors of one step
 //! ([`RestoreErrors`]) and of a file's extended attributes
 //! ([`XattrErrors`]); what `--strict-exit` counts
-//! ([`restore_error_counts`]); and a system call's error with its operation
+//! ([`restore_error_counts`]); an ACL that may not be read
+//! ([`RefusedAcl`]); and a system call's error with its operation
 //! and file ([`path_error`]), which keeps its errno ([`errno`]).
 
 use std::{
@@ -128,15 +129,6 @@ pub(crate) struct RestoreErrors(pub(super) Vec<io::Error>);
 impl RestoreErrors {
     /// `Ok` for no errors, the error itself for one, and one that holds them
     /// all for more.
-    #[cfg_attr(
-        not(any(
-            target_os = "freebsd",
-            target_os = "illumos",
-            target_os = "linux",
-            target_os = "netbsd"
-        )),
-        allow(dead_code)
-    )]
     pub(super) fn result(mut errors: Vec<io::Error>) -> io::Result<()> {
         match errors.len() {
             0 => Ok(()),
@@ -480,6 +472,69 @@ pub(super) fn path_error(op: &str, path: &Path, err: &io::Error) -> io::Error {
             source: same_error(err),
         },
     )
+}
+
+/// BackOtter: a refusal (`EACCES`, `EPERM`) to read an ACL, of a file or of
+/// one of its extended attributes, among the errors of [`super::fill`]: its
+/// text and kind are those of the error inside.
+#[derive(Debug)]
+#[cfg_attr(
+    not(any(
+        test,
+        target_os = "freebsd",
+        target_os = "illumos",
+        target_os = "netbsd"
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct RefusedAcl(io::Error);
+
+impl fmt::Display for RefusedAcl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for RefusedAcl {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// BackOtter: `err`, from reading an ACL of `path` with `op`, as a
+/// [`path_error`], a refusal as a [`RefusedAcl`].
+#[cfg(any(
+    test,
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_os = "netbsd"
+))]
+pub(super) fn acl_read_error(op: &str, path: &Path, err: &io::Error) -> io::Error {
+    let named = path_error(op, path, err);
+    if permission_refused(err) {
+        io::Error::new(err.kind(), RefusedAcl(named))
+    } else {
+        named
+    }
+}
+
+/// BackOtter: `result` without the refusals to read an ACL ([`RefusedAcl`]),
+/// also among several errors ([`RestoreErrors`]). Any other error stays.
+pub(super) fn without_refused_acls(result: io::Result<()>) -> io::Result<()> {
+    let Err(err) = result else {
+        return Ok(());
+    };
+    match err.downcast::<RestoreErrors>() {
+        Ok(RestoreErrors(errors)) => RestoreErrors::result(
+            errors
+                .into_iter()
+                .filter_map(|err| without_refused_acls(Err(err)).err())
+                .collect(),
+        ),
+        Err(err) => err
+            .downcast::<RefusedAcl>()
+            .map_or_else(Err, |_refused| Ok(())),
+    }
 }
 
 /// BackOtter: the errno of `err`, a system call's error as it came or as

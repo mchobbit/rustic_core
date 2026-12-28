@@ -21,7 +21,7 @@ use serde_derive::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, base64::Base64, serde_as};
 
 use super::{
-    RestoreErrors, acl_set_error, bsd_extattr, c_path, check,
+    RestoreErrors, acl_read_error, acl_set_error, bsd_extattr, c_path, check,
     freebsd_acl::{self, AclEntry, AclType, MAX_ENTRIES, Os},
     path_error,
 };
@@ -429,7 +429,7 @@ fn fill_acls(path: &Path, node: &mut Node) -> io::Result<()> {
             debug!("no ACL for {}: {err}", path.display());
             Ok(())
         }
-        Err(err) => Err(path_error("__acl_get_link", path, &err)),
+        Err(err) => Err(acl_read_error("__acl_get_link", path, &err)),
     };
     if path_conf(path, sys::OS.pc_acl_nfs4).ok() == Some(1) {
         return keep(AclType::Nfs4);

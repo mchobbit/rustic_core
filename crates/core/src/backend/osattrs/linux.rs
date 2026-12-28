@@ -3347,7 +3347,7 @@ mod tests {
     /// whether it counts as incomplete.
     fn filled_as_listed(path: &Path, typ: &NodeType, m: &Metadata) -> (Node, bool) {
         let mut node = Node::new_node(OsStr::new("x"), typ.clone(), NodeMetadata::default());
-        let incomplete = super::super::fill(path, &mut node, m, false);
+        let incomplete = super::super::fill(path, &mut node, m, false, false);
         (node, incomplete)
     }
 

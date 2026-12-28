@@ -90,6 +90,11 @@ that either program restores what the other backed up.
     read is; only a file system without ACLs (`EOPNOTSUPP`, `EINVAL`) is
     passed over quietly (until 0.14.0+backotter.1 a refusal was too, and
     the node said the file had no ACL).
+    `restore --exact` still takes a file whose ACL it may not read for one
+    without, and leaves it untouched, without a warning, if all else
+    matches. 0.14.0+backotter.2 to .16 didn't: they set the metadata again,
+    which could take that ACL off. Only another user's file is meant: its
+    owner may always read the ACL, whatever it denies.
   - `freebsd.system_extattrs`: extended attributes in the system namespace,
     except those UFS stores ACLs in.
   - `illumos.acl`: ZFS's ACLs on illumos (NFSv4-style ACEs). An entry for
@@ -143,6 +148,11 @@ that either program restores what the other backed up.
     over quietly. A restore warns about an ACL that should come off but may
     not be read: it stays on the file. Up to 0.14.0+backotter.14 only the
     debug log had any of these, and the node said the file had no ACL.
+    `restore --exact` still takes a file whose ACL, or an extended
+    attribute's, it may not read for one without, as for
+    `freebsd.acl_nfs4` above. 0.14.0+backotter.15 and .16 didn't: they set
+    the metadata again, which could take that ACL off and give an extended
+    attribute another owner.
     Two kinds of file in a dataset that OpenZFS wrote on Linux with
     `acltype=posix` don't come back as they were there, as with earlier
     versions. One whose ACL is narrower than its mode (`chmod 644 f;
@@ -1840,9 +1850,10 @@ that either program restores what the other backed up.
   - an entry whose metadata already matches is left untouched: what a
     backup with real atimes would record for it now is its node, but for
     what a restore doesn't set (change time, inode, device, link count,
-    owner names, contents, holes: `unix.sparse`), and the owner's IDs
-    only as root (with ownership by name, the default, as root nothing
-    matches: use `--numeric-id`). The mtime stands for an atime the node
+    owner names, contents, holes: `unix.sparse`) and for an ACL that the
+    user may not read (`freebsd.acl_nfs4`, `illumos.acl`, above), and the
+    owner's IDs only as root (with ownership by name, the default, as root
+    nothing matches: use `--numeric-id`). The mtime stands for an atime the node
     hasn't got, as the restore sets it, and so does the mode: a node
     without one matches a file of mode 0 where that is what the restore
     sets (a regular file in a snapshot that leaves a mode of 0 out:
