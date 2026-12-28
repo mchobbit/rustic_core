@@ -9,16 +9,17 @@ use std::{
 
 use bytes::Bytes;
 use bytesize::ByteSize;
+use http::{Request, Response, StatusCode};
 use log::{error, trace, warn};
 use opendal::{
-    Entry, Metadata,
+    Buffer, Entry, Metadata,
     blocking::{Operator, StdReader},
     layers::{
         ConcurrentLimitLayer, HttpClientLayer, LoggingLayer, RetryEvent, RetryInterceptor,
         RetryLayer, ThrottleLayer,
     },
     options::{ListOptions, ReadOptions},
-    raw::HttpClient,
+    raw::{HttpBody, HttpClient, HttpFetch},
 };
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use tokio::runtime::Runtime;
@@ -70,6 +71,28 @@ impl RetryInterceptor for CompactRetryInterceptor {
             op = event.op,
             attempt = event.attempt,
         );
+    }
+}
+
+/// BackOtter: the HTTP client, which gives the answer 429 (too many requests)
+/// as an error that [`RetryLayer`] tries again, for every service. In opendal
+/// 0.57 azblob, azdls, azfile, oss and http don't (0.59 does), and a busy
+/// server ended the command.
+struct TryAgainLater(reqwest::Client);
+
+impl HttpFetch for TryAgainLater {
+    async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+        let response = self.0.fetch(request).await?;
+        if response.status() != StatusCode::TOO_MANY_REQUESTS {
+            return Ok(response);
+        }
+        // What the server says about it, if that can be read.
+        let body = response.into_body().to_buffer().await.unwrap_or_default();
+        Err(opendal::Error::new(
+            opendal::ErrorKind::RateLimited,
+            format!("429: {}", String::from_utf8_lossy(&body.to_bytes())),
+        )
+        .set_temporary())
     }
 }
 
@@ -188,7 +211,7 @@ impl OpenDALBackend {
             .transpose()?;
 
         // opendal 0.57 (Rust 1.85, see Cargo.toml) takes the client in a layer
-        let http_client = HttpClient::with(reqwest_client(&options)?);
+        let http_client = HttpClient::with(TryAgainLater(reqwest_client(&options)?));
 
         let scheme = path
             .as_ref()
@@ -662,7 +685,15 @@ mod tests {
     use anyhow::Result;
     use rstest::rstest;
     use serde::Deserialize;
-    use std::{error::Error, fs, path::PathBuf};
+    use std::{
+        error::Error,
+        fs,
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
 
     #[rstest]
     #[case("10kB,10MB", Throttle{bandwidth:10_000, burst:10_000_000})]
@@ -843,6 +874,142 @@ mod tests {
                 assert!(!err.contains("not registered"), "{scheme}: {err}");
             }
         }
+    }
+
+    /// BackOtter: a server on this machine that gives `answers`, one per
+    /// connection, and the last one again after that; and how many it gave.
+    fn server(answers: Vec<(u16, String)>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let given = Arc::new(AtomicUsize::new(0));
+        let count = given.clone();
+        _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut length = 0;
+                let mut line = String::new();
+                while stream.read_line(&mut line).unwrap() > 2 {
+                    if let Some(l) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = l.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                _ = std::io::copy(&mut (&mut stream).take(length), &mut std::io::sink());
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = &answers[n.min(answers.len() - 1)];
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, given)
+    }
+
+    fn options<const N: usize>(options: [(&str, &str); N]) -> BTreeMap<String, String> {
+        options.map(|(k, v)| (k.to_string(), v.to_string())).into()
+    }
+
+    fn azblob(url: &str, retry: &str) -> OpenDALBackend {
+        let options = options([
+            ("endpoint", url),
+            ("container", "c"),
+            ("account_name", "a"),
+            ("account_key", "a2V5"),
+            ("retry", retry),
+        ]);
+        OpenDALBackend::new("azblob", options).unwrap()
+    }
+
+    /// A page of an Azure listing with the snapshot `id`, and more to come
+    /// if `next`.
+    fn azblob_page(id: &Id, next: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?><EnumerationResults><Blobs><Blob><Name>snapshots/{}</Name>\
+             <Properties><Last-Modified>Mon, 28 Dec 2026 10:00:00 GMT</Last-Modified>\
+             <Content-Length>7</Content-Length></Properties></Blob></Blobs>\
+             <NextMarker>{next}</NextMarker></EnumerationResults>",
+            id.to_hex().as_str()
+        )
+    }
+
+    /// BackOtter: a listing whose second page fails is an error, not the
+    /// first page: `prune` would take the rest for deleted.
+    #[test]
+    fn a_listing_that_breaks_off_is_an_error() {
+        let id = Id::random();
+        let (url, _) = server(vec![(200, azblob_page(&id, ""))]);
+        let whole = azblob(&url, "off");
+        assert_eq!(whole.list(FileType::Snapshot).unwrap(), [id]);
+        assert_eq!(whole.list_with_size(FileType::Snapshot).unwrap(), [(id, 7)]);
+
+        let first = (200, azblob_page(&id, "more"));
+        let (url, _) = server(vec![first.clone(), (403, String::new())]);
+        let listed = azblob(&url, "off").list(FileType::Snapshot);
+        assert!(listed.is_err(), "got {listed:?}");
+        let (url, _) = server(vec![first, (403, String::new())]);
+        let listed = azblob(&url, "off").list_with_size(FileType::Snapshot);
+        assert!(listed.is_err(), "got {listed:?}");
+    }
+
+    /// BackOtter: a `WebDAV` answer that opendal can't read (0.57: two
+    /// `propstat` for one entry) is an error; a folder that isn't there has
+    /// no entries.
+    #[test]
+    fn a_webdav_listing_is_whole_or_an_error() {
+        let propstat = |status: &str| {
+            format!(
+                "<D:propstat><D:prop><D:getlastmodified>Mon, 28 Dec 2026 10:00:00 GMT\
+                 </D:getlastmodified><D:resourcetype/></D:prop>\
+                 <D:status>HTTP/1.1 {status}</D:status></D:propstat>"
+            )
+        };
+        let twice = format!(
+            "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response>\
+             <D:href>/snapshots/{}</D:href>{}{}</D:response></D:multistatus>",
+            Id::random().to_hex().as_str(),
+            propstat("200 OK"),
+            propstat("404 Not Found"),
+        );
+        let list = |answer| {
+            let (url, _) = server(vec![answer]);
+            let options = options([("endpoint", &url), ("retry", "off")]);
+            let backend = OpenDALBackend::new("webdav", options).unwrap();
+            (
+                backend.list(FileType::Snapshot),
+                backend.list_with_size(FileType::Snapshot),
+            )
+        };
+        let (listed, sized) = list((207, twice));
+        assert!(listed.is_err(), "got {listed:?}");
+        assert!(sized.is_err(), "got {sized:?}");
+        let (listed, sized) = list((404, String::new()));
+        assert_eq!(listed.unwrap(), []);
+        assert_eq!(sized.unwrap(), []);
+    }
+
+    /// BackOtter: 429 is tried again, as often as `retry` says.
+    #[test]
+    fn too_many_requests_is_tried_again() {
+        let id = Id::random();
+        let page = (200, azblob_page(&id, ""));
+        let busy = (429, "busy".to_string());
+        let (url, given) = server(vec![busy.clone(), page]);
+        let listed = azblob(&url, "default").list(FileType::Snapshot);
+        assert_eq!(listed.unwrap(), [id]);
+        assert_eq!(given.load(Ordering::SeqCst), 2);
+        // Every operation, not only a listing.
+        let (url, given) = server(vec![busy.clone(), (200, "contents".to_string())]);
+        let read = azblob(&url, "default").read_full(FileType::Snapshot, &id);
+        assert_eq!(read.unwrap(), "contents");
+        assert!(given.load(Ordering::SeqCst) >= 2);
+
+        let (url, given) = server(vec![busy]);
+        let err = azblob(&url, "off").list(FileType::Snapshot).unwrap_err();
+        assert!(err.to_string().contains("busy"), "{err}");
+        assert_eq!(given.load(Ordering::SeqCst), 1);
     }
 
     #[test]

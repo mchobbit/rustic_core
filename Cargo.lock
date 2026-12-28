@@ -4309,6 +4309,7 @@ dependencies = [
  "displaydoc",
  "futures-util",
  "hex",
+ "http",
  "jiff",
  "log",
  "opendal",
