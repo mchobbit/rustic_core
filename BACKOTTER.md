@@ -2335,6 +2335,11 @@ with one fix of upstream's ("Upstream fixes taken on 0.14.0", below): a
 listing of a local or an OpenDAL repository that can't be read whole is an
 error. The repository format, the nodes and what a restore writes are as in
 .15.
+0.14.0+backotter.17 is .16 with one fix, above: `restore --exact` takes an
+ACL that the user may not read for none again, and leaves the file
+untouched, without a warning, if all else matches, as FreeBSD and NetBSD
+did up to .1 and illumos up to .14. A backup and every other restore are as
+in .16, and so are the repository format and the nodes.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
