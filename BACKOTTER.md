@@ -887,9 +887,9 @@ that either program restores what the other backed up.
   rustic's `restore` and `check --read-data` took blobs from past the end
   of them and panicked, `restore` before any metadata was set, and again at
   each run. `DecryptBackend::read_partial`, which every read goes through
-  whatever the backend, compares the lengths. A backend can't be made to:
-  rustic-bko builds the published rustic_backend, so a change in
-  `crates/backend` doesn't reach it. A short answer is asked for once more,
+  whatever the backend, compares the lengths. No backend is made to (up to
+  0.14.0+backotter.15 rustic-bko built the published rustic_backend, which
+  a change in `crates/backend` didn't reach). A short answer is asked for once more,
   as one may also break off with nothing to show it. A second one is an
   error that is permanent (`RusticError::is_permanent`), and the read isn't
   tried again: the file won't get longer. `restore` then reads the part's
@@ -1632,7 +1632,7 @@ that either program restores what the other backed up.
 - On DragonFly, where `dev_t` is 32 bits, a device number that doesn't fit
   is an error for that device node, as on 32-bit Android, rather than a
   build failure: rustic_core builds for x86_64-unknown-dragonfly (a tier 3
-  target: nightly with `-Zbuild-std`, or a native Rust >= 1.91).
+  target: nightly with `-Zbuild-std`, or a native Rust >= 1.85).
 - A node's times are written as restic writes them (Go's RFC 3339 with
   nanoseconds) in UTC too: `2001-09-09T01:46:40.5Z`, where stock rustic
   writes `+00:00` for a zero offset (as on a rescue system, which has no
@@ -2318,6 +2318,12 @@ warning. A restore warns too about an ACL that should come off but may not
 be read. And a restore gives every error of a file's attributes, not only
 the first, so that one that isn't counted no longer hides one that is. The
 repository format, the nodes and what a restore writes are as in .14.
+0.14.0+backotter.16 is .15 built with Rust 1.85 ("Rust 1.85", below), with
+opendal 0.57 in rustic_backend, which rustic-bko takes from here now, and
+with one fix of upstream's ("Upstream fixes taken on 0.14.0", below): a
+listing of a local or an OpenDAL repository that can't be read whole is an
+error. The repository format, the nodes and what a restore writes are as in
+.15.
 
 Upstream's changes that came with 0.14.0 and touch what the fork does:
 #561's `error_count` (above, beside `items_incomplete`); #563, backup
@@ -2326,6 +2332,25 @@ consequences); #629's clippy fixes and API changes (the fork's code
 builds on them); #553, iOS beside macOS where a device ID is an `i32`
 (Haiku's too, the fork's); #637's chunk size bounds; #639's prune rewrite; #558's `http-` option names and
 #556, #598, #642's HTTP options, which rustic's own configuration takes.
+
+### Upstream fixes taken on 0.14.0
+
+From rustic_core 0.15.0, cherry-picked in version 0.14.0+backotter.16; to be
+dropped in a rebase onto it:
+
+- 5ac2afd (#718) the local and the OpenDAL backend fail a listing that can't
+  be read whole. They logged the error and gave what came before it, often
+  nothing: with the snapshots not listed, `prune` counted every pack as
+  unused. A folder or a file that isn't there is still no error. opendal
+  0.57 has more such errors than 0.59 ("Rust 1.85", below).
+
+  The fork goes further for OpenDAL (`OpenDALBackend::files`). "Not found" in
+  the middle of a listing, which ends it, is an error; that is needed with
+  any opendal, and stays. And where a service can't list recursively, the
+  backend goes through the folders itself: opendal 0.57's own recursion
+  leaves out a folder that it may not read (0.59.5 gives the error). Not
+  covered, as upstream: a backup source on OpenDAL (`opendal:...`), which is
+  backed up as far as it could be listed, with a warning.
 
 ### Upstream fixes taken before 0.14.0
 
@@ -2445,6 +2470,97 @@ takes; in the fork since the rebase:
 The rebase onto 0.14.0 was the user's decision of 2026-11-22 (ForkAudit1
 F9-01); rustic's `backotter` branch moves to v0.12.0 with it.
 
+## Rust 1.85
+
+Since 0.14.0+backotter.16 the fork builds with Rust 1.85, which Debian 13
+has (rustc 1.85.1), so that rustic-bko does (the user's decision,
+2026-12-28); upstream's rust-version is 1.91, as its READMEs still say. The
+commits, to keep apart in a rebase:
+
+- **The source** has no let chains (`if let ... && let ...`, Rust 1.88) and
+  none of the standard library's newer names: `Duration::from_mins` and
+  `from_hours` (`from_secs`), `cast_signed` and `cast_unsigned`
+  (`from_ne_bytes`), `is_multiple_of` (`%`), `OsStr::display`
+  (`to_string_lossy`) and `io::ErrorKind::InvalidFilename` (`NAME_TOO_LONG`
+  in `restore/prepare.rs`). Most let chains became one pattern, so that the
+  lines below the `if` stay upstream's.
+- **opendal 0.57** in `crates/backend`, the last release for Rust 1.85 (0.58
+  needs 1.91). The HTTP client goes in with `HttpClientLayer` (0.59:
+  `OperationContext`), and `opendal::init_default_registry()` is called
+  before an operator is made: 0.57 registers its services before `main` from
+  a static that the linker left out on macOS, and then no service is there
+  (`every_service_is_registered` checks them all).
+  `vendor/opendal-service-azdls` and `-azfile` are 0.57.0 with one let
+  chain nested in each: the releases declare Rust 1.85, but don't build
+  with it. rustic patches both in, and `vendor/quick-xml` (below) and
+  rustic_backend too. What 0.57 lacks is below.
+- **What makes up for 0.57** in `crates/backend/src/opendal.rs`, to go with
+  it: 429 (too many requests) is tried again (`TryAgainLater`, for every
+  service; 0.57 doesn't for azblob, azdls, azfile, oss and http), and
+  `refuse_options` and `breaks_the_line` refuse what 0.57 would ignore or
+  suppaftp 8 pass on.
+- **Limits** in the manifests, each marked `for Rust 1.85`, and the lock.
+  `rust-version` makes cargo's resolver leave out releases that declare a
+  newer Rust, so `cargo update` keeps to 1.85 by itself, except for a
+  release that needs a newer one and doesn't say so. Those have an upper
+  bound (ignore: below 0.4.30) or, below a dependency, only their place in
+  the lock (psm 0.1.28: from 0.1.29 on it takes an ar_archive_writer with
+  let chains; for tests only).
+  Of what decides what is stored or restored only sha2 (0.11.0) and ignore
+  and globset (0.4.29, 0.4.19) are older than upstream's. ignore 0.4.29
+  matches as 0.4.34 does, but for `--git-ignore --no-require-git` in a
+  linked git worktree: the repository's `.git/info/exclude` isn't read, so
+  what only that excludes is backed up.
+
+What opendal 0.57 lacks, compared with 0.59.5. Every service that is there
+in 0.59.5 is there in 0.57:
+
+- S3's option `profile` is refused, with a pointer to the environment
+  variable `AWS_PROFILE`, which does the same.
+- S3 directory buckets (Express One Zone, `--x-s3`) can't be used.
+- WebDAV: a server that answers with two `propstat` for an entry (properties
+  with different statuses, RFC 4918 9.1) can't be listed: `duplicate field`,
+  an error since #718 (above). opendal asks for all properties that there
+  are (`allprop`), for which one is enough.
+- swift, cos, obs, azblob, azfile and webhdfs put the marker of the next page
+  of a listing into the request as it is. If the root has a character that
+  means something else there (`+`, `&`, `#`, `%`), a listing of more than
+  one page can repeat a page or never end.
+- Fixes for OneDrive (upload, listing, the root), pCloud and ipmfs (the
+  root), and COS (an endpoint's port).
+
+FTP over TLS (`ftps://`) works in neither: it panics, as rustls is built with
+two crypto providers (ring for FTP, aws-lc-rs for HTTP) and is told to use
+none of them.
+
+It also gives up security fixes that need a newer Rust. Advisories as of
+2026-12-28 (rustic's BACKOTTER.md has its own):
+
+- suppaftp 8 (RUSTSEC-2026-0271): a line break in what is sent to an FTP
+  server starts another command. The options `root`, `user` and `password`
+  are refused with one, and so is a file of a backup source on FTP; rustic's
+  own file names have none (hex IDs, `config`). Left: a source's directory
+  whose name has a lone CR, which opendal lists by itself, on a server that
+  takes a lone CR for the end of a line. suppaftp 8 brings async-std, which
+  is discontinued (RUSTSEC-2025-0052), and pin-utils (RUSTSEC-2026-0441).
+- quick-xml 0.39 (RUSTSEC-2026-0194, -0195), which reads the answers of the
+  S3, Azure, WebDAV and other XML services: fixed in `vendor/quick-xml`,
+  0.39.4 with 0.41's two fixes (its README.md). A tool that goes by the
+  version still names it.
+- ctutils 0.4.2 (RUSTSEC-2026-0385): masks that aren't made in constant
+  time, which digest, hmac and scrypt don't use.
+- serde_with 3.17 (GHSA-7gcf-g7xr-8hxj), in `KeyValueMap`, and time 0.3.45
+  (RUSTSEC-2026-0009), in its parser: neither is used (time comes with the
+  examples' logger here).
+
+Rust 1.85 can't check another system's code without its standard library:
+`cargo +stable clippy --target T -- -W clippy::incompatible_msrv` lists the
+newer names of the standard library for each target installed (a C compiler
+that does nothing, `CC_T=stub`, is enough), but not let chains. Those stop
+Rust 1.85 in every file it reads, whatever its `cfg`: `rustc +1.85.1
+--edition 2024 --crate-type lib FILE` names them (E0658, among other errors).
+rustic's `check-msrv.sh` checks the whole binary.
+
 ## Moving to a new rustic_core release
 
     git fetch upstream --tags
@@ -2485,6 +2601,11 @@ above has it as history):
   dropped, and which of upstream's changes touch what the fork does), and
   bring "What it adds" into line with upstream's new messages, counts and
   exit codes.
+
+- Keep Rust 1.85 ("Rust 1.85", above): nest or rewrite the new let chains,
+  keep the limits that are still needed, `cargo update` what declares a
+  newer Rust, and end with rustic's `check-msrv.sh`, which must pass before
+  anything is pushed.
 
 Then run both test suites on a host, the new release's own first
 (backotter's `testvm/audit/stock-baseline.sh`, then
