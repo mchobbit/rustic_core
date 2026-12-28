@@ -725,6 +725,7 @@ mod tests {
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
         thread,
+        time::{Duration, Instant},
     };
 
     #[rstest]
@@ -909,6 +910,30 @@ mod tests {
         assert!(err.contains("line break"), "{err}");
         let err = open("a").err().unwrap().to_string();
         assert!(!err.contains("line break"), "{err}");
+    }
+
+    /// BackOtter (RUSTSEC-2026-0194, -0195): a server's XML can't keep the
+    /// CPU busy (80,000 attributes on one tag took 12 s, four times as many
+    /// 16 times as long) nor take memory without a limit (namespaces). Fixed
+    /// in `vendor/quick-xml`.
+    #[test]
+    fn a_servers_xml_costs_what_its_size_does() {
+        let id = Id::random();
+        let list = |attributes: String| {
+            let page = azblob_page(&id, "");
+            let tag = format!("<EnumerationResults {attributes}>");
+            let (url, _) = server(vec![(200, page.replace("<EnumerationResults>", &tag))]);
+            azblob(&url, "off").list(FileType::Snapshot)
+        };
+        let start = Instant::now();
+        let many = (0..320_000).map(|i| format!("a{i}='' ")).collect();
+        assert_eq!(list(many).unwrap(), [id]);
+        assert!(start.elapsed() < Duration::from_secs(20));
+
+        let namespaces = |n| (0..n).map(|i| format!("xmlns:n{i}='' ")).collect();
+        assert_eq!(list(namespaces(256)).unwrap(), [id]);
+        let err = list(namespaces(257)).unwrap_err().to_string();
+        assert!(err.contains("namespace"), "{err}");
     }
 
     /// BackOtter: every service that Cargo.toml turns on is there. Most want

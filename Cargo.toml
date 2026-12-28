@@ -10,11 +10,13 @@ resolver = "3"
 # BackOtter: walkdir 2.5.0 with directories read without updating their
 # access times on Linux (vendor/walkdir/README.md); not a member.
 # BackOtter: opendal-service-azdls and -azfile 0.57.0 without let chains, which
-# Rust 1.85 hasn't got (their README.md); not members.
+# Rust 1.85 hasn't got, and quick-xml 0.39.4 with security fixes (their
+# README.md); not members.
 exclude = [
   "vendor/walkdir",
   "vendor/opendal-service-azdls",
   "vendor/opendal-service-azfile",
+  "vendor/quick-xml",
 ]
 
 [patch.crates-io]
@@ -24,6 +26,7 @@ walkdir = { path = "vendor/walkdir" }
 # BackOtter: for Rust 1.85; see their README.md.
 opendal-service-azdls = { path = "vendor/opendal-service-azdls" }
 opendal-service-azfile = { path = "vendor/opendal-service-azfile" }
+quick-xml = { path = "vendor/quick-xml" }
 
 [workspace.package]
 rust-version = "1.91.0"
