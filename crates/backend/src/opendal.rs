@@ -7,6 +7,7 @@ use std::{
     vec::IntoIter,
 };
 
+use backon::{BlockingRetryable, ExponentialBuilder};
 use bytes::Bytes;
 use bytesize::ByteSize;
 use http::{Request, Response, StatusCode};
@@ -18,6 +19,7 @@ use opendal::{
         ConcurrentLimitLayer, LoggingLayer, RetryEvent, RetryInterceptor, RetryLayer, ThrottleLayer,
     },
     options::{ListOptions, ReadOptions},
+    raw::get_parent,
 };
 use opendal_http_transport_reqwest::ReqwestTransport;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -41,6 +43,10 @@ mod constants {
 #[derive(Clone, Debug)]
 pub struct OpenDALBackend {
     operator: Operator,
+    /// BackOtter: `operator` without [`RetryLayer`], for listings.
+    lister: Operator,
+    /// BackOtter: how often a listing is started again.
+    max_retries: usize,
 }
 
 fn runtime() -> &'static Runtime {
@@ -74,9 +80,9 @@ impl RetryInterceptor for CompactRetryInterceptor {
 }
 
 /// BackOtter: the HTTP client, which gives the answer 429 (too many requests)
-/// as an error that [`RetryLayer`] tries again, for every service. opendal
-/// 0.59.5 doesn't for webdav, onedrive, gdrive, swift, cos, obs, pcloud,
-/// yandex-disk, webhdfs and ipmfs, and a busy server ended the command.
+/// as an error that is tried again, for every service. opendal 0.59.5 doesn't
+/// for webdav, onedrive, gdrive, swift, cos, obs, pcloud, yandex-disk, webhdfs
+/// and ipmfs, and a busy server ended the command.
 struct TryAgainLater(ReqwestTransport);
 
 impl HttpTransport for TryAgainLater {
@@ -202,7 +208,7 @@ impl OpenDALBackend {
             .next()
             .unwrap_or_else(|| path.as_ref());
 
-        let mut operator = opendal::Operator::via_iter(scheme, options)
+        let operator = opendal::Operator::via_iter(scheme, options)
             .map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Backend,
@@ -211,33 +217,49 @@ impl OpenDALBackend {
                 )
                 .attach_context("path", path.as_ref().to_string())
                 .attach_context("schema", scheme.to_string())
-            })?.with_context(operation_context)
-            .layer(
-                RetryLayer::new()
-                    .with_max_times(max_retries)
-                    .with_jitter()
-                    .with_notify(CompactRetryInterceptor),
-            );
+            })?.with_context(operation_context);
 
-        if let Some(Throttle { bandwidth, burst }) = throttle {
-            operator = operator.layer(ThrottleLayer::new(bandwidth, burst));
-        }
-
-        if let Some(connections) = connections {
-            operator = operator.layer(ConcurrentLimitLayer::new(connections));
-        }
-
-        let _guard = runtime().enter();
-        let operator = Operator::new(operator.layer(LoggingLayer::default())).map_err(|err| {
+        Self::with_layers(operator, max_retries, throttle, connections).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Backend,
                 "Creating blocking Operator from path `{path}` failed.",
                 err,
             )
             .attach_context("path", path.as_ref().to_string())
-        })?;
+        })
+    }
 
-        Ok(Self { operator })
+    /// BackOtter: the backend that uses `operator`, with the layers for the
+    /// options of `new`.
+    fn with_layers(
+        operator: opendal::Operator,
+        max_retries: usize,
+        throttle: Option<Throttle>,
+        connections: Option<usize>,
+    ) -> opendal::Result<Self> {
+        let limit = connections.map(ConcurrentLimitLayer::new);
+        let blocking = |mut operator: opendal::Operator| {
+            if let Some(Throttle { bandwidth, burst }) = throttle {
+                operator = operator.layer(ThrottleLayer::new(bandwidth, burst));
+            }
+
+            if let Some(limit) = &limit {
+                operator = operator.layer(limit.clone());
+            }
+
+            Operator::new(operator.layer(LoggingLayer::default()))
+        };
+        let retry = RetryLayer::new()
+            .with_max_times(max_retries)
+            .with_jitter()
+            .with_notify(CompactRetryInterceptor);
+
+        let _guard = runtime().enter();
+        Ok(Self {
+            lister: blocking(operator.clone())?,
+            operator: blocking(operator.layer(retry))?,
+            max_retries,
+        })
     }
 
     /// Return a path for the given file type and id.
@@ -339,9 +361,8 @@ impl OpenDALBackend {
     /// an error; none if it isn't there.
     ///
     /// A service that can't list recursively is listed folder by folder here.
-    /// opendal would do that by itself, but 0.59.5 leaves out a folder whose
-    /// first answer is an error that [`RetryLayer`] tries again, and asks for
-    /// ever for one that is "not found".
+    /// opendal would do that by itself, but 0.59.5 asks for ever for a folder
+    /// that is "not found".
     fn files(&self, tpe: FileType) -> RusticResult<Vec<Entry>> {
         let failed = |err| {
             RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
@@ -354,18 +375,13 @@ impl OpenDALBackend {
         let mut folders = vec![tpe.dirname().to_string() + "/"];
         let mut files = Vec::new();
         while let Some(folder) = folders.pop() {
-            let lister = self
-                .operator
-                .lister_options(&folder, options.clone())
-                .map_err(failed)?;
             let mut begun = false;
-            for entry in lister {
+            for entry in self.entries(&folder, &options).map_err(failed)? {
                 // An error ends opendal's listing. So "not found" is the
                 // folder, if it comes first; a file that goes meanwhile is
                 // left out by opendal.
                 let Some(entry) = listed(entry, tpe) else {
-                    // An FTP server says it of a folder that it refuses, too.
-                    if begun || self.operator.exists(&folder).map_err(failed)? {
+                    if begun || !self.is_missing(&folder).map_err(failed)? {
                         return Err(RusticError::new(
                             ErrorKind::Backend,
                             "Listing `{type}` broke off: `{folder}` or the rest of it was not found.",
@@ -378,19 +394,74 @@ impl OpenDALBackend {
                 let entry = entry?;
                 begun = true;
                 let path = entry.path();
-                if entry.metadata().is_file() {
+                // A folder's path ends with '/', but for a link to one, which
+                // isn't followed. 0.59.5's ipmfs calls folders files.
+                if path.ends_with('/') {
+                    // Some services give the folder itself, too.
+                    if !options.recursive && path != folder {
+                        folders.push(path.to_string());
+                    }
+                } else if entry.metadata().is_file() {
                     files.push(entry);
-                } else if !options.recursive
-                    // a folder, not a link to one, which isn't followed
-                    && path.ends_with('/')
-                    // nor the folder itself, which some services give too
-                    && path != folder
-                {
-                    folders.push(path.to_string());
                 }
             }
         }
         Ok(files)
+    }
+
+    /// What `folder` holds, up to its end or an error that isn't tried again.
+    ///
+    /// After an error that is, the listing starts again from the beginning.
+    /// [`RetryLayer`] would go on with the broken one instead, and some of
+    /// opendal 0.59.5's have lost their place by then: fs and Dropbox say that
+    /// it is at its end, and where a link had to be looked up that entry is
+    /// left out.
+    fn entries(
+        &self,
+        folder: &str,
+        options: &ListOptions,
+    ) -> opendal::Result<Vec<opendal::Result<Entry>>> {
+        let list = || {
+            let mut entries = Vec::new();
+            for entry in self.lister.lister_options(folder, options.clone())? {
+                match entry {
+                    Err(err) if err.is_temporary() => return Err(err),
+                    entry => entries.push(entry),
+                }
+            }
+            Ok(entries)
+        };
+        let mut attempt = 0;
+        list.retry(
+            ExponentialBuilder::default()
+                .with_jitter()
+                .with_max_times(self.max_retries),
+        )
+        .when(opendal::Error::is_temporary)
+        .notify(|err, duration| {
+            attempt += 1;
+            warn!(
+                "Error {err} at {duration:?}, listing `{folder}` from the start again (attempt {attempt})"
+            );
+        })
+        .call()
+    }
+
+    /// Whether `folder`, which was "not found", isn't there. An FTP server
+    /// says "not found" (550) of a folder that it refuses, too, so there the
+    /// folder above has to show it.
+    fn is_missing(&self, folder: &str) -> opendal::Result<bool> {
+        if self.operator.exists(folder)? {
+            return Ok(false);
+        }
+        // `exists` is false as well if the folder above is refused.
+        Ok(self.operator.info().scheme() != "ftp"
+            || self
+                .entries(get_parent(folder), &ListOptions::default())?
+                .iter()
+                .all(|entry| {
+                    !matches!(entry, Err(err) if err.kind() == opendal::ErrorKind::NotFound)
+                }))
     }
 }
 
@@ -683,6 +754,13 @@ fn config_exists(result: opendal::Result<bool>) -> RusticResult<bool> {
 mod tests {
     use super::*;
     use anyhow::Result;
+    use opendal::{
+        Capability, MetadataBuilder,
+        raw::{
+            OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite, RpCreateDir,
+            RpPresign, RpRename, RpStat, Service, ServiceInfo, oio,
+        },
+    };
     use rstest::rstest;
     use serde::Deserialize;
     use std::{
@@ -1048,6 +1126,216 @@ mod tests {
         assert!(listed.is_err(), "got {listed:?}");
     }
 
+    type Answers = Vec<opendal::Result<oio::Entry>>;
+
+    /// BackOtter: a service whose listing of a folder gives the answers of
+    /// this function, one by one, and then its end; it has nothing else.
+    struct Lists(Box<dyn Fn(&str) -> Answers + Send + Sync>);
+
+    struct Listing(IntoIter<opendal::Result<oio::Entry>>);
+
+    impl oio::List for Listing {
+        async fn next(&mut self) -> opendal::Result<Option<oio::Entry>> {
+            self.0.next().transpose()
+        }
+    }
+
+    impl std::fmt::Debug for Lists {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Lists")
+        }
+    }
+
+    fn unsupported<T>() -> opendal::Result<T> {
+        Err(opendal::Error::new(opendal::ErrorKind::Unsupported, "no"))
+    }
+
+    impl Service for Lists {
+        type Reader = ();
+        type Writer = ();
+        type Lister = Listing;
+        type Deleter = ();
+        type Copier = ();
+        type Composer = ();
+
+        fn info(&self) -> ServiceInfo {
+            ServiceInfo::with_scheme("lists")
+        }
+        fn capability(&self) -> Capability {
+            Capability {
+                list: true,
+                ..Default::default()
+            }
+        }
+        fn list(
+            &self,
+            _: &OperationContext,
+            path: &str,
+            _: OpList,
+        ) -> opendal::Result<Self::Lister> {
+            Ok(Listing((self.0)(path).into_iter()))
+        }
+        async fn create_dir(
+            &self,
+            _: &OperationContext,
+            _: &str,
+            _: OpCreateDir,
+        ) -> opendal::Result<RpCreateDir> {
+            unsupported()
+        }
+        async fn stat(&self, _: &OperationContext, _: &str, _: OpStat) -> opendal::Result<RpStat> {
+            unsupported()
+        }
+        fn read(&self, _: &OperationContext, _: &str, _: OpRead) -> opendal::Result<()> {
+            unsupported()
+        }
+        fn write(&self, _: &OperationContext, _: &str, _: OpWrite) -> opendal::Result<()> {
+            unsupported()
+        }
+        fn delete(&self, _: &OperationContext) -> opendal::Result<()> {
+            unsupported()
+        }
+        fn copy(&self, _: &OperationContext, _: &str, _: &str, _: OpCopy) -> opendal::Result<()> {
+            unsupported()
+        }
+        async fn rename(
+            &self,
+            _: &OperationContext,
+            _: &str,
+            _: &str,
+            _: OpRename,
+        ) -> opendal::Result<RpRename> {
+            unsupported()
+        }
+        async fn presign(
+            &self,
+            _: &OperationContext,
+            _: &str,
+            _: OpPresign,
+        ) -> opendal::Result<RpPresign> {
+            unsupported()
+        }
+    }
+
+    fn lists(
+        retries: usize,
+        list: impl Fn(&str) -> Answers + Send + Sync + 'static,
+    ) -> OpenDALBackend {
+        let service = Arc::new(Lists(Box::new(list)));
+        let operator = opendal::Operator::from_parts(OperationContext::new(), service);
+        OpenDALBackend::with_layers(operator, retries, None, None).unwrap()
+    }
+
+    fn file(folder: &str, id: &Id) -> oio::Entry {
+        let path = format!("{folder}{}", id.to_hex().as_str());
+        oio::Entry::with(path, MetadataBuilder::file(7).build())
+    }
+
+    /// BackOtter: a listing that breaks off with an error for now is started
+    /// again, and none of it is given if that never helps. fs gives nothing
+    /// more after such an error of `readdir` (EIO, ESTALE), and what came
+    /// before it was taken for all.
+    #[test]
+    fn a_broken_listing_starts_again() {
+        let ids: [Id; 3] = std::array::from_fn(|_| Id::random());
+        // The listings from `good` on are whole.
+        let list = |retries, good| {
+            let given = AtomicUsize::new(0);
+            let backend = lists(retries, move |folder| {
+                let mut answers: Answers = ids.iter().map(|id| Ok(file(folder, id))).collect();
+                if given.fetch_add(1, Ordering::SeqCst) < good {
+                    let broken = opendal::Error::new(opendal::ErrorKind::Unexpected, "EIO");
+                    answers.truncate(1);
+                    answers.push(Err(broken.set_temporary()));
+                }
+                answers
+            });
+            backend.list(FileType::Snapshot)
+        };
+        assert_eq!(list(0, 0).unwrap(), ids);
+        assert_eq!(list(1, 1).unwrap(), ids);
+        for (retries, good) in [(0, 1), (1, 2)] {
+            let listed = list(retries, good);
+            let err = listed.unwrap_err();
+            assert!(err.to_string().contains("EIO"), "{err}");
+        }
+    }
+
+    /// BackOtter: a folder is known by its path. opendal 0.59.5's ipmfs says
+    /// "file" of it, and no pack was listed.
+    #[test]
+    fn a_folder_that_is_called_a_file_is_listed() {
+        let id = Id::random();
+        let backend = lists(0, move |folder| {
+            let name = if folder == "data/" {
+                "data/ab/"
+            } else {
+                folder
+            };
+            // As opendal without debug assertions makes it.
+            let mut ab = file("", &id);
+            _ = ab.set_path(name);
+            let mut answers = vec![Ok(ab)];
+            if folder == "data/ab/" {
+                answers.push(Ok(file(folder, &id)));
+            }
+            answers
+        });
+        assert_eq!(backend.list(FileType::Pack).unwrap(), [id]);
+        assert_eq!(backend.list_with_size(FileType::Pack).unwrap(), [(id, 7)]);
+        assert_eq!(backend.list(FileType::Snapshot).unwrap(), []);
+    }
+
+    /// BackOtter: Dropbox, which lists recursively by itself, page by page.
+    /// opendal 0.59.5 takes any error for the last page, so when it was asked
+    /// again the listing was at its end.
+    #[test]
+    fn a_dropbox_page_that_fails_is_no_end() {
+        /// Sends every request to the server at this address.
+        struct SendTo(ReqwestTransport, String);
+        impl HttpTransport for SendTo {
+            async fn fetch(
+                &self,
+                mut request: Request<Buffer>,
+            ) -> opendal::Result<Response<HttpBody>> {
+                *request.uri_mut() = self.1.parse().unwrap();
+                self.0.fetch(request).await
+            }
+        }
+        let ids = [Id::random(), Id::random()];
+        let page = |id: &Id, more| {
+            let page = format!(
+                r#"{{"entries":[{{".tag":"file","name":"{}","size":7,
+                "client_modified":"2026-12-28T10:00:00Z"}}],"cursor":"c","has_more":{more}}}"#,
+                id.to_hex().as_str()
+            );
+            (200, page)
+        };
+        let (first, last) = (page(&ids[0], true), page(&ids[1], false));
+        let busy = (503, String::new());
+        let list = |answers| {
+            let (url, _) = server(answers);
+            let client = reqwest_client(&BTreeMap::new()).unwrap();
+            let send = SendTo(ReqwestTransport::new(client), url);
+            let context = OperationContext::new().with_http_transport(HttpTransporter::new(send));
+            let operator = opendal::Operator::via_iter("dropbox", options([("access_token", "t")]))
+                .unwrap()
+                .with_context(context);
+            OpenDALBackend::with_layers(operator, 1, None, None)
+                .unwrap()
+                .list(FileType::Snapshot)
+        };
+        assert_eq!(list(vec![first.clone(), last.clone()]).unwrap(), ids);
+        let again = vec![busy.clone(), first.clone(), last.clone()];
+        assert_eq!(list(again).unwrap(), ids);
+        let again = vec![first.clone(), busy.clone(), first.clone(), last];
+        assert_eq!(list(again).unwrap(), ids);
+        for answers in [vec![busy.clone()], vec![first, busy]] {
+            let listed = list(answers);
+            assert!(listed.is_err(), "got {listed:?}");
+        }
+    }
+
     /// BackOtter: 429 (too many requests) is tried again as often as `retry`
     /// says, and no more, whether opendal does so for the service (azblob) or
     /// not (webdav).
@@ -1181,7 +1469,8 @@ mod tests {
             assert_eq!(sized, want, "{tpe}");
             assert_eq!(backend.read_full(tpe, &linked).unwrap(), "contents");
 
-            // One that leads nowhere is no file.
+            // One that leads nowhere isn't listed (BACKOTTER.md, "Limits that
+            // are upstream's too").
             let unused = Id::random();
             let nowhere = path(&unused);
             symlink(dir.join("nowhere"), &nowhere).unwrap();
@@ -1195,6 +1484,27 @@ mod tests {
             assert_eq!(fs::read(&away).unwrap(), b"contents");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// BackOtter: a link that can't be looked up is an error, also where that
+    /// is tried again: opendal then went on with the entry after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cannot_be_looked_up_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("rustic-opendal-loop-{}", Id::random()));
+        let options = options([("root", dir.to_str().unwrap()), ("retry", "1")]);
+        let backend = OpenDALBackend::new("fs", options).unwrap();
+        backend.create().unwrap();
+        let path = dir.join(backend.path(FileType::Snapshot, &Id::random()));
+        // It leads to itself: ELOOP.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let (listed, sized) = (
+            backend.list(FileType::Snapshot),
+            backend.list_with_size(FileType::Snapshot),
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(listed.is_err(), "got {listed:?}");
+        assert!(sized.is_err(), "got {sized:?}");
     }
 
     /// BackOtter: an FTP server on this machine whose folders hold the lines
@@ -1277,6 +1587,10 @@ mod tests {
         assert!(below.list(FileType::Pack).is_err());
         let refused = backend(&[("", folder("snapshots"))]);
         assert!(refused.list(FileType::Snapshot).is_err());
+        // Nor does the folder above tell, if that is refused, too.
+        let all_refused = backend(&[]);
+        assert!(all_refused.list(FileType::Snapshot).is_err());
+        assert!(all_refused.list_with_size(FileType::Pack).is_err());
         let missing = backend(&[("", folder("data"))]);
         assert_eq!(missing.list(FileType::Snapshot).unwrap(), []);
     }

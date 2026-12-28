@@ -36,6 +36,7 @@ merge = ["dep:conflate"]
 clap = ["dep:clap"]
 opendal = [
   "reqwest",
+  "dep:backon",
   "dep:http",
   "dep:opendal",
   "dep:opendal-http-transport-reqwest",

@@ -2360,7 +2360,12 @@ Rust", below):
   dropbox, gcs, ghac, http, oss and s3, but not for webdav, onedrive, gdrive,
   swift, cos, obs, pcloud, yandex-disk, webhdfs and ipmfs. A server that
   answers 429 did nothing, so the request can be sent again.
-- New: a folder that an FTP server refuses is an error of the listing.
+- New, for a repository over OpenDAL: a listing that breaks off with an error
+  that is tried again, such as 503 or an I/O error, starts again from the
+  beginning. Up to .17 opendal went on with the broken one, and over
+  `opendal:fs` and Dropbox that could give a part of the files, or none, as
+  if it were all; `prune` then deleted packs that were in use. And a folder
+  that an FTP server refuses with 550 is an error of the listing.
 
 So rustic-bko still has to take rustic_backend from here, not from crates.io.
 The repository format, the nodes and what a restore writes are as in .17.
@@ -2388,26 +2393,45 @@ dropped in a rebase onto it:
 
   - "Not found" in the middle of a listing, which ends it, is an error (for
     services that list recursively, such as S3 and Azure Blob).
+  - After an error that is tried again, the folder is listed from the start
+    again, up to `retry` times, and what the broken listing gave is thrown
+    away; then it is an error. opendal's `RetryLayer` asks the broken listing
+    for more instead. 0.59.5's fs and Dropbox say then that they are at the
+    end, and where a link had to be looked up, that file is left out. So
+    listings have an operator of their own, without that layer. A service that
+    lists recursively starts again at its first page; if a large repository on
+    a bad connection can't be listed, a higher `retry` helps.
   - Where a service can't list recursively (fs, sftp, ftp, webdav and
-    others), the backend goes through the folders itself. opendal 0.59.5's
-    own recursion (`ServicerFlatLister`) has two faults. If the first answer
-    for a folder is an error that is tried again, such as 503, the folder is
-    left out, without an error: with `snapshots/` that is an empty list. And
-    a folder that is "not found" is asked for again without an end, which an
-    FTP server also says (550) of one that it refuses.
+    others), the backend goes through the folders itself: opendal 0.59.5's
+    own recursion (`ServicerFlatLister`) asks without an end for a folder
+    that is "not found". A folder is known by the `/` at the end of its path,
+    as 0.59.5's ipmfs calls folders files.
   - A folder that is "not found" is looked up once more. If it is there, it
-    was refused, and that is an error.
+    was refused, and that is an error: an FTP server gives the same answer
+    (550) for both. If an FTP server refuses the folder above as well, it is
+    an error too, as nothing shows then that the folder isn't there.
 
-  `a_folder_is_asked_for_again`, `an_ftp_folder_that_is_refused_is_an_error`
-  and `a_page_that_is_not_there_is_an_error` fail, or never end, without
-  them: run them before you drop any of it for a newer opendal.
+  `a_broken_listing_starts_again`, `a_dropbox_page_that_fails_is_no_end`,
+  `a_link_that_cannot_be_looked_up_is_an_error`,
+  `a_folder_that_is_called_a_file_is_listed`,
+  `an_ftp_folder_that_is_refused_is_an_error` and
+  `a_page_that_is_not_there_is_an_error` fail, or never end, without them:
+  run them before you drop any of it for a newer opendal.
 
-  Not covered, as upstream: a backup source on OpenDAL (`opendal:...`), which
-  is backed up as far as it could be listed, with a warning; it is listed by
-  opendal's own recursion, with the two faults above. Nor can the backend see
-  it where opendal takes "not found" for the end of the listing itself,
-  whatever the page: OneDrive, Azure Files and Data Lake, Dropbox and Yandex
-  Disk. The rest is then missing without an error.
+  Not covered: a backup source on OpenDAL (`opendal:...`). As upstream does,
+  it is backed up as far as it could be listed. opendal's own recursion lists
+  it, with `RetryLayer`, so files can be left out without a warning after an
+  error that is tried again.
+
+  Nor can the backend see where the service or opendal hides the error, and
+  the files are then missing without one:
+
+  - Some of opendal's services take "not found" for the end of the listing,
+    whatever the page: OneDrive, Azure Files and Data Lake, Dropbox, Yandex
+    Disk, WebHDFS, and Google Drive if it doesn't find the folder again.
+  - An FTP server that answers LIST of a folder it can't open with success
+    and no lines. vsftpd should be one ("226 Transfer done (but failed to
+    open directory)"); that wasn't tried.
 
 Limits that are upstream's too:
 
@@ -2415,6 +2439,9 @@ Limits that are upstream's too:
   is followed, a link to a folder below `data/` isn't. A local repository,
   without `opendal:`, follows neither: a snapshot file that is a link isn't
   listed there, so `prune` takes the packs that only it needs for unused.
+  A link that leads nowhere at the time, such as to a disk that isn't mounted,
+  isn't listed over OpenDAL either, and without a warning: don't run `prune`
+  then.
 - FTP over TLS (`ftps://`) panics: rustls is built with two crypto providers
   (ring for FTP, aws-lc-rs for HTTP) and is told to use none of them.
 
