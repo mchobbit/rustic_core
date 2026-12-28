@@ -11,14 +11,15 @@ use bytes::Bytes;
 use bytesize::ByteSize;
 use log::{error, trace, warn};
 use opendal::{
-    Entry, HttpTransporter, Metadata, OperationContext,
+    Entry, Metadata,
     blocking::{Operator, StdReader},
     layers::{
-        ConcurrentLimitLayer, LoggingLayer, RetryEvent, RetryInterceptor, RetryLayer, ThrottleLayer,
+        ConcurrentLimitLayer, HttpClientLayer, LoggingLayer, RetryEvent, RetryInterceptor,
+        RetryLayer, ThrottleLayer,
     },
     options::{ListOptions, ReadOptions},
+    raw::HttpClient,
 };
-use opendal_http_transport_reqwest::ReqwestTransport;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use tokio::runtime::Runtime;
 use typed_path::UnixPathBuf;
@@ -70,6 +71,23 @@ impl RetryInterceptor for CompactRetryInterceptor {
             attempt = event.attempt,
         );
     }
+}
+
+/// BackOtter: refuses the options in `options` that the service `scheme`
+/// must not be given. opendal takes the scheme and the names in any case.
+fn refuse_options(scheme: &str, options: &BTreeMap<String, String>) -> RusticResult<()> {
+    let scheme = scheme.to_lowercase();
+    for option in options.keys() {
+        // New in opendal 0.58: 0.57 would ignore it.
+        if scheme == "s3" && ["profile", "aws_profile"].contains(&&*option.to_lowercase()) {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "This build has no S3 option `{option}`. Please set the environment variable AWS_PROFILE instead.",
+            )
+            .attach_context("option", option.as_str()));
+        }
+    }
+    Ok(())
 }
 
 /// Throttling parameters
@@ -169,9 +187,8 @@ impl OpenDALBackend {
             .map(|t| Throttle::from_str(t))
             .transpose()?;
 
-        let client = reqwest_client(&options)?;
-        let http_transport = HttpTransporter::new(ReqwestTransport::new(client));
-        let operation_context = OperationContext::new().with_http_transport(http_transport);
+        // opendal 0.57 (Rust 1.85, see Cargo.toml) takes the client in a layer
+        let http_client = HttpClient::with(reqwest_client(&options)?);
 
         let scheme = path
             .as_ref()
@@ -179,6 +196,12 @@ impl OpenDALBackend {
             .next()
             .unwrap_or_else(|| path.as_ref());
 
+        refuse_options(scheme, &options)?;
+
+        // BackOtter: opendal registers its services before main, in a static
+        // that the linker leaves out where nothing else of that crate is used
+        // (0.57 on macOS). Only the first call does anything.
+        opendal::init_default_registry();
         let mut operator = opendal::Operator::via_iter(scheme, options)
             .map_err(|err| {
                 RusticError::with_source(
@@ -188,7 +211,8 @@ impl OpenDALBackend {
                 )
                 .attach_context("path", path.as_ref().to_string())
                 .attach_context("schema", scheme.to_string())
-            })?.with_context(operation_context)
+            })?
+            .layer(HttpClientLayer::new(http_client))
             .layer(
                 RetryLayer::new()
                     .with_max_times(max_retries)
@@ -721,6 +745,69 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// BackOtter: an option that opendal 0.57 would ignore is refused, in
+    /// any case: opendal takes the scheme and the names of options so.
+    #[test]
+    fn s3_profile_is_refused() {
+        let options = |option: &str| {
+            [("bucket", "b"), ("region", "r"), (option, "p")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into()
+        };
+        assert!(OpenDALBackend::new("s3", options("root")).is_ok());
+        assert!(OpenDALBackend::new("S3", options("Root")).is_ok());
+        for (scheme, option) in [
+            ("s3", "profile"),
+            ("s3", "aws_profile"),
+            ("s3", "Profile"),
+            ("S3:", "AWS_Profile"),
+        ] {
+            let err = OpenDALBackend::new(scheme, options(option)).unwrap_err();
+            assert!(err.to_string().contains("AWS_PROFILE"), "{err}");
+        }
+    }
+
+    /// BackOtter: every service that Cargo.toml turns on is there. Most want
+    /// options, and say so; one left out has no such scheme.
+    #[test]
+    fn every_service_is_registered() {
+        let mut schemes = vec![
+            "azblob",
+            "azdls",
+            "azfile",
+            "b2",
+            "cos",
+            "dropbox",
+            "fs",
+            "ftp",
+            "gcs",
+            "gdrive",
+            "ghac",
+            "http",
+            "ipmfs",
+            "memory",
+            "obs",
+            "onedrive",
+            "oss",
+            "pcloud",
+            "s3",
+            "swift",
+            "webdav",
+            "webhdfs",
+            "yandex-disk",
+        ];
+        #[cfg(not(windows))]
+        schemes.push("sftp");
+        let unknown = OpenDALBackend::new("no-such-scheme", BTreeMap::new()).unwrap_err();
+        assert!(unknown.to_string().contains("not registered"), "{unknown}");
+        for scheme in schemes {
+            if let Err(err) = OpenDALBackend::new(scheme, BTreeMap::new()) {
+                let err = err.to_string();
+                assert!(!err.contains("not registered"), "{scheme}: {err}");
+            }
+        }
     }
 
     #[test]
