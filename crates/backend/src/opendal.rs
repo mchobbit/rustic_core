@@ -416,16 +416,20 @@ impl OpenDALBackend {
     /// opendal 0.59.5's have lost their place by then: fs and Dropbox say that
     /// it is at its end, and where a link had to be looked up that entry is
     /// left out.
+    ///
+    /// A line of an FTP server that wasn't understood is an error, too.
     fn entries(
         &self,
         folder: &str,
         options: &ListOptions,
     ) -> opendal::Result<Vec<opendal::Result<Entry>>> {
+        let ftp = self.operator.info().scheme() == "ftp";
         let list = || {
             let mut entries = Vec::new();
             for entry in self.lister.lister_options(folder, options.clone())? {
                 match entry {
                     Err(err) if err.is_temporary() => return Err(err),
+                    Ok(entry) if ftp => entries.push(understood(entry, folder)),
                     entry => entries.push(entry),
                 }
             }
@@ -454,15 +458,47 @@ impl OpenDALBackend {
         if self.operator.exists(folder)? {
             return Ok(false);
         }
-        // `exists` is false as well if the folder above is refused.
-        Ok(self.operator.info().scheme() != "ftp"
-            || self
-                .entries(get_parent(folder), &ListOptions::default())?
-                .iter()
-                .all(|entry| {
-                    !matches!(entry, Err(err) if err.kind() == opendal::ErrorKind::NotFound)
-                }))
+        // `exists` is false as well if the folder above is refused, or if the
+        // line for `folder` wasn't understood.
+        if self.operator.info().scheme() == "ftp" {
+            for entry in self.entries(get_parent(folder), &ListOptions::default())? {
+                match entry {
+                    Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(false),
+                    entry => _ = entry?,
+                }
+            }
+        }
+        Ok(true)
     }
+}
+
+/// BackOtter: `entry` of `folder` on an FTP server, or an error if it is a
+/// line that wasn't understood. suppaftp 10.0.2 makes such a line a file that
+/// is called what the whole line says, for example where the group's name has
+/// a space in it, or where a `+` (an ACL) or a `.` (`SELinux`) follows the mode.
+///
+/// Other lines, such as `total 8`, aren't entries. The folder itself and the
+/// one above it, which some servers list too, aren't needed.
+fn understood(entry: Entry, folder: &str) -> opendal::Result<Entry> {
+    let path = entry.path();
+    let line = path.strip_prefix(folder).unwrap_or(path);
+    let starts_like = |form: &[&[u8]]| {
+        line.len() > form.len()
+            && line
+                .bytes()
+                .zip(form)
+                .all(|(byte, any)| any.contains(&byte))
+    };
+    let (mode, digit): (&[u8], &[u8]) = (b"-rwxsStT", b"0123456789");
+    let ls = [&[b"-dl", mode, mode, mode][..], &[mode; 6]].concat();
+    let dos = [digit, digit, b"-", digit, digit, b"-", digit, digit];
+    if (starts_like(&ls) || starts_like(&dos)) && !line.ends_with(" .") && !line.ends_with(" ..") {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::Unexpected,
+            format!("the FTP server's line `{line}` was not understood"),
+        ));
+    }
+    Ok(entry)
 }
 
 /// One entry of a listing: `None` where it is not there, and the error
@@ -1593,6 +1629,58 @@ mod tests {
         assert!(all_refused.list_with_size(FileType::Pack).is_err());
         let missing = backend(&[("", folder("data"))]);
         assert_eq!(missing.list(FileType::Snapshot).unwrap(), []);
+
+        // Nor if its line for the folder isn't understood.
+        for line in [
+            "drwxr-x--- 2 me domain users 4096 Dec 28 2026 snapshots",
+            "drwxr-x---+ 2 me me 4096 Dec 28 2026 snapshots",
+            "drwxr-x---. 2 me me 4096 Dec 28 2026 snapshots",
+            "lrwxrwxrwx. 1 me me 9 Dec 28 2026 snapshots -> /elsewhere/snapshots",
+            "12-28-2026  03:19PM  <DIR>  snapshots",
+        ] {
+            let lines = format!("{}{line}\r\n", folder("data"));
+            let refused = backend(&[("", lines)]);
+            let err = refused.list(FileType::Snapshot).unwrap_err().to_string();
+            assert!(err.contains(line), "{line}: {err}");
+        }
+    }
+
+    /// BackOtter: a line of an FTP server that isn't understood is an error,
+    /// not a file that isn't listed; what isn't an entry is no error.
+    #[test]
+    fn an_ftp_line_that_is_not_understood_is_an_error() {
+        let (first, second) = (Id::random(), Id::random());
+        let line = |rest: &str, id: &Id| {
+            format!("-rw-r--r--{rest} 7 Dec 28 2026 {}", id.to_hex().as_str())
+        };
+        let backend = |lines: String| {
+            let (url, _) = ftp_server(move |_| Some(lines.clone()));
+            OpenDALBackend::new("ftp", options([("endpoint", &url), ("retry", "off")])).unwrap()
+        };
+        let whole = backend(format!(
+            "total 8\r\ndrwxr-xr-x+ 2 me me 4096 Dec 28 2026 .\r\n\
+             drwxr-xr-x 2 me domain users 4096 Dec 28 2026 ..\r\n{}\r\n",
+            line(" 1 me me", &first)
+        ));
+        assert_eq!(whole.list(FileType::Snapshot).unwrap(), [first]);
+        assert_eq!(
+            whole.list_with_size(FileType::Snapshot).unwrap(),
+            [(first, 7)]
+        );
+        for rest in [" 1 me domain users", "+ 1 me me", ". 1 me me"] {
+            let (good, bad) = (line(" 1 me me", &first), line(rest, &second));
+            let short = backend(format!("{good}\r\n{bad}\r\n"));
+            for err in [
+                short.list(FileType::Snapshot).map(|_| ()).unwrap_err(),
+                short
+                    .list_with_size(FileType::Snapshot)
+                    .map(|_| ())
+                    .unwrap_err(),
+            ] {
+                let err = err.to_string();
+                assert!(err.contains(&bad), "{bad}: {err}");
+            }
+        }
     }
 
     /// BackOtter (RUSTSEC-2026-0271): no option starts an FTP command of its

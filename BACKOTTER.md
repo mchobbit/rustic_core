@@ -2408,13 +2408,21 @@ dropped in a rebase onto it:
     as 0.59.5's ipmfs calls folders files.
   - A folder that is "not found" is looked up once more. If it is there, it
     was refused, and that is an error: an FTP server gives the same answer
-    (550) for both. If an FTP server refuses the folder above as well, it is
-    an error too, as nothing shows then that the folder isn't there.
+    (550) for both. If an FTP server refuses the folder above as well, or that
+    can't be listed whole, it is an error too, as nothing shows then that the
+    folder isn't there.
+  - A line of an FTP server that suppaftp 10.0.2 can't read is an error, for
+    example where the group's name has a space in it, or where a `+` (an ACL)
+    or a `.` (SELinux) follows the mode. suppaftp makes it a file that is
+    called what the whole line says, so a snapshot was left out, and a refused
+    folder counted as missing. Such a line is known by its start: a mode as
+    `ls` writes it, or a date as DOS does. `total 8` is no error.
 
   `a_broken_listing_starts_again`, `a_dropbox_page_that_fails_is_no_end`,
   `a_link_that_cannot_be_looked_up_is_an_error`,
   `a_folder_that_is_called_a_file_is_listed`,
-  `an_ftp_folder_that_is_refused_is_an_error` and
+  `an_ftp_folder_that_is_refused_is_an_error`,
+  `an_ftp_line_that_is_not_understood_is_an_error` and
   `a_page_that_is_not_there_is_an_error` fail, or never end, without them:
   run them before you drop any of it for a newer opendal.
 
@@ -2432,6 +2440,8 @@ dropped in a rebase onto it:
   - An FTP server that answers LIST of a folder it can't open with success
     and no lines. vsftpd should be one ("226 Transfer done (but failed to
     open directory)"); that wasn't tried.
+  - An FTP server whose lines have a form that is neither that of `ls` nor
+    that of DOS, if suppaftp can't read them.
 
 Limits that are upstream's too:
 
