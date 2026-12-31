@@ -2369,6 +2369,23 @@ Rust", below):
   repository file there that is a link, but for `config`; `init` over FTP
   stops if it can't tell whether there is a `config`.
 
+0.14.0+backotter.19 is .18 with more errors, for a repository over OpenDAL,
+where the server or opendal hides a folder without one ("Upstream fixes taken
+on 0.14.0", below, with what stays open). Such a folder counted as empty or
+missing, and `prune` then deletes packs that are in use, or takes packs that
+are there for gone:
+
+- WebDAV, OneDrive, WebHDFS, IPFS, Azure Files and Data Lake: a folder that
+  the one above it shows, but that is "not found" when it is listed.
+- OneDrive: an entry that opendal puts in another folder, as it does if the
+  server names the drive by its ID. And a repository in a folder with a space
+  or an accent in its name works: its packs weren't listed.
+- WebDAV: a server that gives whole URLs works, too, with the limits named
+  below. Its packs weren't listed.
+- FTP: what `ls` says against a folder, sent as a line of the listing, and a
+  link in the place of a folder of packs. A warning names any other link that
+  isn't followed.
+
 So rustic-bko still has to take rustic_backend from here, not from crates.io.
 The repository format, the nodes and what a restore writes are as in .17.
 
@@ -2413,25 +2430,94 @@ dropped in a rebase onto it:
     was refused, and that is an error: an FTP server gives the same answer
     (550) for both. If an FTP server refuses the folder above as well, or that
     can't be listed whole, it is an error too, as nothing shows then that the
-    folder isn't there.
+    folder isn't there. The same goes for a repository's own folder that an
+    FTP server shows as an empty one (.19).
+  - A folder that opendal says nothing at all of is taken for "not found"
+    (.19). A service that doesn't find a folder makes opendal give an empty
+    listing, without an error; for a folder that is there, also an empty one,
+    some give the folder itself (`gives_folder_itself`, by 0.59.5's sources:
+    azdls, azfile, fs, ipmfs, onedrive, webdav and webhdfs; for webdav it is
+    the server that does, as RFC 4918 9.1 asks). So these are errors:
+    - a folder below that the folder above it showed, but that isn't found
+      when it is listed. A folder that someone removes between those two
+      listings is one, too: run the command again. (rustic removes none.)
+    - `snapshots`, `index`, `keys`, `data` or `config` if it isn't found, but
+      the repository's own folder shows it (not over `opendal:fs`: "Links in a
+      repository", below). If that folder isn't there or is refused, they
+      count as missing, as before. Over WebDAV a refusal (403) is tried again
+      first, as opendal calls it an error for now: ownCloud gives it while a
+      file is locked. On a server that always refuses that folder, each such
+      look takes 31 to 62 seconds with the default `retry` of 5 (39 when
+      `init` was tried); with `retry` off, one refusal is enough.
+      If opendal can't read the folder's listing, a folder that isn't found is
+      an error. `config` counts as missing then, with a warning, so that `init`
+      works: 0.59.5's onedrive can't read a folder that has something in it
+      that is neither a file nor a folder, by Microsoft's documentation a
+      OneNote notebook, for example. If the server hides a `config` that is
+      there, `init` writes a new one over it then, as in .18, and doesn't wait
+      after the warning ("`config` was not found, and is taken for missing").
+      So where there may be a repository already, run `snapshots` before
+      `init`: it gives the same warning, and writes nothing.
+
+    What this costs:
+    - A WebDAV server that leaves the folder itself out of its answer can't be
+      used any more: each empty folder is an error there, and `init` makes 256.
+      No such server is known.
+    - Over `opendal:fs` a stray folder in `data/` whose name ends with a
+      space is an error, as opendal takes the space off. Rename it.
+  - An entry whose path isn't in the folder that was listed is an error, where
+    the backend goes through the folders itself (.19). 0.59.5's onedrive only
+    knows parent paths that start with `/drive/root:`. Where the server writes
+    `/drives/<id>/root:` it made `ab/` of `data/ab/`, which wasn't found, and
+    no pack was listed. Such a drive can't be used now. opendal cuts as many
+    bytes off such a path (`/ab`) as the repository's own folder has, so with a
+    folder whose name is longer than that it panics, in a release build too.
+    That stops the command as well: nothing is taken for missing.
+  - What stands before the listed folder in an entry's path is taken off
+    (`path_in`, .19):
+    - By Microsoft's documentation OneDrive's parent paths are
+      percent-encoded, and 0.59.5's onedrive doesn't decode them. For a
+      repository in `/my repo` it makes `o/data/ab/` of `/my%20repo/data/ab`,
+      which wasn't found, and no pack was listed. With debug assertions on,
+      opendal panics at such a path; without them it doesn't, as an encoded
+      path is never the shorter one.
+    - A WebDAV server may give whole URLs (RFC 4918 8.3), and 0.59.5's webdav
+      makes `http://host/data/ab/` of them. No pack was listed there either.
+      Two limits stay on such a server, and nothing is lost by them, as the
+      command stops. If the name of the repository's folder has letters in it
+      that aren't ASCII, opendal may panic, in a release build too: it cuts
+      off as many bytes as that path has, which can end inside a letter. And
+      a repository's folder that is itself called `config`, `snapshots`,
+      `index`, `keys` or `data` can be taken for that item in it, so `init`
+      stops in a folder called `config`. Take another name.
   - A line of an FTP server that suppaftp 10.0.2 can't read is an error, for
     example where the group's name has a space in it, or where a `+` (an ACL)
     or a `.` (SELinux) follows the mode. suppaftp makes it a file that is
     called what the whole line says, so a snapshot was left out, and a refused
     folder counted as missing. Such a line is known by its start: a mode as
-    `ls` writes it, or a date and a time as DOS does. `total 8` is no error. A
-    file whose own name starts like that is one, though.
+    `ls` writes it, since .19 also with the `?` of GNU's for what it can't look
+    up, or a date and a time as DOS does. `total 8` is no error. A file whose
+    own name starts like that is one, though.
+  - An FTP server that runs `ls` can send what `ls` says against a folder as a
+    line of the listing, with success: `ls: data/ab/: Permission denied`. For
+    suppaftp that is a file, too, and the folder looked empty. Such a line is
+    known by the `: ` in it, no size and no time (`is_message`, .19). If there
+    is nothing else, the folder is "not found", as `ls` says that in the same
+    way: an error if the folder above shows it. Beside files it is an error at
+    once. Not caught is a message without `: `, as it looks like a header
+    (`insgesamt 8`).
   - Over FTP a `config` that is "not found" is confirmed in the same way.
     `init` took a config that it couldn't see for missing, and wrote a new
     one over it; now it stops before it writes anything. As a server can show
     a folder that it can't read as an empty one, the file is asked for, too
     (RETR). A `config` that can't be read either still counts as missing
     there.
-  - A repository file on an FTP server that is a link and has an ID for a name
-    is an error, as the server doesn't say whether what it leads to is there.
-    It was left out without one. Links with other names still are, and one to
-    a folder below `data/` isn't followed. A `config` that is a link is used,
-    as in .17.
+  - A link on an FTP server is an error if it has an ID for a name, or, since
+    .19, is in the place of one of the folders `data/00` to `data/ff` (in
+    either case): the server doesn't say what it leads to, or whether that is
+    there. The file or the packs were left out without an error. Any other
+    link isn't followed, and a warning names it. A `config` that is a link is
+    used, as in .17.
 
   `a_broken_listing_starts_again`, `a_dropbox_page_that_fails_is_no_end`,
   `a_link_that_cannot_be_looked_up_is_an_error`,
@@ -2439,9 +2525,33 @@ dropped in a rebase onto it:
   `an_ftp_folder_that_is_refused_is_an_error`,
   `an_ftp_config_that_may_be_there_is_an_error`,
   `what_is_no_file_of_the_repository_is_left_out`,
-  `an_ftp_line_that_is_not_understood_is_an_error` and
+  `an_ftp_line_that_is_not_understood_is_an_error`,
+  `a_folder_that_is_shown_but_not_found_is_an_error`,
+  `a_folder_that_gives_nothing_is_an_error`,
+  `what_is_beside_the_repository_does_not_stop_init`,
+  `a_folder_above_that_is_refused_once_is_asked_for_again`,
+  `a_folder_that_goes_meanwhile_is_an_error`,
+  `an_entry_of_another_folder_is_an_error`,
+  `a_path_with_a_part_of_the_root_is_listed`,
+  `a_webdav_listing_with_whole_urls_is_listed`,
+  `what_ls_says_over_ftp_is_no_file`,
+  `a_link_over_ftp_is_an_error_or_a_warning` and
   `a_page_that_is_not_there_is_an_error` fail, or never end, without them:
   run them before you drop any of it for a newer opendal.
+
+  None of this may refuse a good repository. On 2026-12-29 a test that isn't in
+  this branch (`a_repository_is_used_in_full`, in the port to opendal 0.60.0)
+  made repositories in folders with several kinds of names, backed up to them,
+  checked them with all their data, forgot snapshots, pruned, took away the
+  empty folders, and compared each listing with the disk. .19 passed it over
+  `opendal:fs`, WebDAV (Apache 2.4.67's mod_dav), sftp (macOS's OpenSSH) and ftp
+  (two small servers written for it; one sends what `ls` says as a line; the
+  folder above the repository was made first, see the limits below). The other
+  services, and WebDAV with whole URLs, were only tried with made-up
+  answers, in the form that 0.59.5 reads. IPFS and OneDrive's encoded paths are
+  tried only without debug assertions, as opendal panics there with them
+  (`CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false` and
+  `CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false`).
 
   Not covered: a backup source on OpenDAL (`opendal:...`). As upstream does,
   it is backed up as far as it could be listed. opendal's own recursion lists
@@ -2451,26 +2561,55 @@ dropped in a rebase onto it:
   Nor can the backend see where the service or opendal hides the error, and
   the files are then missing without one:
 
-  - Some of opendal's services take "not found" for the end of the listing,
-    whatever the page: OneDrive, Azure Files and Data Lake, Dropbox, Yandex
-    Disk, WebHDFS, and Google Drive if it doesn't find the folder again.
+  - pcloud, yandex-disk and sftp say nothing of a folder that isn't found, and
+    it looks like an empty one: the first two give the folder itself for
+    neither, and sftp gives it only if the server lists `.`, as OpenSSH does.
+    (A folder that an SFTP server refuses is an error.)
+  - Some of opendal's services take "not found" for the end of the listing: on
+    a later page OneDrive, Azure Files and Data Lake, Yandex Disk and WebHDFS,
+    and on any page Dropbox, and Google Drive if it doesn't find the folder
+    again.
   - An FTP server that answers LIST of a folder it can't open with success
-    and no lines. By its source vsftpd is one ("226 Transfer done (but failed
-    to open directory)"); that wasn't tried. If `snapshots/` is such a folder,
+    and no lines, as that is what it says of an empty folder. By its source
+    vsftpd is one ("226 Transfer done (but failed to open directory)"); that
+    wasn't tried. 0.59.5's listing doesn't tell the two apart (0.60.0's tries
+    to change into the folder). A check looks possible, but isn't made: 0.59.5
+    changes into its `root` when it connects, so one more connection for each
+    folder that looks empty, with that as the `root`, would show it. (Only for
+    a folder that is shown: opendal makes a `root` that isn't there.)
+    If `snapshots/` is such a folder,
     `prune` takes every pack for unused, and it or a later one deletes them:
     before `prune` over FTP, see that `snapshots` lists every snapshot.
+  - A server that leaves a folder or a file out of the listing of the folder
+    above it.
+  - OneDrive, if the server names the drive by its ID and the repository isn't
+    in the drive's own root: opendal cuts off the start of the names in the
+    repository's own folder (in `/a` it makes `apshots` of `snapshots`). So
+    `snapshots`, `index`, `keys`, `data` or `config` still counts as missing if
+    that folder shows it, but the server answers 404 for it. No pack is lost by
+    that, as `data/` can't be listed on such a drive (above), so `prune` stops.
+    But `init` would write a new `config` over one that is hidden like this.
+  - A `config` that is there, but that the server hides (404), if the
+    repository's own folder can't be read whole either: `init` writes a new one
+    over it, as in .18. Where opendal can't read that folder's listing, a
+    warning says so: look for it before `init` (above). Where the server
+    refuses the folder, no warning says that `config` is taken for missing.
   - An FTP server whose lines have a form that is neither that of `ls` nor
     that of DOS, if suppaftp can't read them.
 
 Limits that are upstream's too:
 
 - Links in a repository. Over `opendal:fs` and `opendal:sftp` a link to a file
-  is followed, a link to a folder below `data/` isn't. A local repository,
+  is followed, a link to a folder below `data/` isn't, and no warning says so
+  (over FTP: above). A local repository,
   without `opendal:`, follows neither: a snapshot file that is a link isn't
   listed there, so `prune` takes the packs that only it needs for unused.
   A link that leads nowhere at the time, such as to a disk that isn't mounted,
-  isn't listed over OpenDAL either, and without a warning: don't run `prune`
-  then.
+  isn't listed over `opendal:fs` and `opendal:sftp` either, and without a
+  warning, also in the place of `snapshots` or `data`: don't run `prune` then.
+- Over FTP `init` stops if the folder above the repository's own isn't there:
+  opendal 0.59.5 makes only the last one. Make the others first. (It was so in
+  .18, with the same error: "`config` was not found, but it may be there".)
 - FTP over TLS (`ftps://`) panics: rustls is built with two crypto providers
   (ring for FTP, aws-lc-rs for HTTP) and is told to use none of them.
 

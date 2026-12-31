@@ -4,6 +4,7 @@ use std::{
     ffi::OsStr,
     str::FromStr,
     sync::{Arc, OnceLock},
+    time::SystemTime,
     vec::IntoIter,
 };
 
@@ -363,6 +364,10 @@ impl OpenDALBackend {
     /// A service that can't list recursively is listed folder by folder here.
     /// opendal would do that by itself, but 0.59.5 asks for ever for a folder
     /// that is "not found".
+    ///
+    /// An FTP server doesn't say what a link leads to. There one that has the
+    /// name of a file or of a folder of packs is an error, and a warning names
+    /// any other.
     fn files(&self, tpe: FileType) -> RusticResult<Vec<Entry>> {
         let failed = |err| {
             RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
@@ -372,16 +377,18 @@ impl OpenDALBackend {
             recursive: self.operator.info().capability().list_with_recursive,
             ..Default::default()
         };
-        let mut folders = vec![tpe.dirname().to_string() + "/"];
+        let top = tpe.dirname().to_string() + "/";
+        let mut folders = vec![top.clone()];
         let mut files = Vec::new();
         while let Some(folder) = folders.pop() {
             let mut begun = false;
             for entry in self.entries(&folder, &options).map_err(failed)? {
                 // An error ends opendal's listing. So "not found" is the
                 // folder, if it comes first; a file that goes meanwhile is
-                // left out by opendal.
+                // left out by opendal. A folder below was seen in the one
+                // above it.
                 let Some(entry) = listed(entry, tpe) else {
-                    if begun || !self.is_missing(&folder).map_err(failed)? {
+                    if begun || folder != top || !self.is_missing(&folder).map_err(failed)? {
                         return Err(RusticError::new(
                             ErrorKind::Backend,
                             "Listing `{type}` broke off: `{folder}` or the rest of it was not found.",
@@ -393,7 +400,7 @@ impl OpenDALBackend {
                 };
                 let entry = entry?;
                 begun = true;
-                let path = entry.path();
+                let path = path_in(&entry, &folder).unwrap_or_else(|| entry.path().to_string());
                 // A folder's path ends with '/', but for a link to one, which
                 // isn't followed. 0.59.5's ipmfs calls folders files.
                 if path.ends_with('/') {
@@ -401,12 +408,20 @@ impl OpenDALBackend {
                     // servers `.` and `..`.
                     let itself = path == folder || matches!(entry.name(), "./" | "../");
                     if !options.recursive && !itself {
-                        folders.push(path.to_string());
+                        folders.push(path);
                     }
                 } else if entry.metadata().is_file() {
                     files.push(entry);
-                } else if self.is_ftp() && Id::parse_some(entry.name(), tpe).is_some() {
-                    return Err(failed(ftp_link(path)));
+                } else if self.is_ftp() {
+                    // It is a link: `ls` lines of other kinds aren't understood.
+                    if Id::parse_some(entry.name(), tpe).is_some()
+                        || folder == "data/" && is_pack_folder(entry.name())
+                    {
+                        return Err(failed(ftp_link(&path)));
+                    }
+                    warn!(
+                        "`{path}` is a link, which isn't followed over FTP: if it leads to a folder, what is in it isn't listed"
+                    );
                 }
             }
         }
@@ -421,21 +436,66 @@ impl OpenDALBackend {
     /// it is at its end, and where a link had to be looked up that entry is
     /// left out.
     ///
-    /// A line of an FTP server that wasn't understood is an error, too.
+    /// A line of an FTP server that wasn't understood is an error, too. So is
+    /// an entry of another folder, which opendal makes of a path that it can't
+    /// read: 0.59.5's onedrive does if the server names the drive by its ID.
+    /// And a folder that isn't given itself where it should be was "not found",
+    /// as is one of which an FTP server only gives what `ls` says against it.
+    ///
+    /// A refusal is tried again, too, where opendal calls it an error for now, as
+    /// 0.59.5's webdav does: ownCloud answers 403 while a file is locked. That
+    /// goes for `/` as well (`is_missing`). If the server always refuses it, that
+    /// costs 31 to 62 seconds each time with the default `retry`, but a refusal
+    /// that passes must not make what `/` shows count as missing.
     fn entries(
         &self,
         folder: &str,
         options: &ListOptions,
     ) -> opendal::Result<Vec<opendal::Result<Entry>>> {
         let ftp = self.is_ftp();
+        // The paths in the repository's own folder don't start with its "/".
+        let walked = !options.recursive && folder != "/";
         let list = || {
             let mut entries = Vec::new();
+            let mut said = None;
             for entry in self.lister.lister_options(folder, options.clone())? {
                 match entry {
                     Err(err) if err.is_temporary() => return Err(err),
-                    Ok(entry) if ftp => entries.push(understood(entry, folder)),
+                    Ok(entry) if walked && path_in(&entry, folder).is_none() => {
+                        entries.push(Err(opendal::Error::new(
+                            opendal::ErrorKind::Unexpected,
+                            format!("`{}` was listed in `{folder}`", entry.path()),
+                        )));
+                    }
+                    Ok(entry) if ftp => match understood(entry, folder) {
+                        Ok(entry) if is_message(&entry, folder) => {
+                            let path = entry.path();
+                            let line = path.strip_prefix(folder).unwrap_or(path);
+                            said = said.or_else(|| Some(line.to_string()));
+                        }
+                        entry => entries.push(entry),
+                    },
                     entry => entries.push(entry),
                 }
+            }
+            if let Some(line) = said {
+                // That the folder isn't there is one of the things `ls` says.
+                let kind = if entries.is_empty() {
+                    warn!("Listing `{folder}`, the FTP server said: {line}");
+                    opendal::ErrorKind::NotFound
+                } else {
+                    opendal::ErrorKind::Unexpected
+                };
+                entries.push(Err(opendal::Error::new(
+                    kind,
+                    format!("listing `{folder}`, the FTP server said: {line}"),
+                )));
+            }
+            if walked && entries.is_empty() && self.gives_folder_itself() {
+                entries.push(Err(opendal::Error::new(
+                    opendal::ErrorKind::NotFound,
+                    format!("nothing was listed for `{folder}`, not even itself"),
+                )));
             }
             Ok(entries)
         };
@@ -457,6 +517,18 @@ impl OpenDALBackend {
 
     fn is_ftp(&self) -> bool {
         self.operator.info().scheme() == "ftp"
+    }
+
+    /// Whether a listing of a folder by this service has the folder itself in
+    /// it, also if it is empty. These services give nothing at all, and no
+    /// error, for one that is "not found". So do pcloud, yandex-disk and sftp,
+    /// but the first two give nothing for an empty folder, too, and sftp gives
+    /// the folder itself only if the server lists `.`.
+    fn gives_folder_itself(&self) -> bool {
+        matches!(
+            self.operator.info().scheme(),
+            "azdls" | "azfile" | "fs" | "ipmfs" | "onedrive" | "webdav" | "webhdfs"
+        )
     }
 
     /// What is known of `config`, or `None` if it isn't there: `init` writes a
@@ -487,29 +559,105 @@ impl OpenDALBackend {
         }
     }
 
-    /// Whether `path`, which was "not found", isn't there. An FTP server
-    /// says "not found" (550) of a folder that it refuses, too, so there the
-    /// folder above has to show it.
+    /// Whether `path` in the repository's own folder, which was "not found",
+    /// isn't there: that folder must not show it.
+    ///
+    /// An FTP server says "not found" (550) of a folder that it refuses, too,
+    /// and can show such a folder as an empty one. So there the repository's
+    /// folder has to be listed; elsewhere it may be missing or refused.
+    ///
+    /// fs isn't asked: what it shows but doesn't find is a link that leads
+    /// nowhere, which opendal 0.59.5 leaves out of a listing. And a link beside
+    /// the repository that can't be looked up would be an error.
+    ///
+    /// Other services can fail at what is beside the repository, too: 0.59.5's
+    /// onedrive can't read a folder with a notebook in it. That must not stop
+    /// `init`, so `config` is missing then, with a warning. A folder isn't, as
+    /// `prune` would take what is in it for gone.
     fn is_missing(&self, path: &str) -> opendal::Result<bool> {
         if self.operator.exists(path)? {
             return Ok(false);
         }
-        // `exists` is false as well if the folder above is refused, or if the
-        // line for `path` wasn't understood.
-        if self.is_ftp() {
-            for entry in self.entries(get_parent(path), &ListOptions::default())? {
-                match entry {
-                    Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(false),
-                    entry => _ = entry?,
+        let ftp = self.is_ftp();
+        if !ftp && (!self.gives_folder_itself() || self.operator.info().scheme() == "fs") {
+            return Ok(true);
+        }
+        let above = self
+            .entries(get_parent(path), &ListOptions::default())
+            .unwrap_or_else(|err| vec![Err(err)]);
+        if ftp && above.is_empty() && path != "config" {
+            return Ok(false);
+        }
+        for entry in above {
+            match entry {
+                // The path can start with a part of the repository's own folder
+                // (`path_in`).
+                Ok(entry) if entry.name().trim_end_matches('/') == path.trim_end_matches('/') => {
+                    return Ok(false);
                 }
+                Ok(_) => {}
+                Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(!ftp),
+                Err(err) if err.kind() == opendal::ErrorKind::PermissionDenied && !ftp => {
+                    return Ok(true);
+                }
+                Err(err)
+                    if err.kind() == opendal::ErrorKind::Unexpected
+                        && !err.is_temporary()
+                        && !ftp =>
+                {
+                    if path == "config" {
+                        warn!(
+                            "`config` was not found, and is taken for missing: the folder it would be in can't be listed: {err}"
+                        );
+                        return Ok(true);
+                    }
+                    return Err(opendal::Error::new(
+                        opendal::ErrorKind::Unexpected,
+                        format!(
+                            "`{path}` was not found, but it may be there, as the folder above it can't be listed; if it isn't there, make it"
+                        ),
+                    )
+                    .set_source(err));
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(true)
     }
 }
 
-/// BackOtter: the error for a repository file that is a link on an FTP server,
-/// which doesn't say what the link leads to.
+/// BackOtter: whether `name` is that of a folder in `data/` that packs are in,
+/// such as `ab`, or `AB` where the file system or the server ignores the case.
+fn is_pack_folder(name: &str) -> bool {
+    matches!(name.as_bytes(), [a, b]
+        if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
+}
+
+/// BackOtter: the path of `entry` in the listing of `folder`, or `None` if it
+/// is in another folder. Something can stand before `folder` in it, up to a `/`:
+///
+/// - `OneDrive` gives paths percent-encoded. 0.59.5's onedrive takes as many
+///   bytes off them as the repository's own folder has without that, so of
+///   `/my%20repo/keys/a` in `/my repo` it makes `o/keys/a`.
+/// - A `WebDAV` server may give whole URLs, and 0.59.5's webdav then makes
+///   `http://host/keys/a` of them.
+fn path_in(entry: &Entry, folder: &str) -> Option<String> {
+    let (path, name) = (entry.path(), entry.name());
+    let is_folder = |path: &str| {
+        path.strip_suffix(folder)
+            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+    };
+    if path != folder && path.strip_suffix(name).is_some_and(is_folder) {
+        return Some(format!("{folder}{name}"));
+    }
+    if is_folder(path) {
+        return Some(folder.to_string());
+    }
+    path.starts_with(folder).then(|| path.to_string())
+}
+
+/// BackOtter: the error for a repository file or a folder of packs that is a
+/// link on an FTP server, which doesn't say what the link leads to.
 fn ftp_link(path: &str) -> opendal::Error {
     opendal::Error::new(
         opendal::ErrorKind::Unsupported,
@@ -538,8 +686,9 @@ fn understood(entry: Entry, folder: &str) -> opendal::Result<Entry> {
                 .zip(form)
                 .all(|(byte, any)| any.contains(&byte))
     };
-    let (mode, digit): (&[u8], &[u8]) = (b"-rwxsStT", b"0123456789");
-    let ls = [&[b"-dl", mode, mode, mode][..], &[mode; 6]].concat();
+    // GNU ls writes `?` for all that it can't look up but the name.
+    let (mode, digit): (&[u8], &[u8]) = (b"-rwxsStT?", b"0123456789");
+    let ls = [&[b"-dl?", mode, mode, mode][..], &[mode; 6]].concat();
     let dos = [digit, digit, b"-", digit, digit, b"-", digit, digit];
     // A name can start with a date, too, so a time has to follow it.
     let time = line.split_whitespace().nth(1).unwrap_or_default();
@@ -554,6 +703,21 @@ fn understood(entry: Entry, folder: &str) -> opendal::Result<Entry> {
         ));
     }
     Ok(entry)
+}
+
+/// BackOtter: whether `entry` of `folder` on an FTP server is no file, but a
+/// message such as `ls: data/ab/: Permission denied`: some servers run `ls` and
+/// send what it says against a folder as if it were a line of the listing, with
+/// success.
+///
+/// suppaftp gives a line that it can't read no size and no time. A header such
+/// as `insgesamt 8` is such a line, too, but has no `: ` in it.
+fn is_message(entry: &Entry, folder: &str) -> bool {
+    let (path, metadata) = (entry.path(), entry.metadata());
+    metadata.is_file()
+        && metadata.content_length() == 0
+        && metadata.last_modified().map(SystemTime::from) == Some(SystemTime::UNIX_EPOCH)
+        && path.strip_prefix(folder).unwrap_or(path).contains(": ")
 }
 
 /// One entry of a listing: `None` where it is not there, and the error
@@ -866,7 +1030,7 @@ mod tests {
         path::PathBuf,
         sync::{
             Mutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -1061,6 +1225,15 @@ mod tests {
     /// BackOtter: a server on this machine that gives `answers`, one per
     /// connection, and the last one again after that; and how many it gave.
     fn server(answers: Vec<(u16, String)>) -> (String, Arc<AtomicUsize>) {
+        answering(move |n, _| answers[n.min(answers.len() - 1)].clone())
+    }
+
+    /// BackOtter: a server on this machine that gives `answer` for the number
+    /// of the connection and the first line of the request; and how many it
+    /// gave.
+    fn answering(
+        answer: impl Fn(usize, &str) -> (u16, String) + Send + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let given = Arc::new(AtomicUsize::new(0));
@@ -1070,6 +1243,8 @@ mod tests {
                 let mut stream = BufReader::new(stream.unwrap());
                 let mut length = 0;
                 let mut line = String::new();
+                _ = stream.read_line(&mut line).unwrap();
+                let request = std::mem::take(&mut line);
                 while stream.read_line(&mut line).unwrap() > 2 {
                     if let Some(l) = line.to_lowercase().strip_prefix("content-length:") {
                         length = l.trim().parse().unwrap();
@@ -1078,7 +1253,7 @@ mod tests {
                 }
                 _ = std::io::copy(&mut (&mut stream).take(length), &mut std::io::sink());
                 let n = count.fetch_add(1, Ordering::SeqCst);
-                let (status, body) = &answers[n.min(answers.len() - 1)];
+                let (status, body) = answer(n, &request);
                 write!(
                     stream.get_mut(),
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1224,8 +1399,9 @@ mod tests {
     type Answers = Vec<opendal::Result<oio::Entry>>;
 
     /// BackOtter: a service whose listing of a folder gives the answers of
-    /// this function, one by one, and then its end; it has nothing else.
-    struct Lists(Box<dyn Fn(&str) -> Answers + Send + Sync>);
+    /// this function, one by one, and then its end; it has nothing else. And
+    /// what the service is called.
+    struct Lists(Box<dyn Fn(&str) -> Answers + Send + Sync>, &'static str);
 
     struct Listing(IntoIter<opendal::Result<oio::Entry>>);
 
@@ -1254,7 +1430,7 @@ mod tests {
         type Composer = ();
 
         fn info(&self) -> ServiceInfo {
-            ServiceInfo::with_scheme("lists")
+            ServiceInfo::with_scheme(self.1)
         }
         fn capability(&self) -> Capability {
             Capability {
@@ -1279,7 +1455,7 @@ mod tests {
             unsupported()
         }
         async fn stat(&self, _: &OperationContext, _: &str, _: OpStat) -> opendal::Result<RpStat> {
-            unsupported()
+            Err(opendal::Error::new(opendal::ErrorKind::NotFound, "no"))
         }
         fn read(&self, _: &OperationContext, _: &str, _: OpRead) -> opendal::Result<()> {
             unsupported()
@@ -1316,7 +1492,15 @@ mod tests {
         retries: usize,
         list: impl Fn(&str) -> Answers + Send + Sync + 'static,
     ) -> OpenDALBackend {
-        let service = Arc::new(Lists(Box::new(list)));
+        lists_as("lists", retries, list)
+    }
+
+    fn lists_as(
+        scheme: &'static str,
+        retries: usize,
+        list: impl Fn(&str) -> Answers + Send + Sync + 'static,
+    ) -> OpenDALBackend {
+        let service = Arc::new(Lists(Box::new(list), scheme));
         let operator = opendal::Operator::from_parts(OperationContext::new(), service);
         OpenDALBackend::with_layers(operator, retries, None, None).unwrap()
     }
@@ -1381,6 +1565,31 @@ mod tests {
         assert_eq!(backend.list(FileType::Snapshot).unwrap(), []);
     }
 
+    /// BackOtter: a folder of packs can have an upper-case name where the case
+    /// is ignored. Its packs are listed, too.
+    #[test]
+    fn a_folder_of_packs_in_upper_case_is_listed() {
+        let ids: [Id; 3] = std::array::from_fn(|_| Id::random());
+        let folders = ["data/AB/", "data/cD/", "data/ef/"];
+        let backend = lists(0, move |folder| {
+            if folder == "data/" {
+                return folders
+                    .map(|path| {
+                        let dir = MetadataBuilder::dir().build();
+                        Ok(oio::Entry::with(path.to_string(), dir))
+                    })
+                    .into();
+            }
+            let n = folders.iter().position(|path| *path == folder);
+            vec![Ok(file(folder, &ids[n.expect(folder)]))]
+        });
+        let mut listed = backend.list(FileType::Pack).unwrap();
+        listed.sort_unstable();
+        let mut all = ids;
+        all.sort_unstable();
+        assert_eq!(listed, all);
+    }
+
     /// BackOtter: `.` and `..` aren't gone into, and what is neither a file
     /// nor a folder is left out, whatever its name.
     #[test]
@@ -1402,22 +1611,38 @@ mod tests {
         assert_eq!(backend.list(FileType::Pack).unwrap(), [ids[0]]);
     }
 
+    /// BackOtter: sends every request to the server at this address.
+    struct SendTo(ReqwestTransport, String);
+
+    impl HttpTransport for SendTo {
+        async fn fetch(&self, mut request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+            let target = request.uri().path_and_query().unwrap().to_string();
+            *request.uri_mut() = (self.1.clone() + &target).parse().unwrap();
+            self.0.fetch(request).await
+        }
+    }
+
+    /// BackOtter: a service without an option for its address, at `url`.
+    fn sent_to(url: String, scheme: &str, retries: usize) -> OpenDALBackend {
+        sent_to_root(url, scheme, retries, "/")
+    }
+
+    fn sent_to_root(url: String, scheme: &str, retries: usize, root: &str) -> OpenDALBackend {
+        let client = reqwest_client(&BTreeMap::new()).unwrap();
+        let send = SendTo(ReqwestTransport::new(client), url);
+        let context = OperationContext::new().with_http_transport(HttpTransporter::new(send));
+        let operator =
+            opendal::Operator::via_iter(scheme, options([("access_token", "t"), ("root", root)]))
+                .unwrap()
+                .with_context(context);
+        OpenDALBackend::with_layers(operator, retries, None, None).unwrap()
+    }
+
     /// BackOtter: Dropbox, which lists recursively by itself, page by page.
     /// opendal 0.59.5 takes any error for the last page, so when it was asked
     /// again the listing was at its end.
     #[test]
     fn a_dropbox_page_that_fails_is_no_end() {
-        /// Sends every request to the server at this address.
-        struct SendTo(ReqwestTransport, String);
-        impl HttpTransport for SendTo {
-            async fn fetch(
-                &self,
-                mut request: Request<Buffer>,
-            ) -> opendal::Result<Response<HttpBody>> {
-                *request.uri_mut() = self.1.parse().unwrap();
-                self.0.fetch(request).await
-            }
-        }
         let ids = [Id::random(), Id::random()];
         let page = |id: &Id, more| {
             let page = format!(
@@ -1431,15 +1656,7 @@ mod tests {
         let busy = (503, String::new());
         let list = |answers| {
             let (url, _) = server(answers);
-            let client = reqwest_client(&BTreeMap::new()).unwrap();
-            let send = SendTo(ReqwestTransport::new(client), url);
-            let context = OperationContext::new().with_http_transport(HttpTransporter::new(send));
-            let operator = opendal::Operator::via_iter("dropbox", options([("access_token", "t")]))
-                .unwrap()
-                .with_context(context);
-            OpenDALBackend::with_layers(operator, 1, None, None)
-                .unwrap()
-                .list(FileType::Snapshot)
+            sent_to(url, "dropbox", 1).list(FileType::Snapshot)
         };
         assert_eq!(list(vec![first.clone(), second.clone()]).unwrap(), ids);
         let again = vec![busy.clone(), first.clone(), second.clone()];
@@ -1602,6 +1819,27 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// BackOtter: a link in the repository's own folder that can't be looked up
+    /// says nothing of what isn't there.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_beside_the_repository_is_no_error() {
+        let dir = std::env::temp_dir().join(format!("rustic-opendal-beside-{}", Id::random()));
+        fs::create_dir(&dir).unwrap();
+        // It leads to itself: ELOOP.
+        std::os::unix::fs::symlink(dir.join("loop"), dir.join("loop")).unwrap();
+        let options = options([("root", dir.to_str().unwrap()), ("retry", "off")]);
+        let backend = OpenDALBackend::new("fs", options).unwrap();
+        let listed: Vec<_> = ALL_FILE_TYPES
+            .into_iter()
+            .map(|tpe| (tpe, backend.list(tpe)))
+            .collect();
+        fs::remove_dir_all(&dir).unwrap();
+        for (tpe, listed) in listed {
+            assert_eq!(listed.unwrap(), [], "{tpe}");
+        }
+    }
+
     /// BackOtter: a link that can't be looked up is an error, also where that
     /// is tried again: opendal then went on with the entry after it.
     #[cfg(unix)]
@@ -1622,6 +1860,10 @@ mod tests {
         assert!(listed.is_err(), "got {listed:?}");
         assert!(sized.is_err(), "got {sized:?}");
     }
+
+    /// BackOtter: what a folder of `ftp_server` holds that can't be opened, but
+    /// is shown as an empty one, as vsftpd does.
+    const REFUSED: &str = "refused";
 
     /// BackOtter: an FTP server on this machine whose folders and files hold
     /// the lines that `holds` gives, and which refuses (550) those it gives
@@ -1651,7 +1893,10 @@ mod tests {
                         format!("227 ready (127,0,0,1,{},{})", port / 256, port % 256)
                     }
                     "LIST" | "RETR" => {
-                        if let Some(lines) = holds(argument) {
+                        if let Some(mut lines) = holds(argument) {
+                            if lines == REFUSED {
+                                lines.clear();
+                            }
                             stream.get_mut().write_all(b"150 here it is\r\n")?;
                             data.accept()?.0.write_all(lines.as_bytes())?;
                             "226 done".to_string()
@@ -1661,6 +1906,7 @@ mod tests {
                             "550 no".to_string()
                         }
                     }
+                    "CWD" if holds(argument).as_deref() == Some(REFUSED) => "550 no".to_string(),
                     "CWD" => "250 done".to_string(),
                     _ => "200 done".to_string(),
                 };
@@ -1714,6 +1960,22 @@ mod tests {
         let missing = backend(&[("", folder("data"))]);
         assert_eq!(missing.list(FileType::Snapshot).unwrap(), []);
 
+        // An empty folder is none that is refused with success and no line.
+        let two = folder("ab") + &folder("cd");
+        let empty = |cd: &str| {
+            backend(&[
+                ("data", two.clone()),
+                ("data/ab", pack.clone()),
+                ("data/cd", cd.to_string()),
+            ])
+        };
+        assert_eq!(empty("").list(FileType::Pack).unwrap(), [id]);
+        assert_eq!(empty("total 0\r\n").list(FileType::Pack).unwrap(), [id]);
+
+        // Nor is there a repository whose own folder is empty.
+        let all_refused = backend(&[("", String::new())]);
+        assert!(all_refused.list(FileType::Snapshot).is_err());
+
         // A link that would be listed is an error, any other one isn't.
         let link =
             |name: &str| format!("lrwxrwxrwx 1 me me 9 Dec 28 2026 {name} -> /away/{name}\r\n");
@@ -1736,6 +1998,733 @@ mod tests {
             let err = refused.list(FileType::Snapshot).unwrap_err().to_string();
             assert!(err.contains(line), "{line}: {err}");
         }
+    }
+
+    /// BackOtter: keeps the warnings of all tests.
+    struct Warnings(Mutex<Vec<String>>);
+
+    static WARNINGS: Warnings = Warnings(Mutex::new(Vec::new()));
+
+    impl Warnings {
+        /// Keeps them from here on.
+        fn keep() {
+            static KEPT: std::sync::Once = std::sync::Once::new();
+            KEPT.call_once(|| {
+                log::set_logger(&WARNINGS).expect("nothing else sets one");
+                log::set_max_level(log::LevelFilter::Warn);
+            });
+        }
+
+        /// How many have `text` in them.
+        fn with(text: &str) -> usize {
+            let kept = WARNINGS.0.lock().unwrap();
+            kept.iter().filter(|line| line.contains(text)).count()
+        }
+    }
+
+    impl log::Log for Warnings {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Warn
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                self.0.lock().unwrap().push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// BackOtter: an FTP server doesn't say what a link leads to, and opendal
+    /// doesn't follow it. In the place of a folder of packs it is an error: its
+    /// packs were left out without one. A warning names any other link that has
+    /// no name of a repository file.
+    #[test]
+    fn a_link_over_ftp_is_an_error_or_a_warning() {
+        Warnings::keep();
+        let id = Id::random();
+        let pack = format!(
+            "-rw-r--r-- 1 me me 7 Dec 28 2026 {}\r\n",
+            id.to_hex().as_str()
+        );
+        let backend = |link: &str| {
+            let link = format!("lrwxrwxrwx 1 me me 5 Dec 28 2026 {link}\r\n");
+            let folder = "drwxr-xr-x 2 me me 4096 Dec 28 2026 ab\r\n";
+            let [data, files] = [folder, &pack].map(|line| format!("{link}{line}"));
+            let (url, _) = ftp_server(move |path| match path.trim_matches('/') {
+                "data" => Some(data.clone()),
+                "data/ab" | "snapshots" => Some(files.clone()),
+                _ => None,
+            });
+            OpenDALBackend::new("ftp", options([("endpoint", &url), ("retry", "off")])).unwrap()
+        };
+        for name in ["ef", "EF", "00"] {
+            let linked = backend(&format!("{name} -> ../ef"));
+            let err = linked.list(FileType::Pack).unwrap_err().to_string();
+            assert!(err.contains(&format!("`data/{name}` is a link")), "{err}");
+            assert!(linked.list_with_size(FileType::Pack).is_err(), "{name}");
+            // Only in `data/` are folders of packs.
+            assert_eq!(linked.list(FileType::Snapshot).unwrap(), [id], "{name}");
+        }
+        let linked = backend("old-disk -> /away");
+        for (tpe, paths) in [
+            (FileType::Pack, &["data/old-disk", "data/ab/old-disk"][..]),
+            (FileType::Snapshot, &["snapshots/old-disk"]),
+        ] {
+            assert_eq!(linked.list(tpe).unwrap(), [id], "{tpe}");
+            assert_eq!(linked.list_with_size(tpe).unwrap(), [(id, 7)], "{tpe}");
+            for path in paths {
+                // Two listings.
+                assert_eq!(Warnings::with(&format!("`{path}` is a link,")), 2, "{path}");
+            }
+        }
+    }
+
+    /// BackOtter: some FTP servers run `ls`, and send what it says against a
+    /// folder with success, as if it were a line. That is an error, unless the
+    /// folder isn't there. Other lines that aren't entries are none.
+    #[test]
+    fn what_ls_says_over_ftp_is_no_file() {
+        let id = Id::random();
+        let folder = |name: &str| format!("drwxr-xr-x 2 me me 4096 Dec 28 2026 {name}\r\n");
+        let pack = format!(
+            "-rw-r--r-- 1 me me 7 Dec 28 2026 {}\r\n",
+            id.to_hex().as_str()
+        );
+        let backend = |root: String, snapshots: &str, cd: &str| {
+            let (snapshots, cd) = (format!("{snapshots}\r\n"), format!("{cd}\r\n"));
+            let (data, pack) = (folder("ab") + &folder("cd"), pack.clone());
+            let (url, _) = ftp_server(move |path| {
+                let lines = match path.trim_matches('/') {
+                    "" => &root,
+                    "data" => &data,
+                    "data/ab" => &pack,
+                    "data/cd" => &cd,
+                    "snapshots" => &snapshots,
+                    _ => return None,
+                };
+                Some(lines.clone())
+            });
+            OpenDALBackend::new("ftp", options([("endpoint", &url), ("retry", "off")])).unwrap()
+        };
+        let root = folder("data") + &folder("snapshots");
+        for said in [
+            "ls: X: Permission denied",
+            "/bin/ls: cannot open directory 'X': Permission denied",
+            "ls: Öffnen des Verzeichnisses 'X' nicht möglich: Keine Berechtigung",
+            "X: Permission denied",
+        ] {
+            let [top, below] = ["snapshots/", "data/cd/"].map(|folder| said.replace('X', folder));
+            let refused = backend(root.clone(), &top, &below);
+            for tpe in [FileType::Snapshot, FileType::Pack] {
+                assert!(refused.list(tpe).is_err(), "{said}, {tpe}");
+                assert!(refused.list_with_size(tpe).is_err(), "{said}, {tpe}");
+            }
+            // The repository's own folder, too.
+            let refused = backend(said.replace('X', "."), &top, "");
+            for tpe in [FileType::Snapshot, FileType::Config] {
+                assert!(refused.list(tpe).is_err(), "{said}, {tpe}");
+            }
+            // Beside files that are listed.
+            let part = backend(root.clone(), &format!("{pack}{top}"), "");
+            let err = part.list(FileType::Snapshot).unwrap_err().to_string();
+            assert!(err.contains(&top), "{err}");
+        }
+        // A folder that may be listed, but in which nothing can be looked up.
+        for kind in ["-", "?"] {
+            let line = format!(
+                "{kind}????????? ? ? ? ?            ? {}",
+                id.to_hex().as_str()
+            );
+            let closed = backend(root.clone(), &line, "");
+            let err = closed.list(FileType::Snapshot).unwrap_err().to_string();
+            assert!(err.contains(&line), "{err}");
+        }
+
+        // One that isn't there is no error.
+        let missing = "ls: snapshots/: No such file or directory";
+        let whole = backend(folder("data"), missing, "");
+        assert_eq!(whole.list(FileType::Snapshot).unwrap(), []);
+        assert_eq!(whole.list(FileType::Config).unwrap(), []);
+        // Nor is a header in another language, or a file with such a name.
+        for line in [
+            "insgesamt 8",
+            "итого 0",
+            "total 4.0K",
+            "-rw-r--r-- 1 me me 0 Dec 28 2026 ls: notes",
+            "-rw-r--r-- 1 me me 7 Jan 1 1970 ls: notes",
+        ] {
+            let whole = backend(format!("{line}\r\n{root}"), line, line);
+            assert_eq!(whole.list(FileType::Pack).unwrap(), [id], "{line}");
+            assert_eq!(whole.list(FileType::Snapshot).unwrap(), [], "{line}");
+            assert_eq!(whole.list(FileType::Config).unwrap(), [], "{line}");
+        }
+    }
+
+    /// BackOtter: a service's answer to a listing of `folder`, which holds
+    /// `names`, those of folders with a '/' at the end.
+    type Listed = fn(folder: &str, names: &[String]) -> String;
+
+    /// BackOtter: a folder that the one above it shows, but that is "not found"
+    /// when it is listed, is an error, and an empty one isn't. opendal gives
+    /// nothing at all for the first, and the folder itself for the second.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_folder_that_is_shown_but_not_found_is_an_error() {
+        const DATE: &str = "Mon, 28 Dec 2026 10:00:00 GMT";
+        /// The folder or file that a request asks for.
+        fn asked(request: &str) -> &'static str {
+            let request = request.replace("%2F", "/");
+            ["data/ab", "data/cd", "data", "snapshots", "config"]
+                .into_iter()
+                .find(|folder| {
+                    request.contains(&format!("/{folder}"))
+                        || request.contains(&format!("={folder}"))
+                })
+                .unwrap_or_default()
+        }
+        fn all(names: &[String], one: impl Fn(&str, bool) -> String, between: &str) -> String {
+            let all: Vec<_> = names
+                .iter()
+                .map(|name| one(name.trim_end_matches('/'), name.ends_with('/')))
+                .collect();
+            all.join(between)
+        }
+        let webdav_list: Listed = |folder, names| {
+            let of = |path: &str, dir| {
+                let kind = if dir { "<D:collection/>" } else { "" };
+                let known = format!(
+                    "<D:resourcetype>{kind}</D:resourcetype><D:getcontentlength>7</D:getcontentlength>"
+                );
+                format!(
+                    "<D:response><D:href>/{path}</D:href>{}</D:response>",
+                    propstat(&known, "200 OK")
+                )
+            };
+            let above = if folder.is_empty() {
+                String::new()
+            } else {
+                format!("{folder}/")
+            };
+            format!(
+                "<D:multistatus xmlns:D=\"DAV:\">{}{}</D:multistatus>",
+                of(&above, true),
+                all(names, |name, dir| of(&format!("{above}{name}"), dir), "")
+            )
+        };
+        let ipmfs_list: Listed = |_, names| {
+            let of = |name: &str, dir| {
+                format!(r#"{{"Name":"{name}","Type":{},"Size":7}}"#, u8::from(dir))
+            };
+            // As kubo writes an empty folder.
+            if names.is_empty() {
+                return r#"{"Entries":null}"#.to_string();
+            }
+            format!(r#"{{"Entries":[{}]}}"#, all(names, of, ","))
+        };
+        let azdls_list: Listed = |folder, names| {
+            let of = |name: &str, dir| {
+                let path = format!("{folder}/{name}");
+                format!(
+                    r#"{{"name":"{}","isDirectory":"{dir}","contentLength":"7","etag":"0x1","lastModified":"{DATE}"}}"#,
+                    path.trim_start_matches('/')
+                )
+            };
+            format!(r#"{{"paths":[{}]}}"#, all(names, of, ","))
+        };
+        let azfile_list: Listed = |_, names| {
+            let of = |name: &str, dir| {
+                let kind = if dir { "Directory" } else { "File" };
+                format!(
+                    "<{kind}><Name>{name}</Name><FileId>1</FileId><Properties>\
+                     <Content-Length>7</Content-Length><CreationTime/><LastAccessTime/>\
+                     <LastWriteTime/><ChangeTime/><Last-Modified>{DATE}</Last-Modified>\
+                     <Etag>1</Etag></Properties></{kind}>"
+                )
+            };
+            format!(
+                "<EnumerationResults><Entries>{}</Entries><NextMarker/></EnumerationResults>",
+                all(names, of, "")
+            )
+        };
+        let webhdfs_list: Listed = |_, names| {
+            let of = |name: &str, dir| {
+                let kind = if dir { "DIRECTORY" } else { "FILE" };
+                format!(
+                    r#"{{"pathSuffix":"{name}","type":"{kind}","length":7,"modificationTime":0}}"#
+                )
+            };
+            format!(
+                r#"{{"DirectoryListing":{{"partialListing":{{"FileStatuses":{{"FileStatus":[{}]}}}},"remainingEntries":0}}}}"#,
+                all(names, of, ",")
+            )
+        };
+        let webhdfs_list_all: Listed = |_, names| {
+            let of = |name: &str, dir| {
+                let kind = if dir { "DIRECTORY" } else { "FILE" };
+                format!(
+                    r#"{{"pathSuffix":"{name}","type":"{kind}","length":7,"modificationTime":0}}"#
+                )
+            };
+            format!(
+                r#"{{"FileStatuses":{{"FileStatus":[{}]}}}}"#,
+                all(names, of, ",")
+            )
+        };
+        let onedrive_list: Listed = |folder, names| onedrive_items("/drive/root:", folder, names);
+
+        let azure = [
+            ("filesystem", "f"),
+            ("share_name", "f"),
+            ("account_name", "a"),
+            ("account_key", "a2V5"),
+        ];
+        for (scheme, more, list) in [
+            ("webdav", &[][..], webdav_list),
+            ("ipmfs", &[], ipmfs_list),
+            ("azdls", &azure, azdls_list),
+            ("azfile", &azure[1..], azfile_list),
+            ("webhdfs", &[], webhdfs_list),
+            (
+                "webhdfs",
+                &[("disable_list_batch", "true")],
+                webhdfs_list_all,
+            ),
+            ("onedrive", &[], onedrive_list),
+        ] {
+            // opendal panics at each folder there where debug assertions are on.
+            if scheme == "ipmfs" && cfg!(debug_assertions) {
+                continue;
+            }
+            let id = Id::random();
+            let pack = id.to_hex().as_str().to_string();
+            // The repository's folder holds `shown`; asked for `refused`, the
+            // server says `status`.
+            let backend = |shown: &[&str], refused: &'static str, status: u16| {
+                let shown: Vec<_> = shown.iter().map(ToString::to_string).collect();
+                let pack = pack.clone();
+                let (url, _) = answering(move |_, request| {
+                    let folder = asked(request);
+                    let names = match folder {
+                        "" => shown.clone(),
+                        "data" => vec!["ab/".to_string(), "cd/".to_string()],
+                        "data/ab" => vec![pack.clone()],
+                        "data/cd" => Vec::new(),
+                        _ => return not_found(request),
+                    };
+                    if folder == refused {
+                        return if status == 404 {
+                            not_found(request)
+                        } else {
+                            (status, String::new())
+                        };
+                    }
+                    // WebHDFS asks what the repository's folder is, too, and
+                    // OneDrive what each folder is.
+                    let body = if request.contains("GETFILESTATUS") {
+                        r#"{"FileStatus":{"pathSuffix":"","type":"DIRECTORY","length":0,"modificationTime":0}}"#.to_string()
+                    } else if request.contains("/root") && !request.contains("/children") {
+                        onedrive_item("/drive/root:", "x", true)
+                    } else {
+                        list(folder, &names)
+                    };
+                    (
+                        if request.starts_with("PROPFIND") {
+                            207
+                        } else {
+                            200
+                        },
+                        body,
+                    )
+                });
+                if scheme == "onedrive" {
+                    return sent_to(url, scheme, 0);
+                }
+                let mut options = options([("endpoint", &url), ("retry", "off")]);
+                options.extend(more.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+                OpenDALBackend::new(scheme, options).unwrap()
+            };
+            let whole = backend(&["data/"], "none", 404);
+            assert_eq!(
+                whole.list_with_size(FileType::Pack).unwrap(),
+                [(id, 7)],
+                "{scheme}"
+            );
+            assert_eq!(whole.list(FileType::Snapshot).unwrap(), [], "{scheme}");
+            assert_eq!(whole.list(FileType::Config).unwrap(), [], "{scheme}");
+            for gone in ["data/ab", "data/cd"] {
+                let listed = backend(&["data/"], gone, 404).list(FileType::Pack);
+                assert!(listed.is_err(), "{scheme}, {gone}: {listed:?}");
+            }
+            // The repository's own folder shows what is "not found".
+            let shown = backend(&["data/", "snapshots/", "config"], "none", 404);
+            for tpe in [FileType::Snapshot, FileType::Config] {
+                let listed = shown.list(tpe);
+                assert!(listed.is_err(), "{scheme}, {tpe}: {listed:?}");
+            }
+            // If it isn't there or is refused, nothing shows that.
+            for status in [404, 403] {
+                // Neither knows a refusal here: ipmfs has no status for it, and
+                // webhdfs asks for that folder before all else.
+                if status == 403 && ["ipmfs", "webhdfs"].contains(&scheme) {
+                    continue;
+                }
+                let above = backend(&[], "", status);
+                let listed = above.list(FileType::Snapshot);
+                assert_eq!(listed.unwrap(), [], "{scheme}, {status}");
+            }
+        }
+    }
+
+    /// BackOtter: the same for fs and ipmfs, by what opendal makes of their
+    /// answers: fs has no server, and ipmfs panics where debug assertions are on.
+    #[test]
+    fn a_folder_that_gives_nothing_is_an_error() {
+        for scheme in ["fs", "ipmfs"] {
+            let list = |gone: bool| {
+                let backend = lists_as(scheme, 0, move |folder| {
+                    let dir =
+                        |path: &str| Ok(oio::Entry::new(path, MetadataBuilder::dir().build()));
+                    match folder {
+                        "data/" => vec![dir(folder), dir("data/ab/")],
+                        "data/ab/" if gone => vec![],
+                        _ => vec![dir(folder)],
+                    }
+                });
+                backend.list(FileType::Pack)
+            };
+            assert_eq!(list(false).unwrap(), [], "{scheme}");
+            let listed = list(true);
+            assert!(listed.is_err(), "{scheme}: {listed:?}");
+        }
+    }
+
+    /// BackOtter: something beside the repository that opendal can't read, such
+    /// as a notebook on `OneDrive`, doesn't stop `init`. But a folder of the
+    /// repository that is "not found" is an error then.
+    #[test]
+    fn what_is_beside_the_repository_does_not_stop_init() {
+        Warnings::keep();
+        let notebook = onedrive_item("/drive/root:", "notes", true).replace("folder", "package");
+        let (url, _) = answering(move |_, request| {
+            if request.contains("/root/children") {
+                (200, format!(r#"{{"value":[{notebook}]}}"#))
+            } else {
+                (404, String::new())
+            }
+        });
+        let backend = sent_to(url, "onedrive", 0);
+        assert_eq!(backend.list(FileType::Config).unwrap(), []);
+        assert_eq!(backend.list_with_size(FileType::Config).unwrap(), []);
+        assert_eq!(Warnings::with("is taken for missing"), 2);
+        let err = backend.list(FileType::Snapshot).unwrap_err().to_string();
+        assert!(err.contains("`snapshots/` was not found, but"), "{err}");
+
+        // An error for now says nothing, so it isn't "missing".
+        let (url, _) = answering(|_, request| {
+            let above = request.starts_with("PROPFIND / ");
+            (if above { 503 } else { 404 }, String::new())
+        });
+        let listed = webdav(&url, "off").list(FileType::Config);
+        assert!(listed.is_err(), "got {listed:?}");
+    }
+
+    /// BackOtter: a refusal of the repository's own folder can pass over
+    /// `WebDAV`, as ownCloud answers 403 while a file is locked. So it is asked
+    /// for again, and what it shows then, but is "not found", is an error.
+    #[test]
+    fn a_folder_above_that_is_refused_once_is_asked_for_again() {
+        let list = |tpe: FileType| {
+            let refused = AtomicBool::new(false);
+            let (url, _) = answering(move |_, request| {
+                if !request.starts_with("PROPFIND / ") {
+                    return (404, String::new());
+                }
+                if !refused.swap(true, Ordering::SeqCst) {
+                    return (403, String::new());
+                }
+                let shown = ["snapshots/", "data/", "config"].map(|path| {
+                    let kind = if path.ends_with('/') { "<D:collection/>" } else { "" };
+                    let known = format!(
+                        "<D:resourcetype>{kind}</D:resourcetype><D:getcontentlength>7</D:getcontentlength>"
+                    );
+                    format!(
+                        "<D:response><D:href>/{path}</D:href>{}</D:response>",
+                        propstat(&known, "200 OK")
+                    )
+                });
+                let shown = shown.concat();
+                (
+                    207,
+                    format!("<D:multistatus xmlns:D=\"DAV:\">{shown}</D:multistatus>"),
+                )
+            });
+            webdav(&url, "1").list(tpe)
+        };
+        // Each waits a second or two before it asks again, so all at once.
+        thread::scope(|scope| {
+            let lists = [FileType::Snapshot, FileType::Pack, FileType::Config]
+                .map(|tpe| (tpe, scope.spawn(move || list(tpe))));
+            for (tpe, listed) in lists {
+                let listed = listed.join().unwrap();
+                assert!(listed.is_err(), "{tpe}: {listed:?}");
+            }
+        });
+    }
+
+    /// BackOtter: a folder that is gone when it is listed is an error, also if
+    /// the one above it doesn't show it any more: it can't be told from one that
+    /// the server hides.
+    #[test]
+    fn a_folder_that_goes_meanwhile_is_an_error() {
+        let known = propstat("<D:resourcetype><D:collection/></D:resourcetype>", "200 OK");
+        let (url, _) = answering(move |n, request| match n {
+            0 => (207, webdav_entry("data/ab/", &known)),
+            _ if request.contains("/data/ab") => (404, String::new()),
+            _ => (207, webdav_entry("data/", &known)),
+        });
+        let listed = webdav(&url, "off").list(FileType::Pack);
+        assert!(listed.is_err(), "got {listed:?}");
+    }
+
+    /// BackOtter: pcloud and yandex-disk don't give a folder itself, so an empty
+    /// one is no error there. Nor is one that is "not found" (BACKOTTER.md,
+    /// "Upstream fixes taken on 0.14.0").
+    #[test]
+    fn a_folder_that_is_not_given_itself_can_be_empty() {
+        let id = Id::random();
+        let hex = id.to_hex().as_str().to_string();
+        for scheme in ["pcloud", "yandex-disk"] {
+            let pack = hex.clone();
+            let (url, _) = answering(move |_, request| {
+                let items = if request.contains("data/ab") {
+                    vec![(format!("data/ab/{pack}"), false)]
+                } else if request.contains("data/cd") {
+                    vec![]
+                } else {
+                    ["data/ab", "data/cd"]
+                        .map(|path| (path.to_string(), true))
+                        .into()
+                };
+                let items: Vec<_> = items
+                    .iter()
+                    .map(|(path, dir)| {
+                        if scheme == "pcloud" {
+                            return format!(
+                                r#"{{"path":"/{path}","isfolder":{dir},"size":7,
+                                "modified":"Mon, 28 Dec 2026 10:00:00 +0000"}}"#
+                            );
+                        }
+                        let kind = if *dir { "dir" } else { "file" };
+                        format!(
+                            r#"{{"path":"disk:/{path}","type":"{kind}","size":7,
+                            "modified":"2026-12-28T10:00:00Z"}}"#
+                        )
+                    })
+                    .collect();
+                let (total, items) = (items.len(), items.join(","));
+                let answer = if scheme == "pcloud" {
+                    format!(
+                        r#"{{"result":0,"metadata":{{"path":"/","modified":"","isfolder":true,
+                        "contents":[{items}]}}}}"#
+                    )
+                } else {
+                    format!(
+                        r#"{{"type":"dir","path":"disk:/","modified":"",
+                        "_embedded":{{"total":{total},"items":[{items}]}}}}"#
+                    )
+                };
+                (200, answer)
+            });
+            let backend = if scheme == "pcloud" {
+                let options = [
+                    ("endpoint", url.as_str()),
+                    ("username", "u"),
+                    ("password", "p"),
+                ];
+                OpenDALBackend::new(scheme, options.map(|(k, v)| (k.into(), v.into())).into())
+                    .unwrap()
+            } else {
+                sent_to(url, scheme, 0)
+            };
+            assert_eq!(backend.list(FileType::Pack).unwrap(), [id], "{scheme}");
+        }
+        // Nor does sftp, if the server doesn't list `.`.
+        let empty = lists_as("sftp", 0, |folder| {
+            let ab = oio::Entry::new("data/ab/", MetadataBuilder::dir().build());
+            if folder == "data/" {
+                vec![Ok(ab)]
+            } else {
+                vec![]
+            }
+        });
+        assert_eq!(empty.list(FileType::Pack).unwrap(), []);
+    }
+
+    fn not_found(request: &str) -> (u16, String) {
+        if request.contains("/api/v0/") {
+            let error = r#"{"Message":"file does not exist","Code":0,"Type":"error"}"#;
+            return (500, error.to_string());
+        }
+        (404, String::new())
+    }
+
+    /// An item in a `OneDrive` folder, whose path starts with `drive`.
+    fn onedrive_item(parent: &str, name: &str, dir: bool) -> String {
+        let kind = if dir {
+            r#""folder":{"childCount":1}"#
+        } else {
+            r#""file":{"mimeType":""}"#
+        };
+        format!(
+            r#"{{"id":"1","name":"{name}","lastModifiedDateTime":"2026-12-28T10:00:00Z",
+            "eTag":"e","size":7,"parentReference":{{"path":"{parent}","driveId":"d","id":"2"}},{kind}}}"#
+        )
+    }
+
+    /// A `OneDrive` listing of `folder`, on a drive whose paths start with `drive`.
+    fn onedrive_items(drive: &str, folder: &str, names: &[String]) -> String {
+        let parent = if folder.is_empty() {
+            drive.to_string()
+        } else {
+            format!("{drive}/{folder}")
+        };
+        let items: Vec<_> = names
+            .iter()
+            .map(|name| onedrive_item(&parent, name.trim_end_matches('/'), name.ends_with('/')))
+            .collect();
+        format!(r#"{{"value":[{}]}}"#, items.join(","))
+    }
+
+    /// BackOtter: an entry of another folder than the one that is listed is an
+    /// error. opendal's onedrive makes `ab/` of `data/ab/` if the server names
+    /// the drive by its ID.
+    #[test]
+    fn an_entry_of_another_folder_is_an_error() {
+        let id = Id::random();
+        let list = |drive: &'static str, root: &str, tpe| {
+            let hex = id.to_hex().as_str().to_string();
+            let (url, _) = answering(move |_, request| {
+                let Some(folder) = ["data/ab", "data", "snapshots"]
+                    .into_iter()
+                    .find(|folder| request.contains(folder))
+                else {
+                    return (404, String::new());
+                };
+                let name = if folder == "data" { "ab/" } else { &hex };
+                let answer = if request.contains("/children") {
+                    onedrive_items(drive, folder, &[name.to_string()])
+                } else {
+                    onedrive_item(drive, "x", true)
+                };
+                (200, answer)
+            });
+            sent_to_root(url, "onedrive", 0, root).list(tpe)
+        };
+        for tpe in [FileType::Pack, FileType::Snapshot] {
+            assert_eq!(list("/drive/root:", "/", tpe).unwrap(), [id]);
+            let err = list("/drives/d/root:", "/", tpe).unwrap_err().to_string();
+            assert!(err.contains("was listed in"), "{err}");
+            // opendal panics at these where debug assertions are on.
+            if !cfg!(debug_assertions) {
+                let listed = list("/drive/root:/my%20repo", "/my repo", tpe);
+                assert_eq!(listed.unwrap(), [id]);
+                let listed = list("/drive/root:/a/%C3%A9%20%E6%97%A5", "/a/é 日", tpe);
+                assert_eq!(listed.unwrap(), [id]);
+            }
+        }
+    }
+
+    /// BackOtter: some `WebDAV` servers give whole URLs, and opendal leaves the
+    /// host's name in the paths then. The files are listed all the same, and
+    /// packs, too: those weren't, without an error.
+    #[test]
+    fn a_webdav_listing_with_whole_urls_is_listed() {
+        let id = Id::random();
+        let hex = id.to_hex().as_str().to_string();
+        let backend = |gone: &'static str| {
+            let hex = hex.clone();
+            let (url, _) = answering(move |_, request| {
+                let path = request.split(' ').nth(1).unwrap().trim_matches('/');
+                let below = match path {
+                    _ if path == gone => return (404, String::new()),
+                    "" => vec!["data/".to_string(), "keys/".to_string()],
+                    "data" => vec!["data/ab/".to_string(), "data/cd/".to_string()],
+                    "data/ab" | "keys" => vec![format!("{path}/{hex}")],
+                    "data/cd" => vec![],
+                    _ => return (404, String::new()),
+                };
+                let of = |path: &str| {
+                    let kind = if path.is_empty() || path.ends_with('/') {
+                        "<D:resourcetype><D:collection/></D:resourcetype>"
+                    } else {
+                        "<D:getcontentlength>7</D:getcontentlength>"
+                    };
+                    format!(
+                        "<D:response><D:href>http://host/{path}</D:href>{}</D:response>",
+                        propstat(kind, "200 OK")
+                    )
+                };
+                let itself = if path.is_empty() {
+                    String::new()
+                } else {
+                    format!("{path}/")
+                };
+                let all: String = below.iter().map(|path| of(path)).collect();
+                let all = of(&itself) + &all;
+                (
+                    207,
+                    format!("<D:multistatus xmlns:D=\"DAV:\">{all}</D:multistatus>"),
+                )
+            });
+            webdav(&url, "off")
+        };
+        let whole = backend("none");
+        for tpe in [FileType::Pack, FileType::Key] {
+            assert_eq!(whole.list(tpe).unwrap(), [id], "{tpe}");
+            assert_eq!(whole.list_with_size(tpe).unwrap(), [(id, 7)], "{tpe}");
+        }
+        assert_eq!(whole.list(FileType::Snapshot).unwrap(), []);
+        assert!(backend("data/ab").list(FileType::Pack).is_err());
+        assert!(backend("keys").list(FileType::Key).is_err());
+    }
+
+    /// BackOtter: `OneDrive` gives paths percent-encoded, and opendal then
+    /// leaves a part of the repository's own folder in them. The files are
+    /// listed all the same, and what is "not found" but shown is an error.
+    #[test]
+    fn a_path_with_a_part_of_the_root_is_listed() {
+        let id = Id::random();
+        // `/my%20repo/`, `/a/%C3%A9%20%E6%97%A5/`, and one that ends like a
+        // folder in it.
+        for rest in ["o/", "20%E6%97%A5/", "data/", "x/data/ab/", ""] {
+            let backend = |shown: &'static str| {
+                lists_as("onedrive", 0, move |folder| {
+                    let dir =
+                        |path: String| Ok(oio::Entry::with(path, MetadataBuilder::dir().build()));
+                    let itself = dir(folder.to_string());
+                    match folder {
+                        "/" => vec![itself, dir(format!("{rest}{shown}/"))],
+                        "data/" => vec![itself, dir(format!("{rest}data/ab/"))],
+                        "data/ab/" | "keys/" => {
+                            vec![itself, Ok(file(&format!("{rest}{folder}"), &id))]
+                        }
+                        // As opendal does for one that is "not found".
+                        _ => vec![],
+                    }
+                })
+            };
+            let whole = backend("data");
+            for tpe in [FileType::Pack, FileType::Key] {
+                assert_eq!(whole.list(tpe).unwrap(), [id], "{rest}, {tpe}");
+                assert_eq!(whole.list_with_size(tpe).unwrap(), [(id, 7)]);
+            }
+            assert_eq!(whole.list(FileType::Snapshot).unwrap(), [], "{rest}");
+            let hidden = backend("snapshots").list(FileType::Snapshot);
+            assert!(hidden.is_err(), "{rest}: {hidden:?}");
+        }
+        // Only a whole name is one of the folder that was listed.
+        let other = lists(0, move |folder| vec![Ok(file(&format!("my{folder}"), &id))]);
+        assert!(other.list(FileType::Snapshot).is_err());
     }
 
     /// BackOtter: a config that may be there on an FTP server is an error, and
